@@ -71,6 +71,9 @@ type Record struct {
 	// POWER_OFF sets it and POWER_ON clears it, so a repeated POWER_OFF or
 	// a restart keeps the first deadline.
 	StopDeadline time.Time `json:"stopDeadline,omitzero"`
+	// Detaching are the VMM ids of the devices being hot-removed: the spec
+	// keeps each until the guest ejected it.
+	Detaching []string `json:"detaching,omitempty"`
 	// Migration is the source's migration.
 	Migration *Migration `json:"migration,omitempty"`
 	// Receive is the target's prepared migration.

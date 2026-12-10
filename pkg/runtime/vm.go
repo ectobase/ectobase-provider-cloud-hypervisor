@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
@@ -260,17 +259,8 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 	default:
 		m.State, m.Power = machinev1alpha1.MachineState_MACHINE_STATE_STOPPED, machinev1alpha1.Power_POWER_OFF
 	}
-	// The devices the VMM has: a hot-removed one stays until the guest
-	// ejects it.
-	have := map[string]bool{}
-	for _, d := range info.Config.Disks {
-		have[d.ID] = true
-	}
-	for _, n := range info.Config.Net {
-		have[n.ID] = true
-	}
-	m.Volumes = slices.DeleteFunc(slices.Clone(spec.GetVolumes()), func(v *machinev1alpha1.Volume) bool { return !have[volumeID(v.GetName())] })
-	m.Interfaces = slices.DeleteFunc(slices.Clone(spec.GetInterfaces()), func(i *machinev1alpha1.Interface) bool { return !have[interfaceID(i.GetName())] })
+	// The devices are the record's: a hot-removed one stays in it until
+	// the guest ejected it and the detach finished.
 	return m
 }
 

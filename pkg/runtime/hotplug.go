@@ -58,11 +58,124 @@ func (s *Server) save(rec *vmstate.Record, spec *machinev1alpha1.MachineSpec) er
 	return nil
 }
 
+// detach takes device devID out of the machine: out of a live VMM first,
+// marked Detaching in the record meanwhile, and out of the record and the
+// directory once the guest ejected it. done is false while the guest has
+// not; the call is repeated until it is.
+func (s *Server) detach(ctx context.Context, rec *vmstate.Record, spec *machinev1alpha1.MachineSpec, devID string, live bool) (done bool, err error) {
+	if live {
+		c := s.client(rec.Ref.ID)
+		info, err := c.Info(ctx)
+		if err != nil {
+			return false, unavailable("machine %s: %v", rec.Ref.ID, err)
+		}
+		if info.Has(devID) {
+			if !slices.Contains(rec.Detaching, devID) {
+				rec.Detaching = append(rec.Detaching, devID)
+				if err := s.save(rec, spec); err != nil {
+					return false, err
+				}
+			}
+			// Again on every call: a guest that missed the ACPI eject
+			// request gets another.
+			if err := c.RemoveDevice(ctx, devID); err != nil && !errors.Is(err, chapi.ErrNoDevice) {
+				s.log.Debug("removing a device", "id", rec.Ref.ID, "device", devID, "error", err)
+			}
+			if info, err = c.Info(ctx); err != nil {
+				return false, unavailable("machine %s: %v", rec.Ref.ID, err)
+			}
+			if info.Has(devID) {
+				return false, nil
+			}
+		}
+	}
+	dir := s.store.Dir(rec.Ref.ID)
+	var files []string
+	spec.Volumes = slices.DeleteFunc(spec.Volumes, func(v *machinev1alpha1.Volume) bool {
+		if volumeID(v.GetName()) != devID {
+			return false
+		}
+		files = append(files, volumeFile(v))
+		return true
+	})
+	spec.Interfaces = slices.DeleteFunc(spec.Interfaces, func(i *machinev1alpha1.Interface) bool {
+		if interfaceID(i.GetName()) != devID {
+			return false
+		}
+		if i.GetDevice().GetVhostUser() != nil {
+			files = append(files, interfaceFile(i))
+		}
+		return true
+	})
+	rec.Detaching = slices.DeleteFunc(rec.Detaching, func(id string) bool { return id == devID })
+	if err := s.save(rec, spec); err != nil {
+		return false, err
+	}
+	for _, f := range files {
+		_ = os.Remove(filepath.Join(dir, f))
+	}
+	return true, nil
+}
+
+// settle finishes the detach of devID if one is in progress before an
+// Attach: UNAVAILABLE while the guest has not ejected it.
+func (s *Server) settle(ctx context.Context, rec *vmstate.Record, spec *machinev1alpha1.MachineSpec, devID, what string, live bool) error {
+	if !slices.Contains(rec.Detaching, devID) {
+		return nil
+	}
+	done, err := s.detach(ctx, rec, spec, devID, live)
+	if err != nil {
+		return err
+	}
+	if !done {
+		return unavailable("%s is still being removed; retry", what)
+	}
+	return nil
+}
+
+// sameDisk reports whether the VMM's disk have is the one want configures.
+func sameDisk(have, want chapi.DiskConfig) bool {
+	return have.Path == want.Path && have.Readonly == want.Readonly && have.Direct == want.Direct &&
+		have.VhostUser == want.VhostUser && have.VhostSocket == want.VhostSocket
+}
+
+// sameNet reports whether the VMM's net have is the one want configures.
+func sameNet(have, want chapi.NetConfig) bool {
+	return have.Mac == want.Mac && (want.Mtu == 0 || have.Mtu == want.Mtu) && have.NumQueues == want.NumQueues &&
+		have.VhostUser == want.VhostUser && have.VhostSocket == want.VhostSocket
+}
+
+// linked reports whether name in dir links to target.
+func linked(dir, name, target string) bool {
+	cur, err := os.Readlink(filepath.Join(dir, name))
+	return err == nil && cur == target
+}
+
+// volumeFileIs reports whether v's file in dir is v's: a link to its
+// device, or an empty disk of its size.
+func volumeFileIs(dir string, v *machinev1alpha1.Volume) bool {
+	d := v.GetDevice()
+	switch {
+	case d.GetVhostUserBlkSocket() != "":
+		return linked(dir, volumeFile(v), d.GetVhostUserBlkSocket())
+	case d.GetBlockPath() != "":
+		return linked(dir, volumeFile(v), d.GetBlockPath())
+	default:
+		fi, err := os.Lstat(filepath.Join(dir, volumeFile(v)))
+		return err == nil && fi.Mode().IsRegular() && fi.Size() == d.GetEmptyDisk().GetSizeBytes()
+	}
+}
+
 // AttachVolume plugs a volume (vm.add-disk). It is idempotent; another
-// volume of the same name is CONFLICT.
+// volume of the same name is CONFLICT, and one still being detached
+// UNAVAILABLE. A volume the VMM has but the record lacks (a crash between
+// the two) is recorded when it is the same.
 func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVolumeRequest) (*machinev1alpha1.AttachVolumeResponse, error) {
 	vol := req.GetVolume()
 	if err := validateVolume(vol); err != nil {
+		return nil, err
+	}
+	if err := checkRef(req.GetRef()); err != nil {
 		return nil, err
 	}
 	unlock := s.lock(req.GetRef().GetId())
@@ -71,23 +184,40 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 	if err != nil {
 		return nil, err
 	}
+	id, dir := volumeID(vol.GetName()), s.store.Dir(rec.Ref.ID)
+	if err := s.settle(ctx, rec, spec, id, "volume "+vol.GetName(), live); err != nil {
+		return nil, err
+	}
 	i := slices.IndexFunc(spec.GetVolumes(), func(v *machinev1alpha1.Volume) bool { return v.GetName() == vol.GetName() })
 	if i >= 0 && !proto.Equal(spec.GetVolumes()[i], vol) {
 		return nil, eristatus.Conflict("machine %s already has a different volume %s", rec.Ref.ID, vol.GetName())
 	}
-	if err := prepareVolume(s.store.Dir(rec.Ref.ID), vol); err != nil {
-		return nil, unavailable("volume %s: %v", vol.GetName(), err)
-	}
 	// Plugged first, recorded then: a recorded volume is in the VMM.
 	if live && i < 0 {
-		err := s.client(rec.Ref.ID).AddDisk(ctx, diskConfig(vol))
-		switch {
-		case errors.Is(err, chapi.ErrDuplicateID):
-			// A detached volume of that name the guest has not ejected yet.
-			return nil, unavailable("volume %s is still being removed; retry", vol.GetName())
-		case err != nil:
-			return nil, unavailable("adding volume %s: %v", vol.GetName(), err)
+		c := s.client(rec.Ref.ID)
+		info, err := c.Info(ctx)
+		if err != nil {
+			return nil, unavailable("machine %s: %v", rec.Ref.ID, err)
 		}
+		switch d := info.Disk(id); {
+		case d != nil:
+			// Plugged before a crash, never recorded; its file is checked
+			// before it would be replaced.
+			if !sameDisk(*d, diskConfig(vol)) || !volumeFileIs(dir, vol) {
+				return nil, eristatus.Conflict("machine %s already has a different volume %s", rec.Ref.ID, vol.GetName())
+			}
+		case info.Has(id):
+			return nil, unavailable("volume %s is still being removed; retry", vol.GetName())
+		default:
+			if err := prepareVolume(dir, vol); err != nil {
+				return nil, unavailable("volume %s: %v", vol.GetName(), err)
+			}
+			if err := c.AddDisk(ctx, diskConfig(vol)); err != nil {
+				return nil, unavailable("adding volume %s: %v", vol.GetName(), err)
+			}
+		}
+	} else if err := prepareVolume(dir, vol); err != nil {
+		return nil, unavailable("volume %s: %v", vol.GetName(), err)
 	}
 	if i < 0 {
 		spec.Volumes = append(spec.Volumes, proto.CloneOf(vol))
@@ -98,69 +228,100 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 	return &machinev1alpha1.AttachVolumeResponse{}, nil
 }
 
-// DetachVolume unplugs a volume (vm.remove-device); a running guest ejects
-// it asynchronously. An unknown volume is no error; the boot volume is
-// FAILED_PRECONDITION.
+// DetachVolume unplugs a volume (vm.remove-device). A running guest ejects
+// it asynchronously: until it has, the volume stays in the record and in
+// GetMachine, and DetachVolume is UNAVAILABLE, so the caller retries and
+// unstages only once the guest let go of the disk. An unknown volume is no
+// error; the boot volume is FAILED_PRECONDITION.
 func (s *Server) DetachVolume(ctx context.Context, req *machinev1alpha1.DetachVolumeRequest) (*machinev1alpha1.DetachVolumeResponse, error) {
+	if err := checkRef(req.GetRef()); err != nil {
+		return nil, err
+	}
 	unlock := s.lock(req.GetRef().GetId())
 	defer unlock()
 	rec, spec, live, err := s.plug(ctx, req.GetRef())
 	if err != nil {
 		return nil, err
 	}
-	i := slices.IndexFunc(spec.GetVolumes(), func(v *machinev1alpha1.Volume) bool { return v.GetName() == req.GetName() })
-	if i < 0 {
+	if !slices.ContainsFunc(spec.GetVolumes(), func(v *machinev1alpha1.Volume) bool { return v.GetName() == req.GetName() }) {
 		return &machinev1alpha1.DetachVolumeResponse{}, nil
 	}
 	if req.GetName() == rec.Boot {
 		return nil, failedPrecondition("volume %s is the boot volume of machine %s", req.GetName(), rec.Ref.ID)
 	}
-	if live {
-		if err := s.client(rec.Ref.ID).RemoveDevice(ctx, volumeID(req.GetName())); err != nil && !errors.Is(err, chapi.ErrNoDevice) {
-			return nil, unavailable("removing volume %s: %v", req.GetName(), err)
-		}
-	}
-	vol := spec.Volumes[i]
-	spec.Volumes = slices.Delete(spec.Volumes, i, i+1)
-	if err := s.save(rec, spec); err != nil {
+	done, err := s.detach(ctx, rec, spec, volumeID(req.GetName()), live)
+	if err != nil {
 		return nil, err
 	}
-	removeVolume(s.store.Dir(rec.Ref.ID), vol)
+	if !done {
+		return nil, unavailable("volume %s is being removed; the guest has not ejected it yet; retry", req.GetName())
+	}
 	return &machinev1alpha1.DetachVolumeResponse{}, nil
 }
 
 // AttachInterface plugs an interface (vm.add-net, with the tap's
 // descriptors). It is idempotent; another interface of the same name is
-// CONFLICT.
+// CONFLICT, and one still being detached UNAVAILABLE. An interface the VMM
+// has but the record lacks (a crash between the two) is recorded when it
+// is the same.
 func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.AttachInterfaceRequest) (*machinev1alpha1.AttachInterfaceResponse, error) {
 	iface := req.GetInterface()
 	if err := validateInterface(iface); err != nil {
+		return nil, err
+	}
+	if err := checkRef(req.GetRef()); err != nil {
 		return nil, err
 	}
 	unlock := s.lock(req.GetRef().GetId())
 	defer unlock()
 	rec, spec, live, err := s.plug(ctx, req.GetRef())
 	if err != nil {
+		return nil, err
+	}
+	id, dir := interfaceID(iface.GetName()), s.store.Dir(rec.Ref.ID)
+	if err := s.settle(ctx, rec, spec, id, "interface "+iface.GetName(), live); err != nil {
 		return nil, err
 	}
 	i := slices.IndexFunc(spec.GetInterfaces(), func(n *machinev1alpha1.Interface) bool { return n.GetName() == iface.GetName() })
 	if i >= 0 && !proto.Equal(spec.GetInterfaces()[i], iface) {
 		return nil, eristatus.Conflict("machine %s already has a different interface %s", rec.Ref.ID, iface.GetName())
 	}
-	if vu := iface.GetDevice().GetVhostUser(); vu != nil {
-		if err := link(s.store.Dir(rec.Ref.ID), interfaceFile(iface), vu.GetSocketPath()); err != nil {
-			return nil, unavailable("interface %s: %v", iface.GetName(), err)
+	vu := iface.GetDevice().GetVhostUser()
+	relink := func() error {
+		if vu == nil {
+			return nil
 		}
+		if err := link(dir, interfaceFile(iface), vu.GetSocketPath()); err != nil {
+			return unavailable("interface %s: %v", iface.GetName(), err)
+		}
+		return nil
 	}
 	// Plugged first, recorded then: a recorded interface is in the VMM.
 	if live && i < 0 {
-		err := s.addNet(ctx, s.client(rec.Ref.ID), iface)
-		switch {
-		case errors.Is(err, chapi.ErrDuplicateID):
-			return nil, unavailable("interface %s is still being removed; retry", iface.GetName())
-		case err != nil:
-			return nil, unavailable("adding interface %s: %v", iface.GetName(), err)
+		c := s.client(rec.Ref.ID)
+		info, err := c.Info(ctx)
+		if err != nil {
+			return nil, unavailable("machine %s: %v", rec.Ref.ID, err)
 		}
+		want, _ := netConfig(iface)
+		switch n := info.Net(id); {
+		case n != nil:
+			// Plugged before a crash, never recorded.
+			if !sameNet(*n, want) || (vu != nil && !linked(dir, interfaceFile(iface), vu.GetSocketPath())) {
+				return nil, eristatus.Conflict("machine %s already has a different interface %s", rec.Ref.ID, iface.GetName())
+			}
+		case info.Has(id):
+			return nil, unavailable("interface %s is still being removed; retry", iface.GetName())
+		default:
+			if err := relink(); err != nil {
+				return nil, err
+			}
+			if err := s.addNet(ctx, c, iface); err != nil {
+				return nil, unavailable("adding interface %s: %v", iface.GetName(), err)
+			}
+		}
+	} else if err := relink(); err != nil {
+		return nil, err
 	}
 	if i < 0 {
 		spec.Interfaces = append(spec.Interfaces, proto.CloneOf(iface))
@@ -171,30 +332,28 @@ func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.Attac
 	return &machinev1alpha1.AttachInterfaceResponse{}, nil
 }
 
-// DetachInterface unplugs an interface. An unknown interface is no error.
+// DetachInterface unplugs an interface; like DetachVolume, it is
+// UNAVAILABLE until the guest ejected it. An unknown interface is no
+// error.
 func (s *Server) DetachInterface(ctx context.Context, req *machinev1alpha1.DetachInterfaceRequest) (*machinev1alpha1.DetachInterfaceResponse, error) {
+	if err := checkRef(req.GetRef()); err != nil {
+		return nil, err
+	}
 	unlock := s.lock(req.GetRef().GetId())
 	defer unlock()
 	rec, spec, live, err := s.plug(ctx, req.GetRef())
 	if err != nil {
 		return nil, err
 	}
-	i := slices.IndexFunc(spec.GetInterfaces(), func(n *machinev1alpha1.Interface) bool { return n.GetName() == req.GetName() })
-	if i < 0 {
+	if !slices.ContainsFunc(spec.GetInterfaces(), func(n *machinev1alpha1.Interface) bool { return n.GetName() == req.GetName() }) {
 		return &machinev1alpha1.DetachInterfaceResponse{}, nil
 	}
-	if live {
-		if err := s.client(rec.Ref.ID).RemoveDevice(ctx, interfaceID(req.GetName())); err != nil && !errors.Is(err, chapi.ErrNoDevice) {
-			return nil, unavailable("removing interface %s: %v", req.GetName(), err)
-		}
-	}
-	iface := spec.Interfaces[i]
-	spec.Interfaces = slices.Delete(spec.Interfaces, i, i+1)
-	if err := s.save(rec, spec); err != nil {
+	done, err := s.detach(ctx, rec, spec, interfaceID(req.GetName()), live)
+	if err != nil {
 		return nil, err
 	}
-	if iface.GetDevice().GetVhostUser() != nil {
-		_ = os.Remove(filepath.Join(s.store.Dir(rec.Ref.ID), interfaceFile(iface)))
+	if !done {
+		return nil, unavailable("interface %s is being removed; the guest has not ejected it yet; retry", req.GetName())
 	}
 	return &machinev1alpha1.DetachInterfaceResponse{}, nil
 }

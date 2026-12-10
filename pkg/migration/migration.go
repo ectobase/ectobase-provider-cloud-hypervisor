@@ -11,8 +11,10 @@
 //	listener --unix:migrate.sock--> target CH
 //
 // The endpoint PrepareMigration returns is ch-migrate://<host:port>/<token>.
-// The source sends "ECTOBASE-CH-MIGRATE/1 <token>\n"; the listener answers
-// "OK\n" and splices, or "ERR <reason>\n" and closes.
+// The source sends "ECTOBASE-CH-MIGRATE/1 <token> <machine id>\n"; the
+// listener answers "OK\n" and splices, or "ERR <reason>\n" and closes. A
+// token is for one machine: presented with another machine id it is
+// refused, and burned.
 package migration
 
 import (
@@ -42,8 +44,12 @@ const Scheme = "ch-migrate"
 // handshake is the first line a source sends.
 const handshake = "ECTOBASE-CH-MIGRATE/1 "
 
-// handshakeTimeout bounds the TLS and token handshake.
-const handshakeTimeout = 10 * time.Second
+// handshakeTimeout bounds the TLS and token handshake. A variable for the
+// tests.
+var handshakeTimeout = 10 * time.Second
+
+// maxHandshakes bounds the handshakes in progress. A variable for the tests.
+var maxHandshakes = 64
 
 // NewToken returns a fresh one-time token: 32 random bytes, base64url.
 func NewToken() (string, error) {
@@ -69,7 +75,8 @@ func FormatEndpoint(hostport, token string) string {
 func ParseEndpoint(endpoint string) (hostport, token string, err error) {
 	u, err := url.Parse(endpoint)
 	if err != nil {
-		return "", "", fmt.Errorf("migration endpoint: %w", err)
+		// url.Parse quotes the endpoint, token and all.
+		return "", "", errors.New("migration endpoint: malformed endpoint")
 	}
 	token = strings.TrimPrefix(u.Path, "/")
 	if u.Scheme != Scheme || u.Host == "" || token == "" || strings.Contains(token, "/") {
@@ -129,14 +136,22 @@ type Target struct {
 	// Socket is the target VMM's receive socket (unix).
 	Socket  string
 	Expires time.Time
+	// MachineID is the machine the stream migrates: the source names it in
+	// its handshake, and another is refused.
+	MachineID string
+	// Epoch is the target's epoch of the machine, for the log.
+	Epoch int64
 }
 
 // Listener is the target host's relay listener.
 type Listener struct {
 	ln  net.Listener
 	log *slog.Logger
+	// slots bounds the handshakes in progress (maxHandshakes).
+	slots chan struct{}
 
 	mu      sync.Mutex
+	closed  bool
 	targets map[string]Target // by HashToken
 	conns   map[net.Conn]struct{}
 	wg      sync.WaitGroup
@@ -151,7 +166,13 @@ func Listen(addr string, conf *tls.Config, log *slog.Logger) (*Listener, error) 
 	if err != nil {
 		return nil, err
 	}
-	l := &Listener{ln: ln, log: log, targets: map[string]Target{}, conns: map[net.Conn]struct{}{}}
+	l := &Listener{
+		ln:      ln,
+		log:     log,
+		slots:   make(chan struct{}, maxHandshakes),
+		targets: map[string]Target{},
+		conns:   map[net.Conn]struct{}{},
+	}
 	l.wg.Add(1)
 	go l.serve()
 	return l, nil
@@ -161,10 +182,16 @@ func Listen(addr string, conf *tls.Config, log *slog.Logger) (*Listener, error) 
 func (l *Listener) Addr() net.Addr { return l.ln.Addr() }
 
 // Register admits one stream with the token whose hash is tokenHash to t,
-// until t.Expires.
+// until t.Expires. It forgets the targets that expired.
 func (l *Listener) Register(tokenHash string, t Target) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := time.Now()
+	for h, o := range l.targets {
+		if now.After(o.Expires) {
+			delete(l.targets, h)
+		}
+	}
 	l.targets[tokenHash] = t
 }
 
@@ -188,6 +215,7 @@ func (l *Listener) Unregister(tokenHash string) {
 func (l *Listener) Close() error {
 	err := l.ln.Close()
 	l.mu.Lock()
+	l.closed = true
 	for c := range l.conns {
 		_ = c.Close()
 	}
@@ -203,9 +231,18 @@ func (l *Listener) serve() {
 		if err != nil {
 			return
 		}
-		l.mu.Lock()
-		l.conns[c] = struct{}{}
-		l.mu.Unlock()
+		select {
+		case l.slots <- struct{}{}:
+		default:
+			// Too many handshakes in progress.
+			l.log.Debug("migration relay: too many handshakes", "peer", c.RemoteAddr())
+			_ = c.Close()
+			continue
+		}
+		if !l.track(c) {
+			<-l.slots
+			return
+		}
 		l.wg.Add(1)
 		go func() {
 			defer l.wg.Done()
@@ -220,8 +257,22 @@ func (l *Listener) serve() {
 	}
 }
 
-// claim takes the token's target: once, and only before it expires.
-func (l *Listener) claim(token string) (Target, error) {
+// track adds c to the open connections; false, and c closed, when the
+// listener is closed.
+func (l *Listener) track(c net.Conn) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		_ = c.Close()
+		return false
+	}
+	l.conns[c] = struct{}{}
+	return true
+}
+
+// claim takes the token's target for machineID: once, and only before it
+// expires. A token presented for another machine is burned too.
+func (l *Listener) claim(token, machineID string) (Target, error) {
 	h := HashToken(token)
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -233,27 +284,43 @@ func (l *Listener) claim(token string) (Target, error) {
 	if time.Now().After(t.Expires) {
 		return Target{}, errors.New("expired token")
 	}
+	if t.MachineID != machineID {
+		return Target{}, errors.New("the token is for another machine")
+	}
 	return t, nil
 }
 
+// handle serves one connection. It holds a handshake slot until the
+// handshake is over. Refused handshakes log at Debug: anyone who reaches
+// the port can make them.
 func (l *Listener) handle(c net.Conn) {
+	slot := true
+	release := func() {
+		if slot {
+			slot = false
+			<-l.slots
+		}
+	}
+	defer release()
 	_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
 	r := bufio.NewReader(io.LimitReader(c, 256))
 	line, err := r.ReadString('\n')
-	if err != nil || !strings.HasPrefix(line, handshake) {
-		l.log.Warn("migration relay: bad handshake", "peer", c.RemoteAddr())
+	token, machineID, ok := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(line, handshake), "\n"), " ")
+	if err != nil || !strings.HasPrefix(line, handshake) || !ok || token == "" || machineID == "" {
+		l.log.Debug("migration relay: bad handshake", "peer", c.RemoteAddr())
 		_, _ = io.WriteString(c, "ERR bad handshake\n")
 		return
 	}
-	t, err := l.claim(strings.TrimSuffix(strings.TrimPrefix(line, handshake), "\n"))
+	t, err := l.claim(token, machineID)
 	if err != nil {
-		l.log.Warn("migration relay: refused", "peer", c.RemoteAddr(), "error", err)
+		l.log.Debug("migration relay: refused", "peer", c.RemoteAddr(), "machine", machineID, "error", err)
 		_, _ = io.WriteString(c, "ERR "+err.Error()+"\n")
 		return
 	}
+	l.log.Info("migration relay: claimed", "peer", c.RemoteAddr(), "machine", t.MachineID, "epoch", t.Epoch)
 	vmm, err := net.Dial("unix", t.Socket)
 	if err != nil {
-		l.log.Error("migration relay: the target VMM", "error", err)
+		l.log.Error("migration relay: the target VMM", "machine", t.MachineID, "error", err)
 		_, _ = io.WriteString(c, "ERR the target is not receiving\n")
 		return
 	}
@@ -262,15 +329,21 @@ func (l *Listener) handle(c net.Conn) {
 		return
 	}
 	_ = c.SetDeadline(time.Time{})
+	release()
 	Splice(c, vmm)
 }
 
 // Dial connects to endpoint's listener with conf (ClientConfig) and
-// presents its token. The connection then carries the stream.
-func Dial(ctx context.Context, endpoint string, conf *tls.Config) (net.Conn, error) {
+// presents its token for machineID. The connection then carries the
+// stream. The token goes only to a listener whose certificate the CA
+// issued for the endpoint's host.
+func Dial(ctx context.Context, endpoint, machineID string, conf *tls.Config) (net.Conn, error) {
 	hostport, token, err := ParseEndpoint(endpoint)
 	if err != nil {
 		return nil, err
+	}
+	if machineID == "" || strings.ContainsAny(machineID, " \n") {
+		return nil, fmt.Errorf("migration relay: invalid machine id %q", machineID)
 	}
 	host, _, err := net.SplitHostPort(hostport)
 	if err != nil {
@@ -284,7 +357,7 @@ func Dial(ctx context.Context, endpoint string, conf *tls.Config) (net.Conn, err
 		return nil, fmt.Errorf("migration relay %s: %w", hostport, err)
 	}
 	_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
-	if _, err := io.WriteString(c, handshake+token+"\n"); err != nil {
+	if _, err := io.WriteString(c, handshake+token+" "+machineID+"\n"); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("migration relay %s: %w", hostport, err)
 	}

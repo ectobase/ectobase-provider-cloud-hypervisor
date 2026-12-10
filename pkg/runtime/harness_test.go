@@ -253,21 +253,42 @@ func (c *session) WaitFor(t testing.TB, want string, timeout time.Duration) stri
 	return chtest.WaitOutput(t, c.Output, want, timeout)
 }
 
+// guestRun runs cmd in the guest once and returns what the guest printed
+// from then on, up to the end of cmd. A unique marker ends each run, so an
+// earlier run's marker never matches.
+func guestRun(t *testing.T, g guest, cmd string) string {
+	t.Helper()
+	tag := strings.ToUpper(strings.ReplaceAll(unique("done"), "-", ""))
+	before := len(g.Output())
+	// The shell expands $((1)), so the echoed command line never holds the
+	// marker the output does.
+	g.Send(t, fmt.Sprintf("%s; echo %s-$((1))", cmd, tag))
+	out := g.WaitFor(t, tag+"-1\r", 30*time.Second)
+	return out[min(before, len(out)):]
+}
+
 // guestHas runs cmd in the guest until its output contains want, for up to
 // 30 s.
 func guestHas(t *testing.T, g guest, cmd, want string) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
-	for n := 0; ; n++ {
-		g.Send(t, fmt.Sprintf("%s; echo DONE-$((%d))", cmd, n))
-		out := g.WaitFor(t, fmt.Sprintf("DONE-%d\r", n), 30*time.Second)
-		start := strings.LastIndex(out, fmt.Sprintf("echo DONE-$((%d))", n))
-		if strings.Contains(out[start:], want) {
+	for {
+		out := guestRun(t, g, cmd)
+		if strings.Contains(out, want) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the guest's %q never showed %q:\n%s", cmd, want, out[start:])
+			t.Fatalf("the guest's %q never showed %q:\n%s", cmd, want, out)
 		}
 		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// guestLacks checks, once, that cmd's output in the guest does not contain
+// unwanted.
+func guestLacks(t *testing.T, g guest, cmd, unwanted string) {
+	t.Helper()
+	if out := guestRun(t, g, cmd); strings.Contains(out, unwanted) {
+		t.Fatalf("the guest's %q shows %q:\n%s", cmd, unwanted, out)
 	}
 }

@@ -1,0 +1,118 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package chapi
+
+// The VM states of VmInfo.State (cloud-hypervisor's VmState). A VM that was
+// shut down, by vm.shutdown or by the guest, is Created again.
+const (
+	StateCreated  = "Created"
+	StateRunning  = "Running"
+	StateShutdown = "Shutdown"
+	StatePaused   = "Paused"
+)
+
+// VmConfig is the part of cloud-hypervisor's VmConfig the provider uses.
+type VmConfig struct {
+	Cpus    *CpusConfig    `json:"cpus,omitempty"`
+	Memory  *MemoryConfig  `json:"memory,omitempty"`
+	Payload PayloadConfig  `json:"payload"`
+	Disks   []DiskConfig   `json:"disks,omitempty"`
+	Net     []NetConfig    `json:"net,omitempty"`
+	Serial  *ConsoleConfig `json:"serial,omitempty"`
+	Console *ConsoleConfig `json:"console,omitempty"`
+}
+
+// PayloadConfig is what the VM boots.
+type PayloadConfig struct {
+	Firmware string `json:"firmware,omitempty"`
+}
+
+// CpusConfig sizes the vCPUs.
+type CpusConfig struct {
+	BootVcpus int `json:"boot_vcpus"`
+	MaxVcpus  int `json:"max_vcpus"`
+}
+
+// MemoryConfig sizes guest memory. Shared memory is required by vhost-user
+// devices (CH: "Using vhost-user requires using shared memory or huge
+// pages").
+type MemoryConfig struct {
+	Size   int64 `json:"size"`
+	Shared bool  `json:"shared,omitempty"`
+}
+
+// DiskConfig is a virtio-blk device: a file (Path, ImageType "Raw") or a
+// vhost-user-blk socket (VhostUser, VhostSocket).
+type DiskConfig struct {
+	ID       string `json:"id,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Readonly bool   `json:"readonly,omitempty"`
+	// Direct opens the file O_DIRECT, past the host's page cache.
+	Direct      bool   `json:"direct,omitempty"`
+	VhostUser   bool   `json:"vhost_user,omitempty"`
+	VhostSocket string `json:"vhost_socket,omitempty"`
+	ImageType   string `json:"image_type,omitempty"`
+}
+
+// NetConfig is a virtio-net device. A tap is never named: its file
+// descriptors are passed with the request (AddNet), so that a migration
+// target can pass its own (ReceiveMigrationData.ExternalFds).
+type NetConfig struct {
+	ID          string `json:"id,omitempty"`
+	Mac         string `json:"mac,omitempty"`
+	Mtu         int    `json:"mtu,omitempty"`
+	NumQueues   int    `json:"num_queues,omitempty"`
+	VhostUser   bool   `json:"vhost_user,omitempty"`
+	VhostSocket string `json:"vhost_socket,omitempty"`
+}
+
+// ConsoleConfig is the serial port or the virtio console: Mode "Socket"
+// with Socket, or "Off".
+type ConsoleConfig struct {
+	Mode   string `json:"mode"`
+	Socket string `json:"socket,omitempty"`
+}
+
+// VmInfo is vm.info's answer.
+type VmInfo struct {
+	Config VmConfig `json:"config"`
+	State  string   `json:"state"`
+}
+
+// PingResponse is vmm.ping's answer.
+type PingResponse struct {
+	BuildVersion string `json:"build_version"`
+	Version      string `json:"version"`
+	Pid          int64  `json:"pid"`
+}
+
+// SendMigrationData starts a migration (vm.send-migration).
+type SendMigrationData struct {
+	DestinationURL string `json:"destination_url"`
+}
+
+// ReceiveMigrationData prepares a migration target
+// (vm.receive-migration).
+type ReceiveMigrationData struct {
+	ReceiverURL string          `json:"receiver_url"`
+	ExternalFds []ExternalFdSet `json:"external_fds,omitempty"`
+}
+
+// ExternalFdSet announces ExpectedFds file descriptors, passed with the
+// request, for the net device Target.Net.ID. The descriptors of all sets
+// are passed in the order of the sets.
+type ExternalFdSet struct {
+	Target      ExternalFdTarget `json:"target"`
+	ExpectedFds int              `json:"expected_fds"`
+}
+
+// ExternalFdTarget names the device whose descriptors are replaced.
+type ExternalFdTarget struct {
+	Net *DeviceID `json:"Net,omitempty"`
+}
+
+// DeviceID is a device's id.
+type DeviceID struct {
+	ID string `json:"id"`
+}

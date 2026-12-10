@@ -138,8 +138,8 @@ type Server struct {
 	// exited are the machines whose VMM's end was logged.
 	exitedMu sync.Mutex
 	exited   map[string]bool
-	// chVersion is the VMM's version line, for the migration group.
-	chVersion string
+	// group is the migration group, with live migration enabled.
+	group string
 	// relayHook wraps the source's relay connection (tests).
 	relayHook func(net.Conn) net.Conn
 }
@@ -163,6 +163,12 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("runtime: %s --version: %w", cfg.CloudHypervisor, err)
 	}
+	var group string
+	if cfg.Migration != nil {
+		if group, err = migrationGroup(strings.TrimSpace(string(out)), cfg.Firmware); err != nil {
+			return nil, fmt.Errorf("runtime: the migration group: %w", err)
+		}
+	}
 	store, err := vmstate.Open(cfg.StateDir)
 	if err != nil {
 		return nil, err
@@ -181,7 +187,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	s := &Server{
 		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
 		tracker: tracker, locks: map[string]*sync.Mutex{}, bg: map[string]*task{}, exited: map[string]bool{},
-		chVersion: strings.TrimSpace(string(out)),
+		group: group,
 	}
 	if err := s.adopt(ctx); err != nil {
 		s.Close()

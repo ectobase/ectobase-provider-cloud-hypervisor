@@ -41,28 +41,21 @@ func (s *Server) registerIdentity(g *grpc.Server) {
 	identityv1alpha1.RegisterIdentityServer(g, &identity{s: s})
 }
 
-// Capabilities are the endpoint's capabilities: live migration (unless
-// disabled), the network device kinds it plugs, and its migration group.
-func (s *Server) Capabilities() (map[string]string, error) {
-	group, err := s.migrationGroup()
-	if err != nil {
-		return nil, err
-	}
+// Capabilities are the endpoint's capabilities: the network device kinds
+// it plugs and, with live migration enabled, live migration and the
+// migration group.
+func (s *Server) Capabilities() map[string]string {
 	caps := map[string]string{
-		CapabilityDeviceKinds:    corev1alpha1.DeviceKind_DEVICE_KIND_TAP.String() + "," + corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER.String(),
-		CapabilityMigrationGroup: group,
+		CapabilityDeviceKinds: corev1alpha1.DeviceKind_DEVICE_KIND_TAP.String() + "," + corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER.String(),
 	}
 	if s.cfg.Migration != nil {
 		caps[CapabilityLiveMigration] = "true"
+		caps[CapabilityMigrationGroup] = s.group
 	}
-	return caps, nil
+	return caps
 }
 
 func (i *identity) GetInfo(context.Context, *identityv1alpha1.GetInfoRequest) (*identityv1alpha1.GetInfoResponse, error) {
-	caps, err := i.s.Capabilities()
-	if err != nil {
-		return nil, unavailable("capabilities: %v", err)
-	}
 	return &identityv1alpha1.GetInfoResponse{
 		Provider: version.Provider,
 		Version:  version.Version,
@@ -70,7 +63,7 @@ func (i *identity) GetInfo(context.Context, *identityv1alpha1.GetInfoRequest) (*
 			string(identityv1alpha1.File_ectobase_eri_identity_v1alpha1_identity_proto.Services().ByName("Identity").FullName()),
 			string(machinev1alpha1.File_ectobase_eri_machine_v1alpha1_machine_proto.Services().ByName("MachineRuntime").FullName()),
 		},
-		Capabilities:    caps,
+		Capabilities:    i.s.Capabilities(),
 		ContractVersion: ContractVersion,
 	}, nil
 }
@@ -83,7 +76,7 @@ func (i *identity) Probe(ctx context.Context, _ *identityv1alpha1.ProbeRequest) 
 
 // migrationGroup hashes what a live migration needs equal on both hosts:
 // the CPU, the VMM version and the firmware.
-func (s *Server) migrationGroup() (string, error) {
+func migrationGroup(chVersion, firmware string) (string, error) {
 	cpuinfo, err := os.Open("/proc/cpuinfo")
 	if err != nil {
 		return "", err
@@ -93,11 +86,11 @@ func (s *Server) migrationGroup() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	fw, err := os.ReadFile(s.cfg.Firmware)
+	fw, err := os.ReadFile(firmware)
 	if err != nil {
 		return "", err
 	}
-	return MigrationGroup(cpu, s.chVersion, fw), nil
+	return MigrationGroup(cpu, chVersion, fw), nil
 }
 
 // MigrationGroup is the migration-group capability: the SHA-256 of the

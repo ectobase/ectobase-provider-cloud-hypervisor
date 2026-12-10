@@ -15,9 +15,10 @@ import (
 
 func TestGetInfo(t *testing.T) {
 	live, off := newHost(t, certtest.NewCA(t)), newHost(t, nil)
-	var groups []string
 	for _, tt := range []struct {
-		h    *host
+		h *host
+		// live is the live-migration capability; the migration group is
+		// reported only with it.
 		live string
 	}{{live, "true"}, {off, ""}} {
 		info, err := identityv1alpha1.NewIdentityClient(tt.h.conn).GetInfo(t.Context(), &identityv1alpha1.GetInfoRequest{})
@@ -26,16 +27,24 @@ func TestGetInfo(t *testing.T) {
 		}
 		caps := info.GetCapabilities()
 		if info.GetProvider() != version.Provider || info.GetContractVersion() != "v1alpha1" ||
-			caps[CapabilityLiveMigration] != tt.live || caps[CapabilityDeviceKinds] != "DEVICE_KIND_TAP,DEVICE_KIND_VHOST_USER" || len(caps[CapabilityMigrationGroup]) != 64 {
+			caps[CapabilityLiveMigration] != tt.live || caps[CapabilityDeviceKinds] != "DEVICE_KIND_TAP,DEVICE_KIND_VHOST_USER" {
 			t.Fatalf("GetInfo = %v", info)
 		}
-		groups = append(groups, caps[CapabilityMigrationGroup])
+		group, ok := caps[CapabilityMigrationGroup]
+		switch {
+		case tt.live != "" && len(group) != 64:
+			t.Fatalf("the migration group of a live-migration host: %q", group)
+		case tt.live == "" && ok:
+			t.Fatalf("a host without live migration reports the migration group %q", group)
+		}
 		probe, err := identityv1alpha1.NewIdentityClient(tt.h.conn).Probe(t.Context(), &identityv1alpha1.ProbeRequest{})
 		if err != nil || !probe.GetReady() {
 			t.Fatalf("Probe = %v, %v", probe, err)
 		}
 	}
-	if groups[0] != groups[1] {
+	// Two providers of one host are in one group.
+	other := newHost(t, certtest.NewCA(t))
+	if live.srv.Capabilities()[CapabilityMigrationGroup] != other.srv.Capabilities()[CapabilityMigrationGroup] {
 		t.Fatal("two providers of one host report different migration groups")
 	}
 }

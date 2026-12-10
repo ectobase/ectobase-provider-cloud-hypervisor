@@ -1,0 +1,109 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package launcher_test
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"os"
+	"os/exec"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+)
+
+// userSystemd connects to the user's manager with a prefix of its own.
+func userSystemd(t *testing.T) *launcher.Systemd {
+	t.Helper()
+	chtest.RequireSystemd(t)
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	s, err := launcher.NewSystemd(t.Context(), launcher.SystemdOptions{User: true, Prefix: "ectobase-test-" + hex.EncodeToString(b) + "-", StopTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	return s
+}
+
+func waitState(t *testing.T, s *launcher.Systemd, id string, want launcher.State) launcher.Status {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, err := s.Status(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.State == want {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("unit %s is %+v, want %v", id, st, want)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestUserManager(t *testing.T) {
+	s := userSystemd(t)
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	dir := t.TempDir()
+	spec := func(script string) launcher.Spec {
+		return launcher.Spec{Argv: []string{sh, "-c", script}, Dir: dir, Limits: launcher.Limits{MemoryMax: 64 << 20, CPUQuota: time.Second, CPUWeight: 100}}
+	}
+	t.Cleanup(func() {
+		for _, id := range []string{"run", "exit3", "exit0"} {
+			_ = s.Kill(ctx, id)
+		}
+	})
+
+	if err := s.Start(ctx, "run", spec("echo $PWD > pwd; exec sleep 600")); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, s, "run", launcher.Running)
+	if err := s.Start(ctx, "run", spec("exit 0")); err != launcher.ErrExists {
+		t.Fatalf("second Start: %v, want ErrExists", err)
+	}
+	if err := s.Start(ctx, "exit3", spec("exit 3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(ctx, "exit0", spec("exit 0")); err != nil {
+		t.Fatal(err)
+	}
+	if st := waitState(t, s, "exit3", launcher.Exited); st.ExitCode != 3 {
+		t.Fatalf("exit3: %+v", st)
+	}
+	if st := waitState(t, s, "exit0", launcher.Exited); st.ExitCode != 0 || st.Signal != 0 {
+		t.Fatalf("exit0: %+v", st)
+	}
+	if data, err := os.ReadFile(dir + "/pwd"); err != nil || string(data) != dir+"\n" {
+		t.Fatalf("the working directory: %q, %v", data, err)
+	}
+	ids, err := s.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(ids)
+	if !slices.Equal(ids, []string{"exit0", "exit3", "run"}) {
+		t.Fatalf("List = %v", ids)
+	}
+
+	if err := s.Kill(ctx, "run"); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, s, "run", launcher.Unknown)
+	for _, id := range []string{"exit3", "exit0", "never"} {
+		if err := s.Stop(ctx, id); err != nil {
+			t.Fatalf("Stop(%s): %v", id, err)
+		}
+		waitState(t, s, id, launcher.Unknown)
+	}
+}

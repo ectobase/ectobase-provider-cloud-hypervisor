@@ -118,7 +118,7 @@ if [ "$verdict" = PASS ]; then
 	send "$R/$src" 'touch /stop'
 	waitfor "$R/$src/serial.out" 'WROTE ' 30
 	n=$(grep -a 'WROTE ' "$R/$src/serial.out" | tail -1 | tr -dc '0-9')
-	bad=$(dd if="$R/data.raw" bs=512 count="$n" status=none | awk '{sub(/ +$/,""); if ($0 != "blk-" NR-1) b++} END {print b+0}')
+	bad=$(dd if="$R/data.raw" bs=512 count="$n" status=none | awk -v n="$n" '{sub(/ +$/,""); if ($0 != "blk-" NR-1) b++} END {if (NR != n) b += (NR < n ? n - NR : NR - n); print b+0}')
 	[ "$bad" = 0 ] || verdict="FAIL: $bad of $n counter blocks are wrong"
 	echo "the guest wrote $n blocks; $bad wrong"
 fi

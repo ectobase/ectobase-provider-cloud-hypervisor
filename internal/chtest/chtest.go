@@ -56,9 +56,13 @@ func missing(t testing.TB, format string, args ...any) {
 }
 
 // Require returns the environment of a test that runs cloud-hypervisor on
-// /dev/kvm, or skips the test.
+// /dev/kvm, or skips the test. In a package whose TestMain is InUserNS, it
+// also skips when no user and network namespace could be entered.
 func Require(t testing.TB) Env {
 	t.Helper()
+	if noNamespace != "" {
+		missing(t, "no user and network namespace: %s", noNamespace)
+	}
 	e := Env{
 		CloudHypervisor: os.Getenv(EnvCloudHypervisor),
 		Firmware:        os.Getenv(EnvFirmware),
@@ -127,7 +131,9 @@ func CopyGuest(t testing.TB, e Env, path string) {
 // re-executes the test binary under unshare(1) and returns its exit code.
 // cloud-hypervisor, started by the user's systemd manager, stays outside;
 // tap descriptors reach it over its API socket. As root (CI as root, or
-// already re-executed) it runs the tests directly.
+// already re-executed) it runs the tests directly. Where `unshare -rn true`
+// is missing or fails, it fails under EnvRequire; otherwise it runs the
+// tests, and Require skips each integration test, saying why.
 func InUserNS(m *testing.M) int {
 	if os.Getenv(envInUserNS) == "1" {
 		// A new network namespace has its loopback down.
@@ -140,9 +146,15 @@ func InUserNS(m *testing.M) int {
 	if os.Geteuid() == 0 {
 		return m.Run()
 	}
-	unshare, err := exec.LookPath("unshare")
+	unshare, err := usableUnshare()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "chtest: unshare(1) not found; running without a network namespace")
+		if os.Getenv(EnvRequire) == "1" {
+			fmt.Fprintf(os.Stderr, "chtest: integration environment missing: no user and network namespace: %v\n", err)
+			return 1
+		}
+		// Every test that needs the namespace skips, saying why (Require).
+		noNamespace = err.Error()
+		fmt.Fprintf(os.Stderr, "chtest: no user and network namespace (%v); the integration tests skip\n", err)
 		return m.Run()
 	}
 	cmd := exec.Command(unshare, append([]string{"--user", "--map-root-user", "--net", "--", os.Args[0]}, os.Args[1:]...)...)
@@ -157,6 +169,23 @@ func InUserNS(m *testing.M) int {
 		return 1
 	}
 	return 0
+}
+
+// noNamespace is why InUserNS could not enter a user and network namespace,
+// "" when it did or was not used. Require skips (or fails) a test then.
+var noNamespace string
+
+// usableUnshare returns unshare(1)'s path once `unshare -rn true` succeeds:
+// unprivileged user namespaces may be missing or disabled.
+func usableUnshare() (string, error) {
+	path, err := exec.LookPath("unshare")
+	if err != nil {
+		return "", fmt.Errorf("unshare(1) not found: %w", err)
+	}
+	if out, err := exec.Command(path, "-rn", "true").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("unshare -rn true: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return path, nil
 }
 
 // Serial is a connection to a VM's serial socket. cloud-hypervisor replays

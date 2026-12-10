@@ -138,3 +138,33 @@ func TestWriteFileAtomicLeavesNoTemporaryFile(t *testing.T) {
 		t.Fatalf("content %q", data)
 	}
 }
+
+func TestBadIDsNameNoDirectory(t *testing.T) {
+	root := t.TempDir()
+	s, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveSubjects(map[string]subject.SubjectState{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"", ".", "..", "../x", "a/b", ".hidden"} {
+		if err := s.Remove(id); err == nil {
+			t.Errorf("Remove(%q) succeeded", id)
+		}
+		if _, err := s.Load(id); err == nil || errors.Is(err, ErrNoRecord) {
+			t.Errorf("Load(%q) = %v, want an invalid id", id, err)
+		}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("Dir(%q) did not panic", id)
+				}
+			}()
+			_ = s.Dir(id)
+		}()
+	}
+	if _, err := os.Stat(filepath.Join(root, "node.json")); err != nil {
+		t.Fatalf("the state directory after the Removes: %v", err)
+	}
+}

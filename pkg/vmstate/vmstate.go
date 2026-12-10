@@ -132,11 +132,28 @@ func Open(root string) (*Store, error) {
 // Root is the state directory.
 func (s *Store) Root() string { return s.root }
 
-// Dir is machine id's directory, the working directory of its VMM.
-func (s *Store) Dir(id string) string { return filepath.Join(s.root, "vm", id) }
+// Dir is machine id's directory, the working directory of its VMM. It
+// panics on an id that ValidID refuses: callers check ids first.
+func (s *Store) Dir(id string) string {
+	if !ValidID(id) {
+		panic(fmt.Sprintf("vmstate: invalid machine id %q", id))
+	}
+	return filepath.Join(s.root, "vm", id)
+}
+
+// checkID refuses an id that ValidID refuses.
+func checkID(id string) error {
+	if !ValidID(id) {
+		return fmt.Errorf("invalid machine id %q", id)
+	}
+	return nil
+}
 
 // Load reads machine id's record; ErrNoRecord when it has none.
 func (s *Store) Load(id string) (*Record, error) {
+	if err := checkID(id); err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(filepath.Join(s.Dir(id), "state.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNoRecord
@@ -156,22 +173,40 @@ func (s *Store) Load(id string) (*Record, error) {
 
 // Save writes r, creating its directory.
 func (s *Store) Save(r *Record) error {
-	if !ValidID(r.Ref.ID) {
-		return fmt.Errorf("invalid machine id %q", r.Ref.ID)
+	if err := checkID(r.Ref.ID); err != nil {
+		return err
 	}
 	r.Version = RecordVersion
 	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(s.Dir(r.Ref.ID), 0o700); err != nil {
+	if err := s.mkdir(r.Ref.ID); err != nil {
 		return err
 	}
 	return WriteFileAtomic(filepath.Join(s.Dir(r.Ref.ID), "state.json"), data)
 }
 
+// mkdir creates machine id's directory and, when it is new, fsyncs
+// <root>/vm, so the directory survives a crash with the record in it.
+func (s *Store) mkdir(id string) error {
+	err := os.Mkdir(s.Dir(id), 0o700)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return syncDir(filepath.Join(s.root, "vm"))
+}
+
 // Remove deletes machine id's directory and everything in it.
-func (s *Store) Remove(id string) error { return os.RemoveAll(s.Dir(id)) }
+func (s *Store) Remove(id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	return os.RemoveAll(s.Dir(id))
+}
 
 // IDs lists the machines with a directory, sorted.
 func (s *Store) IDs() ([]string, error) {
@@ -260,6 +295,11 @@ func WriteFileAtomic(path string, data []byte) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
+	return syncDir(dir)
+}
+
+// syncDir fsyncs the directory dir.
+func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

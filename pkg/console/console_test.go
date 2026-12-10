@@ -263,3 +263,58 @@ func TestPumpOutErrorEnds(t *testing.T) {
 		t.Fatal("Pump did not end when out failed")
 	}
 }
+
+// A client that closes its input while the VM is off (no socket) ends the
+// session at once.
+func TestPumpEndsWhenInputClosesWhileOff(t *testing.T) {
+	path := filepath.Join(socketDir(t), "serial.sock")
+	in := make(chan []byte)
+	done := make(chan error, 1)
+	go func() { done <- Pump(t.Context(), path, in, func([]byte) error { return nil }) }()
+	time.Sleep(3 * retry)
+	close(in)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Pump: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Pump did not end when its input closed while the VM was off")
+	}
+}
+
+// Input sent while the VM is off reaches the guest once it is up.
+func TestPumpKeepsInputWhileOff(t *testing.T) {
+	path := filepath.Join(socketDir(t), "serial.sock")
+	var mu sync.Mutex
+	var out bytes.Buffer
+	in := make(chan []byte)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Pump(ctx, path, in, func(b []byte) error { mu.Lock(); defer mu.Unlock(); out.Write(b); return nil })
+	}()
+	sent := make(chan struct{})
+	go func() { in <- []byte("early\n"); close(sent) }()
+	time.Sleep(3 * retry)
+	guest(t, path)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		got := out.String()
+		mu.Unlock()
+		if strings.Contains(got, "EARLY") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the guest never got the early input: %q", got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	<-sent
+	close(in)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

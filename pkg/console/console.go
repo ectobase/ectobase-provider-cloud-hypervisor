@@ -47,34 +47,60 @@ func (s *Sessions) Acquire(id string) (release func(), ok bool) {
 	}, true
 }
 
+// maxPending is how much input Pump keeps while the VM is off; the rest
+// is dropped.
+const maxPending = 64 << 10
+
 // Pump carries the console of the serial socket at path: in is written to
 // the guest, the guest's output goes to out. It redials while the socket
-// is gone (the VM is off). It returns when ctx ends, in is closed, or out
+// is gone (the VM is off), keeping up to 64 KiB of input meanwhile for the
+// guest that comes up. It returns when ctx ends, in is closed, or out
 // fails; out is never called after Pump returned.
 func Pump(ctx context.Context, path string, in <-chan []byte, out func([]byte) error) error {
+	var pending []byte
 	for {
-		conn, err := dial(ctx, path)
-		if err != nil {
+		conn, done, err := dial(ctx, path, in, &pending)
+		if done || err != nil {
 			return err
 		}
-		done, err := pumpOnce(ctx, conn, in, out)
+		if len(pending) > 0 {
+			// A write to a socket that went away fails; the reader sees it.
+			_, _ = conn.Write(pending)
+			pending = nil
+		}
+		done, err = pumpOnce(ctx, conn, in, out)
 		if done || err != nil {
 			return err
 		}
 	}
 }
 
-func dial(ctx context.Context, path string) (net.Conn, error) {
+// dial connects to the socket at path, retrying while it is gone. Input
+// that comes meanwhile is kept in pending; done reports that in closed.
+func dial(ctx context.Context, path string, in <-chan []byte, pending *[]byte) (conn net.Conn, done bool, err error) {
 	var d net.Dialer
 	for {
 		conn, err := d.DialContext(ctx, "unix", path)
 		if err == nil {
-			return conn, nil
+			return conn, false, nil
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(retry):
+		wait := time.NewTimer(retry)
+		for waiting := true; waiting; {
+			select {
+			case <-ctx.Done():
+				wait.Stop()
+				return nil, true, ctx.Err()
+			case data, ok := <-in:
+				if !ok {
+					wait.Stop()
+					return nil, true, nil
+				}
+				if n := min(len(data), maxPending-len(*pending)); n > 0 {
+					*pending = append(*pending, data[:n]...)
+				}
+			case <-wait.C:
+				waiting = false
+			}
 		}
 	}
 }

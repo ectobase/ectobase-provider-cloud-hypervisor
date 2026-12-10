@@ -26,7 +26,7 @@ type Sessions struct {
 }
 
 // Acquire takes machine id's session; false when one is open. Call release
-// when the session ends.
+// when the session ends; calling it again does nothing.
 func (s *Sessions) Acquire(id string) (release func(), ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -37,17 +37,20 @@ func (s *Sessions) Acquire(id string) (release func(), ok bool) {
 		s.busy = map[string]bool{}
 	}
 	s.busy[id] = true
+	var once sync.Once
 	return func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		delete(s.busy, id)
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			delete(s.busy, id)
+		})
 	}, true
 }
 
 // Pump carries the console of the serial socket at path: in is written to
 // the guest, the guest's output goes to out. It redials while the socket
 // is gone (the VM is off). It returns when ctx ends, in is closed, or out
-// fails.
+// fails; out is never called after Pump returned.
 func Pump(ctx context.Context, path string, in <-chan []byte, out func([]byte) error) error {
 	for {
 		conn, err := dial(ctx, path)
@@ -55,7 +58,6 @@ func Pump(ctx context.Context, path string, in <-chan []byte, out func([]byte) e
 			return err
 		}
 		done, err := pumpOnce(ctx, conn, in, out)
-		_ = conn.Close()
 		if done || err != nil {
 			return err
 		}
@@ -77,9 +79,15 @@ func dial(ctx context.Context, path string) (net.Conn, error) {
 	}
 }
 
-// pumpOnce carries one connection. done reports that the session ended
-// (ctx, in closed or out failed) rather than the socket.
+
+// pumpOnce carries one connection and closes it. done reports that the
+// session ended (ctx, in closed or out failed) rather than the socket. It
+// returns only after its reader stopped, so out is never called afterwards.
+// ctx's end closes conn, which also fails a write blocked on a guest that
+// does not read.
 func pumpOnce(ctx context.Context, conn net.Conn, in <-chan []byte, out func([]byte) error) (done bool, err error) {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	outErr := make(chan error, 1)
 	go func() {
 		buf := make([]byte, 4096)
@@ -97,20 +105,26 @@ func pumpOnce(ctx context.Context, conn net.Conn, in <-chan []byte, out func([]b
 			}
 		}
 	}()
+	// finish closes conn and waits for the reader to stop.
+	finish := func() { _ = conn.Close(); <-outErr }
 	for {
 		select {
 		case <-ctx.Done():
+			finish()
 			return true, ctx.Err()
 		case err := <-outErr:
+			_ = conn.Close()
 			if err != nil {
 				return true, err
 			}
 			return false, nil
 		case data, ok := <-in:
 			if !ok {
+				finish()
 				return true, nil
 			}
-			// A write to a socket that went away fails; the reader sees it too.
+			// A write to a socket that went away fails; the reader sees it
+			// too.
 			_, _ = conn.Write(data)
 		}
 	}

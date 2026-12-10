@@ -137,7 +137,7 @@ type Server struct {
 	// chVersion is the VMM's version line, for the migration group.
 	chVersion string
 	// relayHook wraps the source's relay connection (tests).
-	relayHook func(net.Conn) net.Conn //nolint:unused // used from plan Task 16
+	relayHook func(net.Conn) net.Conn
 }
 
 // New opens the state directory, restores the epoch tracker, and

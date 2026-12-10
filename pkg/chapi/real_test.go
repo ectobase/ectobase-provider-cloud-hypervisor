@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -101,19 +102,28 @@ func TestAgainstCloudHypervisor(t *testing.T) {
 	if err := c.RemoveDevice(ctx, "vol-data"); err != nil {
 		t.Fatal(err)
 	}
+	// The config drops the device at once; the device tree once the guest
+	// ejected it.
+	if info, err := c.Info(ctx); err != nil || info.Disk("vol-data") != nil {
+		t.Fatalf("the config after RemoveDevice: %+v, %v", info, err)
+	}
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		info, err := c.Info(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(info.Config.Disks) == 1 {
+		if !info.Has("vol-data") {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the guest did not eject vol-data: %+v", info.Config.Disks)
+			t.Fatalf("the guest did not eject vol-data: %+v", info.DeviceTree)
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+	serial.Send(t, "ls /sys/block; echo EJECTED-$((1))")
+	if out := serial.WaitFor(t, "EJECTED-1\r", 10*time.Second); strings.Contains(out[strings.LastIndex(out, "EJECTED-$((1))"):], "vdb") {
+		t.Fatalf("the guest still has vdb once the device tree dropped it:\n%s", out)
 	}
 
 	if err := c.PowerButton(ctx); err != nil {

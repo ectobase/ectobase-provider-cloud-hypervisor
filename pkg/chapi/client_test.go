@@ -259,3 +259,26 @@ func TestTimeoutCapsALaterDeadline(t *testing.T) {
 		t.Fatalf("Ping with an hour's deadline took %v, past the client's Timeout", d)
 	}
 }
+
+// A removed device leaves the config at once, and the device tree once the
+// guest ejected it.
+func TestInfoHas(t *testing.T) {
+	f, c := newFake(t)
+	f.answer("vm.info", 200, `{"config":{"payload":{"firmware":"/fw"},"disks":[{"id":"vol-a","path":"vol-a.img"}]},"state":"Running",`+
+		`"device_tree":{"vol-a":{"id":"vol-a","children":[],"pci_bdf":"0000:00:04.0"},"vol-b":{"id":"vol-b","children":[],"pci_bdf":"0000:00:05.0"}}}`)
+	info, err := c.Info(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"vol-a": true, "vol-b": true, "vol-c": false} {
+		if got := info.Has(id); got != want {
+			t.Errorf("Has(%s) = %v, want %v", id, got, want)
+		}
+	}
+	if d := info.Disk("vol-a"); d == nil || d.Path != "vol-a.img" {
+		t.Errorf("Disk(vol-a) = %+v", d)
+	}
+	if d := info.Disk("vol-b"); d != nil {
+		t.Errorf("Disk(vol-b) = %+v, want none: it is being ejected", d)
+	}
+}

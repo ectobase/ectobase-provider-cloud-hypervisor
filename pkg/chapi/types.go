@@ -78,6 +78,44 @@ type ConsoleConfig struct {
 type VmInfo struct {
 	Config VmConfig `json:"config"`
 	State  string   `json:"state"`
+	// DeviceTree is the booted VM's devices by id. vm.remove-device drops
+	// a device from Config at once, but from the device tree only once the
+	// guest ejected it.
+	DeviceTree map[string]DeviceNode `json:"device_tree,omitempty"`
+}
+
+// DeviceNode is a device of the device tree.
+type DeviceNode struct {
+	ID string `json:"id"`
+}
+
+// Has reports whether the VM has device id: in its config, or in its
+// device tree while the guest has not ejected it.
+func (i *VmInfo) Has(id string) bool {
+	if _, ok := i.DeviceTree[id]; ok {
+		return true
+	}
+	return i.Disk(id) != nil || i.Net(id) != nil
+}
+
+// Disk is the config's disk id, or nil.
+func (i *VmInfo) Disk(id string) *DiskConfig {
+	for k := range i.Config.Disks {
+		if i.Config.Disks[k].ID == id {
+			return &i.Config.Disks[k]
+		}
+	}
+	return nil
+}
+
+// Net is the config's net id, or nil.
+func (i *VmInfo) Net(id string) *NetConfig {
+	for k := range i.Config.Net {
+		if i.Config.Net[k].ID == id {
+			return &i.Config.Net[k]
+		}
+	}
+	return nil
 }
 
 // PingResponse is vmm.ping's answer.

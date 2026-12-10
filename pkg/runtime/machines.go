@@ -1,0 +1,224 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"errors"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/chapi"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
+)
+
+// CreateMachine acquires the machine and, for an ACTIVE one, brings its
+// VM up; a MIGRATION_TARGET waits for PrepareMigration. The identity is
+// ref, mode, resources and ignition: a repeated Create returns the current
+// machine, and resumes a Create that a crash interrupted.
+func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateMachineRequest) (*machinev1alpha1.CreateMachineResponse, error) {
+	ref := req.GetRef()
+	if err := checkRef(ref); err != nil {
+		return nil, err
+	}
+	mode, err := grantMode(req.GetMode())
+	if err != nil {
+		return nil, err
+	}
+	spec := req.GetSpec()
+	if err := validateSpec(spec); err != nil {
+		return nil, err
+	}
+	if err := checkDir(s.store.Dir(ref.GetId())); err != nil {
+		return nil, err
+	}
+	unlock := s.lock(ref.GetId())
+	defer unlock()
+
+	rec, err := s.store.Load(ref.GetId())
+	if err != nil && !errors.Is(err, vmstate.ErrNoRecord) {
+		return nil, unavailable("reading machine %s: %v", ref.GetId(), err)
+	}
+	if rec != nil && rec.Ref.MachineID != ref.GetMachineId() {
+		return nil, eristatus.Conflict("machine %s already exists for machine_id %s", ref.GetId(), rec.Ref.MachineID)
+	}
+	if err := s.withSubject(ref.GetMachineId(), func(t *subject.Tracker) error {
+		return t.Acquire(ref.GetMachineId(), ref.GetId(), ref.GetEpoch(), mode)
+	}); err != nil {
+		return nil, err
+	}
+	if rec != nil {
+		stored, err := rec.MachineSpec()
+		if err != nil {
+			return nil, unavailable("%v", err)
+		}
+		if !proto.Equal(stored.GetResources(), spec.GetResources()) || !bytes.Equal(stored.GetIgnition(), spec.GetIgnition()) {
+			return nil, eristatus.Conflict("machine %s already exists with different resources or ignition", ref.GetId())
+		}
+		if rec.Mode == subject.Active && !rec.Created {
+			if err := s.realize(ctx, rec); err != nil {
+				return nil, err
+			}
+		}
+		return &machinev1alpha1.CreateMachineResponse{Machine: s.observe(ctx, rec)}, nil
+	}
+
+	rec = &vmstate.Record{Ref: vmstate.Ref{ID: ref.GetId(), MachineID: ref.GetMachineId(), Epoch: ref.GetEpoch()}, Mode: mode}
+	if vols := spec.GetVolumes(); len(vols) > 0 {
+		rec.Boot = vols[0].GetName()
+	}
+	if err := rec.SetMachineSpec(spec); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "spec: %v", err)
+	}
+	if err := s.store.Save(rec); err != nil {
+		return nil, unavailable("saving machine %s: %v", ref.GetId(), err)
+	}
+	if mode == subject.Active {
+		if err := s.realize(ctx, rec); err != nil {
+			return nil, err
+		}
+	}
+	return &machinev1alpha1.CreateMachineResponse{Machine: s.observe(ctx, rec)}, nil
+}
+
+// DeleteMachine kills the machine's VM, removes its directory, and
+// releases the holder; the subject's tombstones stay. Like every cleanup
+// verb it succeeds for unknown machines.
+func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteMachineRequest) (*machinev1alpha1.DeleteMachineResponse, error) {
+	ref := req.GetRef()
+	if !vmstate.ValidID(ref.GetId()) {
+		// No record can have that id.
+		if ref.GetMachineId() != "" {
+			if err := s.withSubject(ref.GetMachineId(), func(t *subject.Tracker) error { t.Release(ref.GetMachineId(), ref.GetId()); return nil }); err != nil {
+				return nil, err
+			}
+		}
+		return &machinev1alpha1.DeleteMachineResponse{}, nil
+	}
+	unlock := s.lock(ref.GetId())
+	defer unlock()
+	s.stopAllBackground(ref.GetId())
+	subj := ref.GetMachineId()
+	rec, err := s.store.Load(ref.GetId())
+	switch {
+	case err == nil:
+		subj = rec.Ref.MachineID
+		s.withdrawReceive(rec)
+		if err := s.cfg.Launcher.Kill(ctx, ref.GetId()); err != nil {
+			return nil, unavailable("killing machine %s: %v", ref.GetId(), err)
+		}
+		if err := s.store.Remove(ref.GetId()); err != nil {
+			return nil, unavailable("removing machine %s: %v", ref.GetId(), err)
+		}
+	case !errors.Is(err, vmstate.ErrNoRecord):
+		return nil, unavailable("reading machine %s: %v", ref.GetId(), err)
+	}
+	if subj != "" {
+		if err := s.withSubject(subj, func(t *subject.Tracker) error { t.Release(subj, ref.GetId()); return nil }); err != nil {
+			return nil, err
+		}
+	}
+	return &machinev1alpha1.DeleteMachineResponse{}, nil
+}
+
+// GetMachine is a machine as observed.
+func (s *Server) GetMachine(ctx context.Context, req *machinev1alpha1.GetMachineRequest) (*machinev1alpha1.GetMachineResponse, error) {
+	if !vmstate.ValidID(req.GetId()) {
+		return nil, status.Errorf(codes.NotFound, "machine %s not found", req.GetId())
+	}
+	unlock := s.lock(req.GetId())
+	defer unlock()
+	rec, err := s.store.Load(req.GetId())
+	if errors.Is(err, vmstate.ErrNoRecord) {
+		return nil, status.Errorf(codes.NotFound, "machine %s not found", req.GetId())
+	}
+	if err != nil {
+		return nil, unavailable("reading machine %s: %v", req.GetId(), err)
+	}
+	return &machinev1alpha1.GetMachineResponse{Machine: s.observe(ctx, rec)}, nil
+}
+
+// ListMachines is every machine as observed, by id.
+func (s *Server) ListMachines(ctx context.Context, _ *machinev1alpha1.ListMachinesRequest) (*machinev1alpha1.ListMachinesResponse, error) {
+	ids, err := s.store.IDs()
+	if err != nil {
+		return nil, unavailable("listing machines: %v", err)
+	}
+	resp := &machinev1alpha1.ListMachinesResponse{}
+	for _, id := range ids {
+		unlock := s.lock(id)
+		rec, err := s.store.Load(id)
+		if err == nil {
+			resp.Machines = append(resp.Machines, s.observe(ctx, rec))
+		}
+		unlock()
+		if err != nil && !errors.Is(err, vmstate.ErrNoRecord) {
+			return nil, unavailable("reading machine %s: %v", id, err)
+		}
+	}
+	return resp, nil
+}
+
+// UpdatePower records the desired power and moves the VM towards it:
+// vm.boot for POWER_ON; for POWER_OFF the ACPI power button, then
+// vm.shutdown after the graceful timeout, in the background. The VMM
+// stays either way.
+func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePowerRequest) (*machinev1alpha1.UpdatePowerResponse, error) {
+	power := req.GetPower()
+	if power != machinev1alpha1.Power_POWER_ON && power != machinev1alpha1.Power_POWER_OFF {
+		return nil, status.Errorf(codes.InvalidArgument, "power %v is not allowed", power)
+	}
+	ref := req.GetRef()
+	unlock := s.lock(ref.GetId())
+	defer unlock()
+	rec, err := s.use(ref)
+	if err != nil {
+		return nil, err
+	}
+	spec, err := rec.MachineSpec()
+	if err != nil {
+		return nil, unavailable("%v", err)
+	}
+	spec.Power = power
+	if err := rec.SetMachineSpec(spec); err != nil {
+		return nil, unavailable("%v", err)
+	}
+	if err := s.store.Save(rec); err != nil {
+		return nil, unavailable("saving machine %s: %v", ref.GetId(), err)
+	}
+	id := ref.GetId()
+	if rec.Created {
+		st, err := s.cfg.Launcher.Status(ctx, id)
+		if err != nil {
+			return nil, unavailable("%v", err)
+		}
+		if st.State == launcher.Running {
+			switch power {
+			case machinev1alpha1.Power_POWER_ON:
+				s.stopBackground("stop/" + id)
+				c := s.client(id)
+				info, err := c.Info(ctx)
+				if err != nil {
+					return nil, unavailable("machine %s: %v", id, err)
+				}
+				if info.State == chapi.StateCreated {
+					if err := c.Boot(ctx); err != nil {
+						return nil, unavailable("booting machine %s: %v", id, err)
+					}
+				}
+			case machinev1alpha1.Power_POWER_OFF:
+				s.goBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id) })
+			}
+		}
+	}
+	return &machinev1alpha1.UpdatePowerResponse{Machine: s.observe(ctx, rec)}, nil
+}

@@ -1,0 +1,173 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package runtime
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+)
+
+func vhostVolume(name, sock string, order uint32) *machinev1alpha1.Volume {
+	return &machinev1alpha1.Volume{Name: name, BootOrder: order, Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_VhostUserBlkSocket{VhostUserBlkSocket: sock}}}
+}
+
+func TestVMConfig(t *testing.T) {
+	old := isBlockDevice
+	isBlockDevice = func(p string) bool { return p == "/dev/sdb" }
+	t.Cleanup(func() { isBlockDevice = old })
+	s := &machinev1alpha1.MachineSpec{
+		Resources: &machinev1alpha1.Resources{CpuMillis: 1500, MemoryBytes: 512 << 20},
+		Power:     machinev1alpha1.Power_POWER_ON,
+		Volumes: []*machinev1alpha1.Volume{
+			{Name: "data", ReadOnly: true, Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_BlockPath{BlockPath: "/dev/sdb"}}},
+			vhostVolume("root", "/run/ectobase/ceph-volumenode/att/a1/vhost.sock", 1),
+			{Name: "scratch", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_EmptyDisk{EmptyDisk: &corev1alpha1.EmptyDisk{SizeBytes: 1 << 30}}}},
+		},
+	}
+	got, err := json.Marshal(vmConfig("/fw/CLOUDHV.fd", s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"cpus":{"boot_vcpus":2,"max_vcpus":2},"memory":{"size":536870912,"shared":true},"payload":{"firmware":"/fw/CLOUDHV.fd"},` +
+		`"disks":[{"id":"vol-root","vhost_user":true,"vhost_socket":"vol-root.sock"},` +
+		`{"id":"vol-data","path":"vol-data.blk","readonly":true,"direct":true,"image_type":"Raw"},` +
+		`{"id":"vol-scratch","path":"vol-scratch.img","image_type":"Raw"},` +
+		`{"id":"config","path":"config.img","readonly":true,"image_type":"Raw"}],` +
+		`"serial":{"mode":"Socket","socket":"serial.sock"},"console":{"mode":"Off"}}`
+	if string(got) != want {
+		t.Fatalf("vmConfig =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestNetConfig(t *testing.T) {
+	tap := &machinev1alpha1.Interface{Name: "eth0", Mac: "52:54:00:00:00:01", Mtu: 9000, Device: &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_Tap{Tap: &corev1alpha1.TapDevice{Name: "tap0", Queues: 4}}}}
+	n, fds := netConfig(tap)
+	if n.ID != "if-eth0" || n.Mac != "52:54:00:00:00:01" || n.Mtu != 9000 || n.NumQueues != 8 || fds != 4 || n.VhostUser {
+		t.Fatalf("tap: %+v, %d fds", n, fds)
+	}
+	tap.GetDevice().GetTap().Queues = 0
+	if n, fds := netConfig(tap); n.NumQueues != 2 || fds != 1 {
+		t.Fatalf("tap without queues: %+v, %d fds", n, fds)
+	}
+	vu := &machinev1alpha1.Interface{Name: "eth1", Device: &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_VhostUser{VhostUser: &corev1alpha1.VhostUserDevice{SocketPath: "/run/net.sock"}}}}
+	if n, fds := netConfig(vu); !n.VhostUser || n.VhostSocket != "if-eth1.sock" || fds != 0 {
+		t.Fatalf("vhost-user: %+v, %d fds", n, fds)
+	}
+}
+
+func TestValidateSpec(t *testing.T) {
+	res := &machinev1alpha1.Resources{CpuMillis: 1000, MemoryBytes: 256 << 20}
+	ok := func(mut func(*machinev1alpha1.MachineSpec)) *machinev1alpha1.MachineSpec {
+		s := &machinev1alpha1.MachineSpec{Resources: res, Power: machinev1alpha1.Power_POWER_ON}
+		mut(s)
+		return s
+	}
+	for _, tt := range []struct {
+		name   string
+		spec   *machinev1alpha1.MachineSpec
+		code   codes.Code
+		reason string
+	}{
+		{"valid", ok(func(*machinev1alpha1.MachineSpec) {}), codes.OK, ""},
+		{"no power", ok(func(s *machinev1alpha1.MachineSpec) { s.Power = 0 }), codes.InvalidArgument, ""},
+		{"no memory", ok(func(s *machinev1alpha1.MachineSpec) { s.Resources = &machinev1alpha1.Resources{CpuMillis: 1} }), codes.InvalidArgument, ""},
+		{"too much ignition", ok(func(s *machinev1alpha1.MachineSpec) { s.Ignition = make([]byte, 1<<20+1) }), codes.InvalidArgument, ""},
+		{"a bad volume name", ok(func(s *machinev1alpha1.MachineSpec) { s.Volumes = append(s.Volumes, vhostVolume("../x", "/s", 0)) }), codes.InvalidArgument, ""},
+		{"a volume twice", ok(func(s *machinev1alpha1.MachineSpec) {
+			s.Volumes = append(s.Volumes, vhostVolume("a", "/s", 0), vhostVolume("a", "/t", 0))
+		}), codes.InvalidArgument, ""},
+		{"a volume without a device", ok(func(s *machinev1alpha1.MachineSpec) {
+			s.Volumes = append(s.Volumes, &machinev1alpha1.Volume{Name: "a"})
+		}), codes.InvalidArgument, ""},
+		{"an empty disk of no size", ok(func(s *machinev1alpha1.MachineSpec) {
+			s.Volumes = append(s.Volumes, &machinev1alpha1.Volume{Name: "a", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_EmptyDisk{EmptyDisk: &corev1alpha1.EmptyDisk{}}}})
+		}), codes.InvalidArgument, ""},
+		{"a connection", ok(func(s *machinev1alpha1.MachineSpec) {
+			s.Volumes = append(s.Volumes, &machinev1alpha1.Volume{Name: "a", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_Connection{Connection: &corev1alpha1.VolumeConnection{Driver: "ceph-rbd"}}}})
+		}), codes.FailedPrecondition, eristatus.ReasonUnsupported},
+		{"encryption", ok(func(s *machinev1alpha1.MachineSpec) {
+			v := vhostVolume("a", "/s", 0)
+			v.Encryption = &corev1alpha1.AtRestKey{KeyId: "k"}
+			s.Volumes = append(s.Volumes, v)
+		}), codes.FailedPrecondition, eristatus.ReasonUnsupported},
+		{"a macvtap", ok(func(s *machinev1alpha1.MachineSpec) {
+			s.Interfaces = append(s.Interfaces, &machinev1alpha1.Interface{Name: "e", Device: &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_Macvtap{Macvtap: &corev1alpha1.MacvtapDevice{Name: "m"}}}})
+		}), codes.FailedPrecondition, eristatus.ReasonUnsupported},
+		{"a tap without a name", ok(func(s *machinev1alpha1.MachineSpec) {
+			s.Interfaces = append(s.Interfaces, &machinev1alpha1.Interface{Name: "e", Device: &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_Tap{Tap: &corev1alpha1.TapDevice{}}}})
+		}), codes.InvalidArgument, ""},
+	} {
+		err := validateSpec(tt.spec)
+		if status.Code(err) != tt.code || eristatus.Reason(err) != tt.reason {
+			t.Errorf("%s: %v, want %v %q", tt.name, err, tt.code, tt.reason)
+		}
+	}
+}
+
+func TestOrderedVolumes(t *testing.T) {
+	vols := []*machinev1alpha1.Volume{vhostVolume("a", "/a", 0), vhostVolume("b", "/b", 2), vhostVolume("c", "/c", 0), vhostVolume("d", "/d", 1)}
+	if got := names(orderedVolumes(vols)); !slices.Equal(got, []string{"d", "b", "a", "c"}) {
+		t.Fatalf("order %v", got)
+	}
+}
+
+func TestLimits(t *testing.T) {
+	s := &machinev1alpha1.MachineSpec{Resources: &machinev1alpha1.Resources{CpuMillis: 1500, MemoryBytes: 256 << 20}}
+	if got := limits(s, 64<<20); got != (launcher.Limits{MemoryMax: 320 << 20, CPUQuota: 1500 * time.Millisecond, CPUWeight: 150}) {
+		t.Fatalf("limits %+v", got)
+	}
+}
+
+func TestLiveRefusal(t *testing.T) {
+	empty := &machinev1alpha1.Volume{Name: "s", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_EmptyDisk{EmptyDisk: &corev1alpha1.EmptyDisk{SizeBytes: 1}}}}
+	block := &machinev1alpha1.Volume{Name: "b", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_BlockPath{BlockPath: "/dev/sdb"}}}
+	for _, tt := range []struct {
+		vols []*machinev1alpha1.Volume
+		want string
+	}{
+		{nil, ""},
+		{[]*machinev1alpha1.Volume{block}, ""},
+		{[]*machinev1alpha1.Volume{block, empty}, "machine has an EmptyDisk"},
+		{[]*machinev1alpha1.Volume{vhostVolume("r", "/s", 0)}, "vhost-user-blk live migration unsupported"},
+	} {
+		if got := liveRefusal(&machinev1alpha1.MachineSpec{Volumes: tt.vols}); got != tt.want {
+			t.Errorf("liveRefusal(%v) = %q, want %q", names(tt.vols), got, tt.want)
+		}
+	}
+}
+
+func TestCheckDir(t *testing.T) {
+	if err := checkDir("/var/lib/ectobase-ch/vm/" + strings.Repeat("a", 63)); err != nil {
+		t.Fatalf("the default state directory: %v", err)
+	}
+	if err := checkDir("/" + strings.Repeat("d", 100)); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("a long directory: %v", err)
+	}
+}
+
+func TestIsBlockDevice(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "disk.raw")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{file, "/dev/null", "/nonexistent"} {
+		if isBlockDevice(p) {
+			t.Errorf("isBlockDevice(%s) = true", p)
+		}
+	}
+}

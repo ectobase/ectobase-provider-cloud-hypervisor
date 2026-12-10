@@ -1,0 +1,229 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package runtime
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
+)
+
+const active = corev1alpha1.GrantMode_GRANT_MODE_ACTIVE
+
+// guestVolume is a copy of the test guest as the boot volume, on a
+// block_path.
+func guestVolume(t *testing.T) *machinev1alpha1.Volume {
+	t.Helper()
+	path := filepath.Join(chtest.ShortDir(t, "disk-"), "boot.raw")
+	chtest.CopyGuest(t, chtest.Require(t), path)
+	return blockVolume("root", path)
+}
+
+func names[T interface{ GetName() string }](xs []T) []string {
+	var out []string
+	for _, x := range xs {
+		out = append(out, x.GetName())
+	}
+	return out
+}
+
+func TestLifecycle(t *testing.T) {
+	h := newHost(t, nil)
+	ctx := t.Context()
+	ignition := "#cloud-config\nhostname: lifecycle\n"
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec(ignition, guestVolume(t)))
+	m := h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	if m.GetPower() != machinev1alpha1.Power_POWER_ON || m.GetMode() != active {
+		t.Fatalf("machine %v", m)
+	}
+
+	// The guest read its user data from the config disk.
+	sum := sha256.Sum256([]byte(ignition))
+	con := h.serial(t, r.Id)
+	con.WaitFor(t, "ECTOBASE-USERDATA "+hex.EncodeToString(sum[:]), 60*time.Second)
+	con.WaitFor(t, "ECTOBASE-PWRBTN", 60*time.Second)
+
+	// Power off: the guest takes the ACPI power button; the VMM stays.
+	if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
+		t.Fatal(err)
+	}
+	m = h.wait(t, r.Id, "STOPPED", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
+	if m.GetPower() != machinev1alpha1.Power_POWER_OFF {
+		t.Fatalf("observed power %v", m.GetPower())
+	}
+	con.WaitFor(t, "ECTOBASE-POWEROFF", 30*time.Second)
+	if st, _ := h.cfg.Launcher.Status(ctx, r.Id); st.State != launcher.Running {
+		t.Fatalf("the VMM's unit is %v after POWER_OFF", st.State)
+	}
+	if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_ON}); err != nil {
+		t.Fatal(err)
+	}
+	h.wait(t, r.Id, "RUNNING again", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	// The serial socket closed with the VM; a new connection sees the boot.
+	h.serial(t, r.Id).WaitFor(t, "ECTOBASE-GUEST-UP", 60*time.Second)
+
+	// Delete: the unit and the directory go.
+	if _, err := h.client.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: r}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: r.Id}); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetMachine after Delete: %v", err)
+	}
+	if st, _ := h.cfg.Launcher.Status(ctx, r.Id); st.State != launcher.Unknown {
+		t.Fatalf("the unit is %v after Delete", st.State)
+	}
+}
+
+func TestPowerOffWithoutAGuestStopsAfterTheTimeout(t *testing.T) {
+	h := newHost(t, nil)
+	// No disk: the firmware ignores the power button.
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec(""))
+	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	if _, err := h.client.UpdatePower(t.Context(), &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
+		t.Fatal(err)
+	}
+	h.wait(t, r.Id, "STOPPED", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
+}
+
+func TestRestartReadoptsTheVMs(t *testing.T) {
+	h := newHost(t, nil)
+	ctx := t.Context()
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec("", guestVolume(t)))
+	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	h.serial(t, r.Id).WaitFor(t, "ECTOBASE-PWRBTN", 60*time.Second)
+
+	// A unit without a record (a VM this provider forgot) is killed.
+	stray := unique("stray")
+	if err := h.cfg.Launcher.Start(ctx, stray, launcher.Spec{Argv: argv(h.env.CloudHypervisor), Dir: chtest.ShortDir(t, "stray-")}); err != nil {
+		t.Fatal(err)
+	}
+	h.restart(t)
+	h.wait(t, r.Id, "RUNNING after the restart", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	if st, _ := h.cfg.Launcher.Status(ctx, stray); st.State != launcher.Unknown {
+		t.Fatalf("the stray unit is %v", st.State)
+	}
+	// The same VM: still running the guest that booted before.
+	guestHas(t, h.serial(t, r.Id), "echo READOPTED-$((40+2))", "READOPTED-42")
+	// A machine powered off is powered off after the restart too.
+	if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
+		t.Fatal(err)
+	}
+	h.restart(t)
+	h.wait(t, r.Id, "STOPPED after the restart", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
+
+	// The tombstones survive a restart.
+	if _, err := h.client.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: r}); err != nil {
+		t.Fatal(err)
+	}
+	h.restart(t)
+	_, err := h.client.CreateMachine(ctx, &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: spec("")})
+	if eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("re-Create of a deleted machine after a restart: %v, want CONFLICT", err)
+	}
+}
+
+func TestTheVMMDyingIsTerminated(t *testing.T) {
+	h := newHost(t, nil)
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec(""))
+	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	if err := h.cfg.Launcher.Kill(t.Context(), r.Id); err != nil {
+		t.Fatal(err)
+	}
+	h.wait(t, r.Id, "TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
+	// The provider never restarts it; a repeated Create returns it as is.
+	if _, err := h.client.CreateMachine(t.Context(), &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: spec("")}); err != nil {
+		t.Fatal(err)
+	}
+	h.wait(t, r.Id, "still TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
+}
+
+func TestCreateResumesAfterACrash(t *testing.T) {
+	h := newHost(t, nil)
+	ctx := t.Context()
+	r := ref(unique("m"), unique("machine"), 1)
+	// What a crash between the unit's start and vm.create leaves: a record
+	// not Created, a running VMM without a VM, and the holder acquired.
+	rec := &vmstate.Record{Ref: vmstate.Ref{ID: r.Id, MachineID: r.MachineId, Epoch: 1}, Mode: subject.Active}
+	if err := rec.SetMachineSpec(spec("")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.store.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.withSubject(r.MachineId, func(tr *subject.Tracker) error { return tr.Acquire(r.MachineId, r.Id, 1, subject.Active) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.startUnit(ctx, r.Id, spec("")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = h.client.DeleteMachine(context.Background(), &machinev1alpha1.DeleteMachineRequest{Ref: r})
+	})
+	if m := h.wait(t, r.Id, "PENDING", isState(machinev1alpha1.MachineState_MACHINE_STATE_PENDING)); m.GetPower() != machinev1alpha1.Power_POWER_UNSPECIFIED {
+		t.Fatalf("a pending machine's power: %v", m.GetPower())
+	}
+	h.create(t, r, active, spec(""))
+	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+}
+
+func TestCreateRefuses(t *testing.T) {
+	h := newHost(t, nil)
+	ctx := t.Context()
+	connection := &machinev1alpha1.Volume{Name: "v", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_Connection{Connection: &corev1alpha1.VolumeConnection{Driver: "ceph-rbd"}}}}
+	encrypted := &machinev1alpha1.Volume{Name: "v", Encryption: &corev1alpha1.AtRestKey{KeyId: "k"}, Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_BlockPath{BlockPath: "/dev/null"}}}
+	vf := spec("")
+	vf.Interfaces = []*machinev1alpha1.Interface{{Name: "eth0", Device: &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_Vf{Vf: &corev1alpha1.PCIDevice{Address: "0000:3b:00.2"}}}}}
+	noPower := spec("")
+	noPower.Power = machinev1alpha1.Power_POWER_UNSPECIFIED
+	for _, tt := range []struct {
+		name   string
+		spec   *machinev1alpha1.MachineSpec
+		code   codes.Code
+		reason string
+	}{
+		{"a connection", spec("", connection), codes.FailedPrecondition, eristatus.ReasonUnsupported},
+		{"encryption", spec("", encrypted), codes.FailedPrecondition, eristatus.ReasonUnsupported},
+		{"a VF", vf, codes.FailedPrecondition, eristatus.ReasonUnsupported},
+		{"too much ignition", spec(strings.Repeat("x", 1<<20+1)), codes.InvalidArgument, ""},
+		{"no power", noPower, codes.InvalidArgument, ""},
+	} {
+		_, err := h.client.CreateMachine(ctx, &machinev1alpha1.CreateMachineRequest{Ref: ref(unique("m"), unique("machine"), 1), Mode: active, Spec: tt.spec})
+		if status.Code(err) != tt.code || eristatus.Reason(err) != tt.reason {
+			t.Errorf("%s: %v, want %v %q", tt.name, err, tt.code, tt.reason)
+		}
+	}
+	// Another machine_id for an existing id, and other resources, are
+	// CONFLICT.
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec(""))
+	other := ref(r.Id, unique("machine"), 1)
+	if _, err := h.client.CreateMachine(ctx, &machinev1alpha1.CreateMachineRequest{Ref: other, Mode: active, Spec: spec("")}); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Errorf("another machine_id: %v, want CONFLICT", err)
+	}
+	bigger := spec("")
+	bigger.Resources.MemoryBytes *= 2
+	if _, err := h.client.CreateMachine(ctx, &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: bigger}); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Errorf("other resources: %v, want CONFLICT", err)
+	}
+}

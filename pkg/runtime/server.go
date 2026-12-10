@@ -1,0 +1,391 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package runtime is the cloud-hypervisor MachineRuntime: an ERI server
+// that runs each machine as a cloud-hypervisor VM in its own launcher unit.
+// Every answer derives from the durable record (pkg/vmstate) and the live
+// state of the unit and the VMM; nothing is held only in memory, so a
+// restarted server re-adopts its running VMs.
+package runtime
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/chapi"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/configdisk"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/console"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
+)
+
+// The defaults of Config.
+const (
+	DefaultGracefulStopTimeout = 60 * time.Second
+	DefaultMemoryOverhead      = 64 << 20
+	DefaultCallTimeout         = 10 * time.Second
+	DefaultTokenTTL            = 10 * time.Minute
+)
+
+// Config configures a Server.
+type Config struct {
+	// StateDir holds the records and the VMs' directories. Required,
+	// absolute.
+	StateDir string
+	// CloudHypervisor is the VMM binary, an absolute path. Required.
+	CloudHypervisor string
+	// Firmware is the VMs' firmware (OVMF-cloud-hypervisor's CLOUDHV.fd).
+	// Required.
+	Firmware string
+	// Launcher runs the VMMs. Required.
+	Launcher launcher.Launcher
+	// ConfigDisk builds the config disks.
+	ConfigDisk configdisk.Builder
+	// GracefulStopTimeout is how long POWER_OFF waits for the guest to
+	// power off after the ACPI power button before it stops the VM.
+	GracefulStopTimeout time.Duration
+	// MemoryOverhead is added to a machine's memory for its unit's
+	// MemoryMax.
+	MemoryOverhead int64
+	// CallTimeout bounds each VMM API call.
+	CallTimeout time.Duration
+	// Migration enables live migration; nil disables it.
+	Migration *MigrationConfig
+	// Log is the server's logger; nil discards.
+	Log *slog.Logger
+}
+
+// MigrationConfig is the live-migration relay of this host.
+type MigrationConfig struct {
+	// Listener is this host's relay listener (migration.Listen).
+	Listener *migration.Listener
+	// Advertise is the host:port of Listener that other hosts dial: the
+	// host of PrepareMigration's endpoints.
+	Advertise string
+	// ClientTLS is this host's client config (migration.ClientConfig).
+	ClientTLS *tls.Config
+	// TokenTTL is how long a prepared target admits its source.
+	TokenTTL time.Duration
+}
+
+func (c Config) withDefaults() Config {
+	if c.GracefulStopTimeout == 0 {
+		c.GracefulStopTimeout = DefaultGracefulStopTimeout
+	}
+	if c.MemoryOverhead == 0 {
+		c.MemoryOverhead = DefaultMemoryOverhead
+	}
+	if c.CallTimeout == 0 {
+		c.CallTimeout = DefaultCallTimeout
+	}
+	if c.Migration != nil && c.Migration.TokenTTL == 0 {
+		m := *c.Migration
+		m.TokenTTL = DefaultTokenTTL
+		c.Migration = &m
+	}
+	if c.Log == nil {
+		c.Log = slog.New(slog.DiscardHandler)
+	}
+	return c
+}
+
+// Server is the MachineRuntime server.
+type Server struct {
+	machinev1alpha1.UnimplementedMachineRuntimeServer
+	cfg   Config
+	store *vmstate.Store
+	log   *slog.Logger
+
+	// ctx ends with Close; background work runs under it.
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	// mu guards the tracker and node.json.
+	mu      sync.Mutex
+	tracker *subject.Tracker
+
+	// locks serialize the calls on one machine. Lock order: a machine's
+	// lock, then mu.
+	locksMu sync.Mutex
+	locks   map[string]*sync.Mutex
+
+	bgMu sync.Mutex
+	bg   map[string]context.CancelFunc
+
+	sessions console.Sessions //nolint:unused // used from plan Task 13
+	// chVersion is the VMM's version line, for the migration group.
+	chVersion string
+	// relayHook wraps the source's relay connection (tests).
+	relayHook func(net.Conn) net.Conn //nolint:unused // used from plan Task 16
+}
+
+// New opens the state directory, restores the epoch tracker, and
+// re-adopts the machines: their VMMs kept running in their units.
+func New(ctx context.Context, cfg Config) (*Server, error) {
+	cfg = cfg.withDefaults()
+	switch {
+	case cfg.Launcher == nil:
+		return nil, errors.New("runtime: Config.Launcher is required")
+	case !filepath.IsAbs(cfg.CloudHypervisor):
+		return nil, fmt.Errorf("runtime: Config.CloudHypervisor %q must be an absolute path", cfg.CloudHypervisor)
+	case cfg.Firmware == "":
+		return nil, errors.New("runtime: Config.Firmware is required")
+	}
+	if _, err := os.Stat(cfg.Firmware); err != nil {
+		return nil, fmt.Errorf("runtime: firmware: %w", err)
+	}
+	out, err := exec.CommandContext(ctx, cfg.CloudHypervisor, "--version").Output()
+	if err != nil {
+		return nil, fmt.Errorf("runtime: %s --version: %w", cfg.CloudHypervisor, err)
+	}
+	store, err := vmstate.Open(cfg.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	subjects, err := store.LoadSubjects()
+	if err != nil {
+		return nil, err
+	}
+	tracker := subject.NewTracker(subject.NodeTier)
+	for id, st := range subjects {
+		if err := tracker.Restore(id, st); err != nil {
+			return nil, fmt.Errorf("runtime: restoring the epochs: %w", err)
+		}
+	}
+	sctx, cancel := context.WithCancel(context.Background())
+	s := &Server{
+		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
+		tracker: tracker, locks: map[string]*sync.Mutex{}, bg: map[string]context.CancelFunc{},
+		chVersion: strings.TrimSpace(string(out)),
+	}
+	if err := s.adopt(ctx); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Register installs the MachineRuntime service.
+func (s *Server) Register(g *grpc.Server) {
+	machinev1alpha1.RegisterMachineRuntimeServer(g, s)
+}
+
+// Close stops the server's background work. The VMs keep running.
+func (s *Server) Close() {
+	s.cancel()
+	s.wg.Wait()
+}
+
+// lock takes machine id's lock.
+func (s *Server) lock(id string) func() {
+	s.locksMu.Lock()
+	l, ok := s.locks[id]
+	if !ok {
+		l = &sync.Mutex{}
+		s.locks[id] = l
+	}
+	s.locksMu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+// goBackground runs fn under key, replacing what ran under key.
+func (s *Server) goBackground(key string, fn func(ctx context.Context)) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.bgMu.Lock()
+	if old, ok := s.bg[key]; ok {
+		old()
+	}
+	s.bg[key] = cancel
+	s.bgMu.Unlock()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer cancel()
+		fn(ctx)
+	}()
+}
+
+// stopBackground ends the work under key.
+func (s *Server) stopBackground(key string) {
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if cancel, ok := s.bg[key]; ok {
+		cancel()
+		delete(s.bg, key)
+	}
+}
+
+// stopAllBackground ends machine id's work.
+func (s *Server) stopAllBackground(id string) {
+	for _, kind := range []string{"stop", "send", "recv", "watch-recv"} {
+		s.stopBackground(kind + "/" + id)
+	}
+}
+
+// client is machine id's VMM API client.
+func (s *Server) client(id string) *chapi.Client {
+	c := chapi.New(filepath.Join(s.store.Dir(id), apiSocket))
+	c.Timeout = s.cfg.CallTimeout
+	return c
+}
+
+// saveSubjects writes the tracker to node.json; mu is held.
+func (s *Server) saveSubjects() error {
+	all := map[string]subject.SubjectState{}
+	for _, id := range s.tracker.SubjectIDs() {
+		if st, ok := s.tracker.Snapshot(id); ok {
+			all[id] = st
+		}
+	}
+	return s.store.SaveSubjects(all)
+}
+
+// withSubject runs fn on the tracker and persists subj's new state; if
+// that fails, subj's state is rolled back and the call is Unavailable.
+func (s *Server) withSubject(subj string, fn func(*subject.Tracker) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before, had := s.tracker.Snapshot(subj)
+	if err := fn(s.tracker); err != nil {
+		return err
+	}
+	if err := s.saveSubjects(); err != nil {
+		if had {
+			_ = s.tracker.Restore(subj, before)
+		} else {
+			s.tracker.Forget(subj)
+		}
+		return status.Errorf(codes.Unavailable, "persisting the epochs: %v", err)
+	}
+	return nil
+}
+
+// checkRef validates a MachineRef.
+func checkRef(ref *machinev1alpha1.MachineRef) error {
+	if !vmstate.ValidID(ref.GetId()) || !vmstate.ValidID(ref.GetMachineId()) {
+		return status.Errorf(codes.InvalidArgument, "ref needs a valid id and machine_id, got %q and %q", ref.GetId(), ref.GetMachineId())
+	}
+	return nil
+}
+
+// grantMode maps a wire mode to the tracker's.
+func grantMode(m corev1alpha1.GrantMode) (subject.Mode, error) {
+	switch m {
+	case corev1alpha1.GrantMode_GRANT_MODE_ACTIVE:
+		return subject.Active, nil
+	case corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET:
+		return subject.MigrationTarget, nil
+	}
+	return 0, status.Errorf(codes.InvalidArgument, "grant mode %v is not allowed", m)
+}
+
+// wireMode maps the tracker's mode to the wire's.
+func wireMode(m subject.Mode) corev1alpha1.GrantMode {
+	if m == subject.MigrationTarget {
+		return corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET
+	}
+	return corev1alpha1.GrantMode_GRANT_MODE_ACTIVE
+}
+
+// unavailable is a transient failure.
+func unavailable(format string, args ...any) error {
+	return status.Errorf(codes.Unavailable, format, args...)
+}
+
+// use checks that the holder ref may act and loads its record. The caller
+// holds ref's lock.
+func (s *Server) use(ref *machinev1alpha1.MachineRef) (*vmstate.Record, error) {
+	if err := checkRef(ref); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	err := s.tracker.Use(ref.GetMachineId(), ref.GetId(), ref.GetEpoch())
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	rec, err := s.store.Load(ref.GetId())
+	if errors.Is(err, vmstate.ErrNoRecord) {
+		return nil, status.Errorf(codes.NotFound, "machine %s not found", ref.GetId())
+	}
+	if err != nil {
+		return nil, unavailable("reading machine %s: %v", ref.GetId(), err)
+	}
+	if rec.Ref.MachineID != ref.GetMachineId() {
+		return nil, eristatus.Conflict("machine %s belongs to machine_id %s", ref.GetId(), rec.Ref.MachineID)
+	}
+	return rec, nil
+}
+
+// adopt reconciles the records with the units after a start: a unit
+// without a record is killed; a machine being powered off gets its stop
+// again. A record whose unit is gone reads as TERMINATED.
+func (s *Server) adopt(ctx context.Context) error {
+	ids, err := s.store.IDs()
+	if err != nil {
+		return err
+	}
+	known := map[string]bool{}
+	for _, id := range ids {
+		rec, err := s.store.Load(id)
+		if errors.Is(err, vmstate.ErrNoRecord) {
+			// A directory without a record: a Create that crashed before
+			// its first save, or a Delete that crashed midway.
+			_ = s.cfg.Launcher.Kill(ctx, id)
+			_ = s.store.Remove(id)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		known[id] = true
+		spec, err := rec.MachineSpec()
+		if err != nil {
+			return err
+		}
+		if rec.Created && rec.Mode == subject.Active && spec.GetPower() == machinev1alpha1.Power_POWER_OFF {
+			s.goBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id) })
+		}
+		s.resume(rec)
+	}
+	units, err := s.cfg.Launcher.List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range units {
+		if !known[id] {
+			s.log.Warn("killing a VM unit without a record", "id", id)
+			if err := s.cfg.Launcher.Kill(ctx, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// failedPrecondition refuses a call the machine's state does not allow.
+func failedPrecondition(format string, args ...any) error { //nolint:unused // used from plan Task 12
+	return status.Errorf(codes.FailedPrecondition, format, args...)
+}

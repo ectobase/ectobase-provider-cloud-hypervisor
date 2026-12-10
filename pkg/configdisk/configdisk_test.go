@@ -65,7 +65,7 @@ func TestNoCloud(t *testing.T) {
 	if got := mtools(t, "mtype", "-i", a, "::user-data"); got != string(ud) {
 		t.Fatalf("user-data = %q", got)
 	}
-	if got := mtools(t, "mtype", "-i", a, "::meta-data"); got != "instance-id: m-1\nlocal-hostname: m-1\n" {
+	if got := mtools(t, "mtype", "-i", a, "::meta-data"); got != "instance-id: \"m-1\"\nlocal-hostname: \"m-1\"\n" {
 		t.Fatalf("meta-data = %q", got)
 	}
 	if got := mtools(t, "mlabel", "-i", a, "-s", "::"); !strings.Contains(got, "Volume label is cidata") {
@@ -107,5 +107,17 @@ func TestLimits(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
 		t.Fatalf("left behind: %v", entries)
+	}
+}
+
+func TestNoCloudMetaDataIsQuoted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.img")
+	meta := Meta{InstanceID: "m-1", Hostname: "web: x\n#y \"z\""}
+	if err := (Builder{}).Build(t.Context(), path, []byte("#cloud-config\n"), meta); err != nil {
+		t.Fatal(err)
+	}
+	want := "instance-id: \"m-1\"\nlocal-hostname: \"web: x\\n#y \\\"z\\\"\"\n"
+	if got := mtools(t, "mtype", "-i", path, "::meta-data"); got != want {
+		t.Fatalf("meta-data = %q, want %q", got, want)
 	}
 }

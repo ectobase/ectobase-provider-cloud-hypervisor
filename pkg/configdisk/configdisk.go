@@ -86,7 +86,8 @@ func or(a, b string) string {
 	return b
 }
 
-// Build writes the config disk of userData and meta to path, atomically.
+// Build writes the config disk of userData and meta to path, atomically
+// (the image is fsynced before the rename, its directory after).
 // User data over MaxUserData is an error the caller reports as
 // InvalidArgument.
 func (b Builder) Build(ctx context.Context, path string, userData []byte, meta Meta) error {
@@ -113,7 +114,9 @@ func (b Builder) Build(ctx context.Context, path string, userData []byte, meta M
 		files["::openstack/latest/meta_data.json"] = md
 	default:
 		files["::user-data"] = userData
-		files["::meta-data"] = fmt.Appendf(nil, "instance-id: %s\nlocal-hostname: %s\n", meta.InstanceID, meta.Hostname)
+		// JSON strings are YAML double-quoted scalars: a value cannot
+		// break out of its line.
+		files["::meta-data"] = fmt.Appendf(nil, "instance-id: %s\nlocal-hostname: %s\n", quote(meta.InstanceID), quote(meta.Hostname))
 	}
 
 	env := []string{"PATH=" + os.Getenv("PATH"), "TZ=UTC", "SOURCE_DATE_EPOCH=" + sourceDateEpoch, "MTOOLSRC=/dev/null", "MTOOLS_SKIP_CHECK=1"}
@@ -153,5 +156,27 @@ func (b Builder) Build(ctx context.Context, path string, userData []byte, meta M
 	if err := os.Chmod(img, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(img, path)
+	if err := syncPath(img); err != nil {
+		return err
+	}
+	if err := os.Rename(img, path); err != nil {
+		return err
+	}
+	return syncPath(filepath.Dir(path))
+}
+
+// quote is s as a JSON string, which YAML reads as a double-quoted scalar.
+func quote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+// syncPath fsyncs the file or directory at path.
+func syncPath(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	return f.Sync()
 }

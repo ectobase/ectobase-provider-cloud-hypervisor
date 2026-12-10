@@ -17,6 +17,9 @@ func TestMain(m *testing.M) { os.Exit(chtest.InUserNS(m)) }
 
 func TestOpen(t *testing.T) {
 	if os.Geteuid() != 0 {
+		if os.Getenv(chtest.EnvRequire) == "1" {
+			t.Fatal("integration environment missing: needs root in a user namespace (chtest.InUserNS)")
+		}
 		t.Skip("needs root in a user namespace (chtest.InUserNS)")
 	}
 	for _, tt := range []struct {

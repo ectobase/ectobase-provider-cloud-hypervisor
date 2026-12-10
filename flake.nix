@@ -15,10 +15,18 @@
         pkgs = import nixpkgs { inherit system; };
         ceph = pkgs.ceph;
         testGuest = pkgs.callPackage ./nix/test-guest.nix { };
+        vmtest = import ./nix/vmtest { inherit pkgs testGuest; };
       in
       {
         # The integration tests' guest (nix/test-guest.nix).
         packages.test-guest = testGuest;
+
+        # The NixOS VM tests (nix/vmtest): `nix build .#checks.x86_64-linux.<name>`
+        # runs one in the sandbox; make test-vm runs their drivers.
+        checks.vm-spike-krbd = vmtest.mkTest {
+          name = "spike-krbd";
+          testScript = builtins.readFile ./nix/vmtest/spike-krbd.py;
+        };
 
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [

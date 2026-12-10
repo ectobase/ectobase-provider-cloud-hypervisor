@@ -202,14 +202,14 @@ func (h *host) serial(t *testing.T, id string) *chtest.Serial {
 }
 
 // session is an Exec session.
-type session struct { //nolint:unused // used from plan Task 13
+type session struct {
 	stream machinev1alpha1.MachineRuntime_ExecClient
 	mu     sync.Mutex
 	out    strings.Builder
 }
 
 // exec opens the machine's console through Exec.
-func (h *host) exec(t *testing.T, r *machinev1alpha1.MachineRef) *session { //nolint:unused // used from plan Task 13
+func (h *host) exec(t *testing.T, r *machinev1alpha1.MachineRef) *session {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -235,20 +235,20 @@ func (h *host) exec(t *testing.T, r *machinev1alpha1.MachineRef) *session { //no
 	return c
 }
 
-func (c *session) Output() string { //nolint:unused // used from plan Task 13
+func (c *session) Output() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.out.String()
 }
 
-func (c *session) Send(t testing.TB, line string) { //nolint:unused // used from plan Task 13
+func (c *session) Send(t testing.TB, line string) {
 	t.Helper()
 	if err := c.stream.Send(&machinev1alpha1.ExecRequest{Input: &machinev1alpha1.ExecRequest_Stdin{Stdin: []byte(line + "\n")}}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func (c *session) WaitFor(t testing.TB, want string, timeout time.Duration) string { //nolint:unused // used from plan Task 13
+func (c *session) WaitFor(t testing.TB, want string, timeout time.Duration) string {
 	t.Helper()
 	return chtest.WaitOutput(t, c.Output, want, timeout)
 }

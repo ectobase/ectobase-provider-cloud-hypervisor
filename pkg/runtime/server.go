@@ -133,7 +133,7 @@ type Server struct {
 	bgMu sync.Mutex
 	bg   map[string]context.CancelFunc
 
-	sessions console.Sessions //nolint:unused // used from plan Task 13
+	sessions console.Sessions
 	// chVersion is the VMM's version line, for the migration group.
 	chVersion string
 	// relayHook wraps the source's relay connection (tests).

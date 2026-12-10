@@ -66,6 +66,9 @@ type Record struct {
 	Boot string `json:"boot,omitempty"`
 	// Created: vm.create and the cold-plugged nets are done.
 	Created bool `json:"created,omitempty"`
+	// Booted: the VM has booted once. A repeated CreateMachine boots a
+	// machine that is not, while its power is POWER_ON.
+	Booted bool `json:"booted,omitempty"`
 	// StopDeadline is when a POWER_OFF in progress stops the VM
 	// (vm.shutdown) if the guest has not powered off by then. The first
 	// POWER_OFF sets it and POWER_ON clears it, so a repeated POWER_OFF or

@@ -16,6 +16,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -201,31 +202,95 @@ func TestTheVMMDyingIsTerminated(t *testing.T) {
 
 func TestCreateResumesAfterACrash(t *testing.T) {
 	h := newHost(t, nil)
-	ctx := t.Context()
-	r := ref(unique("m"), unique("machine"), 1)
-	// What a crash between the unit's start and vm.create leaves: a record
-	// not Created, a running VMM without a VM, and the holder acquired.
-	rec := &vmstate.Record{Ref: vmstate.Ref{ID: r.Id, MachineID: r.MachineId, Epoch: 1}, Mode: subject.Active}
-	if err := rec.SetMachineSpec(spec("")); err != nil {
-		t.Fatal(err)
+	// Each crash point leaves a record and the holder acquired, and the
+	// steps before it done; a repeated Create resumes from there.
+	for _, tt := range []struct {
+		name string
+		// crash does what realize did before the crash.
+		crash func(t *testing.T, rec *vmstate.Record, s *machinev1alpha1.MachineSpec)
+	}{
+		{"after the unit started", func(t *testing.T, rec *vmstate.Record, s *machinev1alpha1.MachineSpec) {
+			if err := h.srv.startUnit(t.Context(), rec.Ref.ID, s); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"after vm.create", func(t *testing.T, rec *vmstate.Record, s *machinev1alpha1.MachineSpec) {
+			if err := h.srv.prepareDir(t.Context(), rec, s); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.srv.startUnit(t.Context(), rec.Ref.ID, s); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.srv.client(rec.Ref.ID).Create(t.Context(), vmConfig(h.cfg.Firmware, s)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"after one of the nets", func(t *testing.T, rec *vmstate.Record, s *machinev1alpha1.MachineSpec) {
+			if err := h.srv.prepareDir(t.Context(), rec, s); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.srv.startUnit(t.Context(), rec.Ref.ID, s); err != nil {
+				t.Fatal(err)
+			}
+			c := h.srv.client(rec.Ref.ID)
+			if err := c.Create(t.Context(), vmConfig(h.cfg.Firmware, s)); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.srv.addNet(t.Context(), c, s.GetInterfaces()[0]); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"after Created, before vm.boot", func(t *testing.T, rec *vmstate.Record, s *machinev1alpha1.MachineSpec) {
+			// realize without the boot: as for POWER_OFF.
+			off := proto.CloneOf(s)
+			off.Power = machinev1alpha1.Power_POWER_OFF
+			if err := rec.SetMachineSpec(off); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.srv.realize(t.Context(), rec); err != nil {
+				t.Fatal(err)
+			}
+			if err := rec.SetMachineSpec(s); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.srv.store.Save(rec); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			r := ref(unique("m"), unique("machine"), 1)
+			s := spec("")
+			s.Interfaces = []*machinev1alpha1.Interface{tapInterface("eth0"), tapInterface("eth1")}
+			s.Interfaces[1].Mac = "52:54:00:12:34:57"
+			rec := &vmstate.Record{Ref: vmstate.Ref{ID: r.Id, MachineID: r.MachineId, Epoch: 1}, Mode: subject.Active}
+			if err := rec.SetMachineSpec(s); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.srv.store.Save(rec); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.srv.withSubject(r.MachineId, func(tr *subject.Tracker) error { return tr.Acquire(r.MachineId, r.Id, 1, subject.Active) }); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_, _ = h.client.DeleteMachine(context.Background(), &machinev1alpha1.DeleteMachineRequest{Ref: r})
+			})
+			tt.crash(t, rec, s)
+			if !rec.Created {
+				if m := h.wait(t, r.Id, "PENDING", isState(machinev1alpha1.MachineState_MACHINE_STATE_PENDING)); m.GetPower() != machinev1alpha1.Power_POWER_UNSPECIFIED {
+					t.Fatalf("a pending machine's power: %v", m.GetPower())
+				}
+			}
+			h.create(t, r, active, s)
+			h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+			info, err := h.srv.client(r.Id).Info(ctx)
+			if err != nil || info.Net(interfaceID("eth0")) == nil || info.Net(interfaceID("eth1")) == nil {
+				t.Fatalf("the VMM's nets: %+v, %v", info, err)
+			}
+		})
 	}
-	if err := h.srv.store.Save(rec); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.srv.withSubject(r.MachineId, func(tr *subject.Tracker) error { return tr.Acquire(r.MachineId, r.Id, 1, subject.Active) }); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.srv.startUnit(ctx, r.Id, spec("")); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = h.client.DeleteMachine(context.Background(), &machinev1alpha1.DeleteMachineRequest{Ref: r})
-	})
-	if m := h.wait(t, r.Id, "PENDING", isState(machinev1alpha1.MachineState_MACHINE_STATE_PENDING)); m.GetPower() != machinev1alpha1.Power_POWER_UNSPECIFIED {
-		t.Fatalf("a pending machine's power: %v", m.GetPower())
-	}
-	h.create(t, r, active, spec(""))
-	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 }
 
 func TestCreateRefuses(t *testing.T) {

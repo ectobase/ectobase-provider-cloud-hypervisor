@@ -209,8 +209,20 @@ func (s *Server) realize(ctx context.Context, rec *vmstate.Record) error {
 		}
 	}
 	if spec.GetPower() == machinev1alpha1.Power_POWER_ON && info.State == chapi.StateCreated {
-		if err := c.Boot(ctx); err != nil {
-			return unavailable("booting machine %s: %v", id, err)
+		return s.boot(ctx, c, rec)
+	}
+	return nil
+}
+
+// boot is vm.boot, recorded in rec.Booted.
+func (s *Server) boot(ctx context.Context, c *chapi.Client, rec *vmstate.Record) error {
+	if err := c.Boot(ctx); err != nil {
+		return unavailable("booting machine %s: %v", rec.Ref.ID, err)
+	}
+	if !rec.Booted {
+		rec.Booted = true
+		if err := s.store.Save(rec); err != nil {
+			return unavailable("saving machine %s: %v", rec.Ref.ID, err)
 		}
 	}
 	return nil

@@ -65,7 +65,9 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 		if !proto.Equal(stored.GetResources(), spec.GetResources()) || !bytes.Equal(stored.GetIgnition(), spec.GetIgnition()) {
 			return nil, eristatus.Conflict("machine %s already exists with different resources or ignition", ref.GetId())
 		}
-		if rec.Mode == subject.Active && !rec.Created {
+		// A crash may have come before vm.boot: realize resumes until the
+		// machine booted once.
+		if rec.Mode == subject.Active && (!rec.Created || !rec.Booted) {
 			if err := s.realize(ctx, rec); err != nil {
 				return nil, err
 			}
@@ -226,8 +228,8 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 					return nil, unavailable("machine %s: %v", id, err)
 				}
 				if info.State == chapi.StateCreated {
-					if err := c.Boot(ctx); err != nil {
-						return nil, unavailable("booting machine %s: %v", id, err)
+					if err := s.boot(ctx, c, rec); err != nil {
+						return nil, err
 					}
 				}
 			case machinev1alpha1.Power_POWER_OFF:

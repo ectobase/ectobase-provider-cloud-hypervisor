@@ -184,7 +184,8 @@ func (s *Server) receiveOutcome(id string) string {
 func (s *Server) recordReceive(rec *vmstate.Record, outcome string) error {
 	rec.Receive.Outcome = outcome
 	if outcome == chapi.EventMigrationReceiveFinished {
-		rec.Created = true
+		// It booted on the source.
+		rec.Created, rec.Booted = true, true
 	}
 	s.withdrawReceive(rec)
 	return s.store.Save(rec)

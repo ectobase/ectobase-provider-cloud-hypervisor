@@ -50,7 +50,8 @@ test-integration: ## Run every test; fail where KVM or the user systemd manager 
 # The NixOS VM tests (nix/vmtest): binaries built here, in the dev shell,
 # run as root in VMs that share this host's /nix/store.
 VMTEST_BIN ?= $(CURDIR)/bin/vmtest
-SYSTEM := $(shell nix eval --raw --impure --expr builtins.currentSystem 2>/dev/null)
+# Recursive: evaluated only by the recipes that use it.
+SYSTEM = $(shell nix eval --raw --impure --expr builtins.currentSystem 2>/dev/null)
 
 .PHONY: test-vm
 test-vm: ## Run the two-host end-to-end test with provider-ceph's krbd VolumeNode in NixOS VMs (needs /dev/kvm, no root)

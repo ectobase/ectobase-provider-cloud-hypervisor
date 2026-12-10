@@ -1,0 +1,110 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package runtime
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
+)
+
+const target = corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET
+
+func TestPrepareMigration(t *testing.T) {
+	h := newHost(t, certtest.NewCA(t))
+	ctx := t.Context()
+	r := ref(unique("m"), unique("machine"), 2)
+	s := spec("", guestVolume(t))
+	s.Interfaces = []*machinev1alpha1.Interface{tapInterface("eth0")}
+	h.create(t, r, target, s)
+	h.wait(t, r.Id, "AWAITING_MIGRATION", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
+	if st, _ := h.cfg.Launcher.Status(ctx, r.Id); st.State != launcher.Unknown {
+		t.Fatalf("a target's VMM runs before PrepareMigration: %v", st.State)
+	}
+
+	resp, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := resp.GetEndpoint()
+	hostport, token, err := migration.ParseEndpoint(endpoint)
+	if err != nil || hostport != h.cfg.Migration.Advertise {
+		t.Fatalf("endpoint %q: %v", endpoint, err)
+	}
+	if !h.cfg.Migration.Listener.Pending(migration.HashToken(token)) {
+		t.Fatal("the token is not registered")
+	}
+	// The VMM receives; its API answers nothing until the migration ends,
+	// and GetMachine does not ask it.
+	start := time.Now()
+	h.wait(t, r.Id, "AWAITING_MIGRATION while receiving", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("GetMachine of a receiving target took %v", d)
+	}
+	if again, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r}); err != nil || again.GetEndpoint() != endpoint {
+		t.Fatalf("a repeated PrepareMigration: %v, %v; want %q", again, err, endpoint)
+	}
+
+	// The token survives a restart: a new process has a new listener, and
+	// the server registers the token again from the record.
+	h.cfg.Migration.Listener.Unregister(migration.HashToken(token))
+	h.restart(t)
+	if !h.cfg.Migration.Listener.Pending(migration.HashToken(token)) {
+		t.Fatal("the token was not registered again after a restart")
+	}
+
+	// Delete tears the receiver down and withdraws the token.
+	if _, err := h.client.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: r}); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := h.cfg.Launcher.Status(ctx, r.Id); st.State != launcher.Unknown {
+		t.Fatalf("the receiver's unit is %v after Delete", st.State)
+	}
+	if h.cfg.Migration.Listener.Pending(migration.HashToken(token)) {
+		t.Fatal("the token is still registered after Delete")
+	}
+
+	// An ACTIVE machine is no target.
+	a := ref(unique("m"), unique("machine"), 1)
+	h.create(t, a, active, spec(""))
+	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: a}); eristatus.Reason(err) != eristatus.ReasonModeConflict {
+		t.Fatalf("PrepareMigration of an ACTIVE machine: %v, want MODE_CONFLICT", err)
+	}
+}
+
+func TestPrepareMigrationRefusals(t *testing.T) {
+	h := newHost(t, certtest.NewCA(t))
+	ctx := t.Context()
+	vhost := &machinev1alpha1.Volume{Name: "root", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_VhostUserBlkSocket{VhostUserBlkSocket: filepath.Join(chtest.ShortDir(t, "vu-"), "vhost.sock")}}}
+	for _, tt := range []struct {
+		vol  *machinev1alpha1.Volume
+		want string
+	}{
+		{emptyDisk("scratch", 1<<20), "machine has an EmptyDisk"},
+		{vhost, "vhost-user-blk live migration unsupported"},
+	} {
+		r := ref(unique("m"), unique("machine"), 2)
+		h.create(t, r, target, spec("", tt.vol))
+		_, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r})
+		if eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("PrepareMigration of a machine with %s: %v, want UNSUPPORTED %q", tt.vol.GetName(), err, tt.want)
+		}
+	}
+	off := newHost(t, nil)
+	r := ref(unique("m"), unique("machine"), 2)
+	off.create(t, r, target, spec(""))
+	if _, err := off.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r}); eristatus.Reason(err) != eristatus.ReasonUnsupported {
+		t.Errorf("PrepareMigration with live migration disabled: %v, want UNSUPPORTED", err)
+	}
+}

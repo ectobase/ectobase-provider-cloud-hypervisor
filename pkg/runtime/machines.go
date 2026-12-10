@@ -91,42 +91,48 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 	return &machinev1alpha1.CreateMachineResponse{Machine: s.observe(ctx, rec)}, nil
 }
 
-// DeleteMachine kills the machine's VM, removes its directory, and
-// releases the holder; the subject's tombstones stay. Like every cleanup
-// verb it succeeds for unknown machines.
+// DeleteMachine releases the holder, then kills the machine's VM and
+// removes its directory; the subject's tombstones stay. The release comes
+// first, so a Delete that fails midway leaves nothing that acts under the
+// holder, and a repeated Delete finishes. Like every cleanup verb it
+// succeeds for unknown machines.
 func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteMachineRequest) (*machinev1alpha1.DeleteMachineResponse, error) {
 	ref := req.GetRef()
+	release := func(subj string) error {
+		if subj == "" {
+			return nil
+		}
+		return s.withSubject(subj, func(t *subject.Tracker) error { t.Release(subj, ref.GetId()); return nil })
+	}
 	if !vmstate.ValidID(ref.GetId()) {
 		// No record can have that id.
-		if ref.GetMachineId() != "" {
-			if err := s.withSubject(ref.GetMachineId(), func(t *subject.Tracker) error { t.Release(ref.GetMachineId(), ref.GetId()); return nil }); err != nil {
-				return nil, err
-			}
+		if err := release(ref.GetMachineId()); err != nil {
+			return nil, err
 		}
 		return &machinev1alpha1.DeleteMachineResponse{}, nil
 	}
 	unlock := s.lock(ref.GetId())
 	defer unlock()
-	s.stopAllBackground(ref.GetId())
-	subj := ref.GetMachineId()
 	rec, err := s.store.Load(ref.GetId())
-	switch {
-	case err == nil:
-		subj = rec.Ref.MachineID
-		s.withdrawReceive(rec)
-		if err := s.cfg.Launcher.Kill(ctx, ref.GetId()); err != nil {
-			return nil, unavailable("killing machine %s: %v", ref.GetId(), err)
-		}
-		if err := s.store.Remove(ref.GetId()); err != nil {
-			return nil, unavailable("removing machine %s: %v", ref.GetId(), err)
-		}
-	case !errors.Is(err, vmstate.ErrNoRecord):
+	if err != nil && !errors.Is(err, vmstate.ErrNoRecord) {
 		return nil, unavailable("reading machine %s: %v", ref.GetId(), err)
 	}
-	if subj != "" {
-		if err := s.withSubject(subj, func(t *subject.Tracker) error { t.Release(subj, ref.GetId()); return nil }); err != nil {
-			return nil, err
-		}
+	subj := ref.GetMachineId()
+	if rec != nil {
+		subj = rec.Ref.MachineID
+	}
+	if err := release(subj); err != nil {
+		return nil, err
+	}
+	s.stopAllBackground(ref.GetId())
+	if rec != nil {
+		s.withdrawReceive(rec)
+	}
+	if err := s.cfg.Launcher.Kill(ctx, ref.GetId()); err != nil {
+		return nil, unavailable("killing machine %s: %v", ref.GetId(), err)
+	}
+	if err := s.store.Remove(ref.GetId()); err != nil {
+		return nil, unavailable("removing machine %s: %v", ref.GetId(), err)
 	}
 	return &machinev1alpha1.DeleteMachineResponse{}, nil
 }

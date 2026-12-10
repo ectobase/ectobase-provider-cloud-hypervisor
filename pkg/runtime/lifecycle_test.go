@@ -7,8 +7,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -264,5 +266,52 @@ func TestCreateRefuses(t *testing.T) {
 	bigger.Resources.MemoryBytes *= 2
 	if _, err := h.client.CreateMachine(ctx, &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: bigger}); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Errorf("other resources: %v, want CONFLICT", err)
+	}
+}
+
+// failingKill is a launcher whose Kill fails while fail is set.
+type failingKill struct {
+	launcher.Launcher
+	fail atomic.Bool
+}
+
+func (f *failingKill) Kill(ctx context.Context, id string) error {
+	if f.fail.Load() {
+		return errors.New("kill failed")
+	}
+	return f.Launcher.Kill(ctx, id)
+}
+
+// Delete releases the holder before it kills the VM: a Delete that fails
+// midway has tombstoned the holder already, so nothing acts under it
+// again. A repeated Delete finishes.
+func TestDeleteReleasesFirst(t *testing.T) {
+	h := newHost(t, nil)
+	ctx := t.Context()
+	fk := &failingKill{Launcher: h.cfg.Launcher}
+	h.cfg.Launcher = fk
+	h.restart(t)
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec(""))
+	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+
+	fk.fail.Store(true)
+	if _, err := h.client.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: r}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("DeleteMachine with a failing kill: %v, want Unavailable", err)
+	}
+	if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_OFF}); status.Code(err) != codes.NotFound {
+		t.Fatalf("UpdatePower after a failed Delete: %v, want NotFound: the holder is released", err)
+	}
+	fk.fail.Store(false)
+	for range 2 {
+		if _, err := h.client.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: r}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st, _ := h.cfg.Launcher.Status(ctx, r.Id); st.State != launcher.Unknown {
+		t.Fatalf("the unit is %v after Delete", st.State)
+	}
+	if _, err := h.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: r.Id}); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetMachine after Delete: %v", err)
 	}
 }

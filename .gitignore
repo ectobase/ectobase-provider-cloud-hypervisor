@@ -1,0 +1,5 @@
+/bin/
+*.coverprofile
+result
+result-*
+/ectobase-ch-machineruntime

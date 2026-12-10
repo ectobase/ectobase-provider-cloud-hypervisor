@@ -1,0 +1,70 @@
+# Copyright ectobase contributors
+# SPDX-License-Identifier: Apache-2.0
+
+GO ?= go
+LOCALBIN := $(CURDIR)/bin
+TEST_TIMEOUT ?= 30m
+# The end-to-end test links provider-ceph: go-ceph for Ceph 20 (tentacle).
+E2E_TAGS ?= e2e,tentacle
+
+.PHONY: all
+all: build
+
+.PHONY: build
+build: ## Build every package
+	$(GO) build ./...
+
+.PHONY: binaries
+binaries: ## Build the binary into bin/
+	$(GO) build -o $(LOCALBIN)/ ./cmd/...
+
+.PHONY: fmt
+fmt: ## Format the sources
+	$(GO) fmt ./...
+
+.PHONY: vet
+vet: ## Run go vet
+	$(GO) vet ./...
+	if [ -d test ]; then $(GO) vet -tags $(E2E_TAGS) ./test/...; fi
+
+.PHONY: lint
+lint: ## Run golangci-lint (the build tags come from .golangci.yml)
+	golangci-lint run ./...
+
+.PHONY: tidy
+tidy: ## Tidy go.mod
+	$(GO) mod tidy
+
+.PHONY: image
+image: ## Build the integration tests' guest image (nix/test-guest.nix)
+	nix build --no-link --print-out-paths .#test-guest
+
+.PHONY: test
+test: ## Run every test; the KVM and systemd ones skip, saying why, where those are missing
+	$(GO) test -timeout $(TEST_TIMEOUT) ./... $(testargs)
+
+.PHONY: test-integration
+test-integration: ## Run every test; fail where KVM or the user systemd manager is missing
+	ECTOBASE_CH_REQUIRE_INTEGRATION=1 $(GO) test -timeout $(TEST_TIMEOUT) ./... $(testargs)
+
+# The NixOS VM tests (nix/vmtest): binaries built here, in the dev shell,
+# run as root in VMs that share this host's /nix/store.
+VMTEST_BIN ?= $(CURDIR)/bin/vmtest
+SYSTEM := $(shell nix eval --raw --impure --expr builtins.currentSystem 2>/dev/null)
+
+.PHONY: test-vm
+test-vm: ## Run the two-host end-to-end test with provider-ceph's krbd VolumeNode in NixOS VMs (needs /dev/kvm, no root)
+	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
+	$(GO) test -c -tags $(E2E_TAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
+	$(GO) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime
+	$(GO) build -tags tentacle -o $(VMTEST_BIN)/ github.com/ectobase/ectobase-provider-ceph/cmd/ectobase-ceph-volumenode
+	cd $(VMTEST_BIN) && ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" \
+		"$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-e2e.driver)/bin/nixos-test-driver"
+
+.PHONY: spike
+spike: ## The vhost-user-blk live-migration spike (plan Task 2, recorded: it fails)
+	hack/spike/vhost-user-blk-migration.sh
+
+.PHONY: spike-krbd
+spike-krbd: ## The gating spike: live migration of a krbd-backed VM between two NixOS VM hosts (plan Task 2)
+	nix build --no-link -L .#checks.$(SYSTEM).vm-spike-krbd

@@ -1,0 +1,262 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package chtest is the integration tests' environment: cloud-hypervisor,
+// its firmware and the test guest (named by the dev shell's environment),
+// /dev/kvm, the user's systemd manager, and a user and network namespace
+// for tap devices.
+package chtest
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// The environment the dev shell sets (flake.nix).
+const (
+	EnvCloudHypervisor = "ECTOBASE_CH_BINARY"
+	EnvFirmware        = "ECTOBASE_CH_FIRMWARE"
+	EnvGuest           = "ECTOBASE_CH_TEST_GUEST"
+	// EnvRequire, set to 1 by `make test-integration`, fails a test whose
+	// environment is missing instead of skipping it.
+	EnvRequire = "ECTOBASE_CH_REQUIRE_INTEGRATION"
+	// envInUserNS marks the re-executed test binary (InUserNS).
+	envInUserNS = "ECTOBASE_CH_TEST_IN_USERNS"
+)
+
+// Env is what an integration test runs.
+type Env struct {
+	CloudHypervisor string
+	Firmware        string
+	// GuestDisk is the test guest's raw disk (nix/test-guest.nix).
+	GuestDisk string
+}
+
+// missing skips the test, or fails it under EnvRequire.
+func missing(t testing.TB, format string, args ...any) {
+	t.Helper()
+	msg := fmt.Sprintf(format, args...)
+	if os.Getenv(EnvRequire) == "1" {
+		t.Fatalf("integration environment missing: %s", msg)
+	}
+	t.Skipf("integration environment missing (run in `nix develop` on a host with /dev/kvm and a user systemd manager): %s", msg)
+}
+
+// Require returns the environment of a test that runs cloud-hypervisor on
+// /dev/kvm, or skips the test.
+func Require(t testing.TB) Env {
+	t.Helper()
+	e := Env{
+		CloudHypervisor: os.Getenv(EnvCloudHypervisor),
+		Firmware:        os.Getenv(EnvFirmware),
+	}
+	if g := os.Getenv(EnvGuest); g != "" {
+		e.GuestDisk = filepath.Join(g, "disk.raw")
+	}
+	for name, v := range map[string]string{EnvCloudHypervisor: e.CloudHypervisor, EnvFirmware: e.Firmware, EnvGuest: e.GuestDisk} {
+		if v == "" {
+			missing(t, "%s is not set", name)
+		}
+		if _, err := os.Stat(v); err != nil {
+			missing(t, "%s: %v", name, err)
+		}
+	}
+	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+	if err != nil {
+		missing(t, "/dev/kvm: %v", err)
+	}
+	_ = f.Close()
+	return e
+}
+
+// RequireSystemd skips the test unless the user's systemd manager answers
+// on its bus.
+func RequireSystemd(t testing.TB) {
+	t.Helper()
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if dir == "" {
+		missing(t, "XDG_RUNTIME_DIR is not set")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "systemd", "private")); err != nil {
+		missing(t, "no user systemd manager: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bus")); err != nil {
+		missing(t, "no user bus: %v", err)
+	}
+}
+
+// ShortDir is a fresh directory under /tmp, short enough for unix socket
+// paths (107 bytes), removed when the test ends.
+func ShortDir(t testing.TB, prefix string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+// CopyGuest copies the guest disk to path, writable.
+func CopyGuest(t testing.TB, e Env, path string) {
+	t.Helper()
+	data, err := os.ReadFile(e.GuestDisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// InUserNS runs the tests of a package in a new user and network namespace
+// in which the test process is root, so it can create tap devices: it
+// re-executes the test binary under unshare(1) and returns its exit code.
+// cloud-hypervisor, started by the user's systemd manager, stays outside;
+// tap descriptors reach it over its API socket. As root (CI as root, or
+// already re-executed) it runs the tests directly.
+func InUserNS(m *testing.M) int {
+	if os.Getenv(envInUserNS) == "1" {
+		// A new network namespace has its loopback down.
+		if err := loopbackUp(); err != nil {
+			fmt.Fprintln(os.Stderr, "chtest: bringing up lo:", err)
+			return 1
+		}
+		return m.Run()
+	}
+	if os.Geteuid() == 0 {
+		return m.Run()
+	}
+	unshare, err := exec.LookPath("unshare")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "chtest: unshare(1) not found; running without a network namespace")
+		return m.Run()
+	}
+	cmd := exec.Command(unshare, append([]string{"--user", "--map-root-user", "--net", "--", os.Args[0]}, os.Args[1:]...)...)
+	cmd.Env = append(os.Environ(), envInUserNS+"=1")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return exit.ExitCode()
+		}
+		fmt.Fprintln(os.Stderr, "chtest:", err)
+		return 1
+	}
+	return 0
+}
+
+// Serial is a connection to a VM's serial socket. cloud-hypervisor replays
+// the output it buffered while no client was connected, and a new
+// connection replaces the old one.
+type Serial struct {
+	conn net.Conn
+	mu   sync.Mutex
+	out  strings.Builder
+	done chan struct{}
+}
+
+// DialSerial connects to the serial socket at path, waiting up to 30 s for
+// it to appear.
+func DialSerial(t testing.TB, path string) *Serial {
+	t.Helper()
+	var conn net.Conn
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var err error
+		if conn, err = net.Dial("unix", path); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("serial socket %s: %v", path, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	s := &Serial{conn: conn, done: make(chan struct{})}
+	go func() {
+		defer close(s.done)
+		r := bufio.NewReader(conn)
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Read(buf)
+			s.mu.Lock()
+			s.out.Write(buf[:n])
+			s.mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { _ = conn.Close(); <-s.done })
+	return s
+}
+
+// Output is everything read so far.
+func (s *Serial) Output() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.out.String()
+}
+
+// Send writes line and a newline to the guest's console.
+func (s *Serial) Send(t testing.TB, line string) {
+	t.Helper()
+	if _, err := io.WriteString(s.conn, line+"\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// WaitFor waits until the output contains want, and returns the output.
+func (s *Serial) WaitFor(t testing.TB, want string, timeout time.Duration) string {
+	t.Helper()
+	return WaitOutput(t, s.Output, want, timeout)
+}
+
+// WaitOutput polls output until it contains want.
+func WaitOutput(t testing.TB, output func() string, want string, timeout time.Duration) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for {
+		out := output()
+		if strings.Contains(out, want) {
+			return out
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waited %v for %q on the serial console; got:\n%s", timeout, want, out)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// loopbackUp sets lo up, as `ip link set lo up` does.
+func loopbackUp() error {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	ifr, err := unix.NewIfreq("lo")
+	if err != nil {
+		return err
+	}
+	if err := unix.IoctlIfreq(fd, unix.SIOCGIFFLAGS, ifr); err != nil {
+		return err
+	}
+	ifr.SetUint16(ifr.Uint16() | unix.IFF_UP)
+	return unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr)
+}

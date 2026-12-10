@@ -4,13 +4,17 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -184,20 +188,59 @@ func TestRestartReadoptsTheVMs(t *testing.T) {
 	}
 }
 
+// logBuffer collects a server's log.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestTheVMMDyingIsTerminated(t *testing.T) {
 	h := newHost(t, nil)
+	logs := &logBuffer{}
+	h.cfg.Log = slog.New(slog.NewTextHandler(logs, nil))
+	h.restart(t)
 	r := ref(unique("m"), unique("machine"), 1)
 	h.create(t, r, active, spec(""))
 	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-	if err := h.cfg.Launcher.Kill(t.Context(), r.Id); err != nil {
+	// SIGKILL to the VMM alone: the unit stays, Exited (RemainAfterExit).
+	ping, err := h.srv.client(r.Id).Ping(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(int(ping.Pid), syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
 	h.wait(t, r.Id, "TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
+	if st, err := h.cfg.Launcher.Status(t.Context(), r.Id); err != nil || st.State != launcher.Exited || st.Signal != int(syscall.SIGKILL) {
+		t.Fatalf("the unit: %+v, %v; want Exited by SIGKILL", st, err)
+	}
 	// The provider never restarts it; a repeated Create returns it as is.
 	if _, err := h.client.CreateMachine(t.Context(), &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: spec("")}); err != nil {
 		t.Fatal(err)
 	}
 	h.wait(t, r.Id, "still TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
+	// Its end is logged, once.
+	if n := strings.Count(logs.String(), "signal=9"); n != 1 {
+		t.Fatalf("the VMM's end logged %d times, want once:\n%s", n, logs)
+	}
+	// A restarted server logs it once again, when it adopts the machine.
+	h.restart(t)
+	h.wait(t, r.Id, "TERMINATED after the restart", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
+	if n := strings.Count(logs.String(), "signal=9"); n != 2 {
+		t.Fatalf("the VMM's end logged %d times over two servers, want twice:\n%s", n, logs)
+	}
 }
 
 func TestCreateResumesAfterACrash(t *testing.T) {

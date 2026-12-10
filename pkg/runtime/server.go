@@ -134,6 +134,10 @@ type Server struct {
 	bg   map[string]*task
 
 	sessions console.Sessions
+
+	// exited are the machines whose VMM's end was logged.
+	exitedMu sync.Mutex
+	exited   map[string]bool
 	// chVersion is the VMM's version line, for the migration group.
 	chVersion string
 	// relayHook wraps the source's relay connection (tests).
@@ -176,7 +180,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	sctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
-		tracker: tracker, locks: map[string]*sync.Mutex{}, bg: map[string]*task{},
+		tracker: tracker, locks: map[string]*sync.Mutex{}, bg: map[string]*task{}, exited: map[string]bool{},
 		chVersion: strings.TrimSpace(string(out)),
 	}
 	if err := s.adopt(ctx); err != nil {
@@ -400,6 +404,11 @@ func (s *Server) adopt(ctx context.Context) error {
 			s.startBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id, deadline) })
 		}
 		s.resume(rec)
+		if rec.Created {
+			if st, err := s.cfg.Launcher.Status(ctx, id); err == nil {
+				s.noteExit(id, st)
+			}
+		}
 	}
 	units, err := s.cfg.Launcher.List(ctx)
 	if err != nil {

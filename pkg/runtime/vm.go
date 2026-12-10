@@ -263,6 +263,7 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 		return m
 	}
 	if st.State != launcher.Running {
+		s.noteExit(rec.Ref.ID, st)
 		m.State = machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED
 		return m
 	}
@@ -321,4 +322,18 @@ func (s *Server) powerOff(ctx context.Context, id string, deadline time.Time) {
 	if err := c.Shutdown(ctx); err != nil && running() {
 		s.log.Error("stopping the VM", "id", id, "error", err)
 	}
+}
+
+// noteExit logs, once per machine, how its VMM ended.
+func (s *Server) noteExit(id string, st launcher.Status) {
+	if st.State != launcher.Exited {
+		return
+	}
+	s.exitedMu.Lock()
+	defer s.exitedMu.Unlock()
+	if s.exited[id] {
+		return
+	}
+	s.exited[id] = true
+	s.log.Warn("the VM's VMM ended", "id", id, "exit_code", st.ExitCode, "signal", st.Signal)
 }

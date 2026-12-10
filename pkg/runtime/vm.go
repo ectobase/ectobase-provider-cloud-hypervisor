@@ -34,7 +34,7 @@ func link(dir, name, target string) error {
 }
 
 // prepareVolume gives a volume its file in dir: a link to its socket or
-// block device, or a sparse empty disk created on first use.
+// block device, or a sparse empty disk of its size.
 func prepareVolume(dir string, v *machinev1alpha1.Volume) error {
 	d := v.GetDevice()
 	switch {
@@ -43,16 +43,22 @@ func prepareVolume(dir string, v *machinev1alpha1.Volume) error {
 	case d.GetBlockPath() != "":
 		return link(dir, volumeFile(v), d.GetBlockPath())
 	default:
-		path := filepath.Join(dir, volumeFile(v))
-		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-		if errors.Is(err, os.ErrExist) {
-			return nil
-		}
+		// Truncated whenever its size differs, so a crash between the
+		// create and the truncate leaves no short disk behind. A disk of
+		// another size is CONFLICT before it gets here.
+		f, err := os.OpenFile(filepath.Join(dir, volumeFile(v)), os.O_RDWR|os.O_CREATE, 0o600)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = f.Close() }()
-		return f.Truncate(d.GetEmptyDisk().GetSizeBytes())
+		fi, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if size := d.GetEmptyDisk().GetSizeBytes(); fi.Size() != size {
+			return f.Truncate(size)
+		}
+		return nil
 	}
 }
 

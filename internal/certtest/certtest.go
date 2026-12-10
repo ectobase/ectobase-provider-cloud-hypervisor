@@ -74,8 +74,15 @@ func NewCA(t testing.TB) *CA {
 var serial int64 = 1
 
 // Host issues a host certificate named name, for both TLS server and
-// client use.
+// client use, valid for localhost and 127.0.0.1.
 func (ca *CA) Host(t testing.TB, name string) Host {
+	t.Helper()
+	return ca.HostFor(t, name, []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+}
+
+// HostFor issues a host certificate named name valid for dnsNames and ips
+// only.
+func (ca *CA) HostFor(t testing.TB, name string, dnsNames []string, ips []net.IP) Host {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -89,8 +96,8 @@ func (ca *CA) Host(t testing.TB, name string) Host {
 		NotAfter:     time.Now().Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     dnsNames,
+		IPAddresses:  ips,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
 	if err != nil {

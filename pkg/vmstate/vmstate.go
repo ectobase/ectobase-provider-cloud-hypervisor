@@ -1,0 +1,269 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package vmstate is the provider's durable state under its state
+// directory:
+//
+//	<root>/node.json              the epoch tracker: every subject's state
+//	<root>/vm/<id>/state.json     a machine's record
+//	<root>/vm/<id>/...            its VMM's working directory: sockets,
+//	                              config disk, device links, empty disks
+//
+// Every file is written atomically (a temporary file, fsync, rename, fsync
+// of the directory) with mode 0600; directories are 0700.
+package vmstate
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sync"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
+
+	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
+)
+
+// RecordVersion is the version of state.json this package writes.
+const RecordVersion = 1
+
+// ErrNoRecord: the machine has no record.
+var ErrNoRecord = errors.New("vmstate: no record")
+
+// idPattern is what an id, a machine id or a device name may be: each
+// names a directory, a unit or a file.
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+
+// ValidID reports whether s may be an id, a machine id or a device name.
+func ValidID(s string) bool { return idPattern.MatchString(s) }
+
+// Ref names a machine: its instance id, its stable machine id and epoch.
+type Ref struct {
+	ID        string `json:"id"`
+	MachineID string `json:"machineID"`
+	Epoch     int64  `json:"epoch"`
+}
+
+// Record is a machine's durable record.
+type Record struct {
+	Version int          `json:"version"`
+	Ref     Ref          `json:"ref"`
+	Mode    subject.Mode `json:"mode"`
+	// Spec is the machine's spec as protojson: resources and ignition as
+	// created, the desired power, and the attached interfaces and volumes.
+	// A volume never carries a connection (refused), so no credential is
+	// stored.
+	Spec json.RawMessage `json:"spec"`
+	// Boot is the boot volume: the first volume CreateMachine named. It
+	// can't be detached.
+	Boot string `json:"boot,omitempty"`
+	// Created: vm.create and the cold-plugged nets are done.
+	Created bool `json:"created,omitempty"`
+	// Migration is the source's migration.
+	Migration *Migration `json:"migration,omitempty"`
+	// Receive is the target's prepared migration.
+	Receive *Receive `json:"receive,omitempty"`
+}
+
+// Migration is a source's migration.
+type Migration struct {
+	// Phase is a machinev1alpha1.MigrationPhase name.
+	Phase          string `json:"phase"`
+	TargetEndpoint string `json:"targetEndpoint"`
+	Message        string `json:"message,omitempty"`
+	// CancelRequested: CancelMigration asked CH to stop it.
+	CancelRequested bool `json:"cancelRequested,omitempty"`
+	// EventsFrom is the number of events.json records before the send.
+	EventsFrom int `json:"eventsFrom"`
+}
+
+// Receive is a target's prepared migration.
+type Receive struct {
+	// Endpoint carries the one-time token: state.json is 0600.
+	Endpoint string    `json:"endpoint"`
+	Expires  time.Time `json:"expires"`
+	// Outcome is "", or the receive's terminal event.
+	Outcome string `json:"outcome,omitempty"`
+}
+
+// MachineSpec decodes the record's spec.
+func (r *Record) MachineSpec() (*machinev1alpha1.MachineSpec, error) {
+	spec := &machinev1alpha1.MachineSpec{}
+	if err := protojson.Unmarshal(r.Spec, spec); err != nil {
+		return nil, fmt.Errorf("record %s: spec: %w", r.Ref.ID, err)
+	}
+	return spec, nil
+}
+
+// SetMachineSpec encodes spec into the record.
+func (r *Record) SetMachineSpec(spec *machinev1alpha1.MachineSpec) error {
+	data, err := protojson.Marshal(spec)
+	if err != nil {
+		return err
+	}
+	r.Spec = data
+	return nil
+}
+
+// Store is the state directory.
+type Store struct {
+	root string
+	mu   sync.Mutex // node.json
+}
+
+// Open opens (creating) the state directory at root.
+func Open(root string) (*Store, error) {
+	if !filepath.IsAbs(root) {
+		return nil, fmt.Errorf("state directory %q is not absolute", root)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "vm"), 0o700); err != nil {
+		return nil, err
+	}
+	return &Store{root: root}, nil
+}
+
+// Root is the state directory.
+func (s *Store) Root() string { return s.root }
+
+// Dir is machine id's directory, the working directory of its VMM.
+func (s *Store) Dir(id string) string { return filepath.Join(s.root, "vm", id) }
+
+// Load reads machine id's record; ErrNoRecord when it has none.
+func (s *Store) Load(id string) (*Record, error) {
+	data, err := os.ReadFile(filepath.Join(s.Dir(id), "state.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrNoRecord
+	}
+	if err != nil {
+		return nil, err
+	}
+	var r Record
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, fmt.Errorf("record %s: %w", id, err)
+	}
+	if r.Version != RecordVersion {
+		return nil, fmt.Errorf("record %s: version %d, want %d", id, r.Version, RecordVersion)
+	}
+	return &r, nil
+}
+
+// Save writes r, creating its directory.
+func (s *Store) Save(r *Record) error {
+	if !ValidID(r.Ref.ID) {
+		return fmt.Errorf("invalid machine id %q", r.Ref.ID)
+	}
+	r.Version = RecordVersion
+	data, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.Dir(r.Ref.ID), 0o700); err != nil {
+		return err
+	}
+	return WriteFileAtomic(filepath.Join(s.Dir(r.Ref.ID), "state.json"), data)
+}
+
+// Remove deletes machine id's directory and everything in it.
+func (s *Store) Remove(id string) error { return os.RemoveAll(s.Dir(id)) }
+
+// IDs lists the machines with a directory, sorted.
+func (s *Store) IDs() ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(s.root, "vm"))
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, e := range entries {
+		if e.IsDir() && ValidID(e.Name()) {
+			ids = append(ids, e.Name())
+		}
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+// nodeFile is node.json.
+type nodeFile struct {
+	Version  int                             `json:"version"`
+	Subjects map[string]subject.SubjectState `json:"subjects"`
+}
+
+// LoadSubjects reads every subject's tracker state; none before the first
+// SaveSubjects.
+func (s *Store) LoadSubjects() (map[string]subject.SubjectState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := os.ReadFile(filepath.Join(s.root, "node.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]subject.SubjectState{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var n nodeFile
+	if err := json.Unmarshal(data, &n); err != nil {
+		return nil, fmt.Errorf("node.json: %w", err)
+	}
+	if n.Version != 1 {
+		return nil, fmt.Errorf("node.json: version %d, want 1", n.Version)
+	}
+	if n.Subjects == nil {
+		n.Subjects = map[string]subject.SubjectState{}
+	}
+	return n.Subjects, nil
+}
+
+// SaveSubjects writes every subject's tracker state.
+func (s *Store) SaveSubjects(subjects map[string]subject.SubjectState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := json.MarshalIndent(nodeFile{Version: 1, Subjects: subjects}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(filepath.Join(s.root, "node.json"), data)
+}
+
+// WriteFileAtomic writes data to path with mode 0600: a temporary file in
+// the same directory, fsynced, renamed over path, and the directory
+// fsynced, so a crash leaves the old or the new content.
+func WriteFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".tmp-"+filepath.Base(path)+"-")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() { _ = os.Remove(tmp) }()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
+}

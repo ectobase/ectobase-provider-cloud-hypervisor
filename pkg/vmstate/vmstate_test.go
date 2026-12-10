@@ -1,0 +1,140 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package vmstate
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
+)
+
+func TestRecordRoundTrip(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Load("m-1"); !errors.Is(err, ErrNoRecord) {
+		t.Fatalf("Load of no record: %v", err)
+	}
+	spec := &machinev1alpha1.MachineSpec{
+		Resources: &machinev1alpha1.Resources{CpuMillis: 1500, MemoryBytes: 256 << 20},
+		Power:     machinev1alpha1.Power_POWER_ON,
+		Ignition:  []byte("#cloud-config\n"),
+		Volumes: []*machinev1alpha1.Volume{{Name: "root", Device: &corev1alpha1.VolumeDevice{
+			Kind: &corev1alpha1.VolumeDevice_VhostUserBlkSocket{VhostUserBlkSocket: "/run/x/vhost.sock"}}}},
+	}
+	r := &Record{Ref: Ref{ID: "m-1", MachineID: "web", Epoch: 2}, Mode: subject.MigrationTarget,
+		Receive: &Receive{Endpoint: "ch-migrate://h:1/t", Expires: time.Unix(100, 0).UTC()}}
+	if err := r.SetMachineSpec(spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Load("m-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSpec, err := got.MachineSpec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Ref != r.Ref || got.Mode != subject.MigrationTarget || !proto.Equal(gotSpec, spec) || got.Receive.Endpoint != "ch-migrate://h:1/t" || !got.Receive.Expires.Equal(r.Receive.Expires) {
+		t.Fatalf("Load = %+v, spec %v", got, gotSpec)
+	}
+	raw, _ := os.ReadFile(filepath.Join(s.Dir("m-1"), "state.json"))
+	if !strings.Contains(string(raw), `"mode": "MigrationTarget"`) {
+		t.Fatalf("the mode is not written by name:\n%s", raw)
+	}
+	for _, p := range []string{s.Dir("m-1"), filepath.Join(s.Dir("m-1"), "state.json")} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := map[bool]os.FileMode{true: 0o700, false: 0o600}[fi.IsDir()]; fi.Mode().Perm() != want {
+			t.Fatalf("%s: mode %v, want %v", p, fi.Mode().Perm(), want)
+		}
+	}
+	ids, err := s.IDs()
+	if err != nil || !slices.Equal(ids, []string{"m-1"}) {
+		t.Fatalf("IDs = %v, %v", ids, err)
+	}
+	if err := s.Remove("m-1"); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := s.IDs(); len(ids) != 0 {
+		t.Fatalf("IDs after Remove = %v", ids)
+	}
+}
+
+func TestSaveRefusesABadID(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"", "../x", "a/b", ".hidden", strings.Repeat("a", 64)} {
+		if err := s.Save(&Record{Ref: Ref{ID: id}}); err == nil {
+			t.Errorf("Save of id %q succeeded", id)
+		}
+	}
+}
+
+func TestSubjects(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadSubjects()
+	if err != nil || len(got) != 0 {
+		t.Fatalf("LoadSubjects of nothing = %v, %v", got, err)
+	}
+	tr := subject.NewTracker(subject.NodeTier)
+	if err := tr.Acquire("web", "m-1", 1, subject.Active); err != nil {
+		t.Fatal(err)
+	}
+	tr.Release("web", "m-1")
+	st, _ := tr.Snapshot("web")
+	if err := s.SaveSubjects(map[string]subject.SubjectState{"web": st}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.LoadSubjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := subject.NewTracker(subject.NodeTier)
+	if err := restored.Restore("web", got["web"]); err != nil {
+		t.Fatal(err)
+	}
+	// The tombstone survived: the released id is CONFLICT.
+	if err := restored.Acquire("web", "m-1", 1, subject.Active); err == nil {
+		t.Fatal("a released holder was acquired again after a restore")
+	}
+}
+
+func TestWriteFileAtomicLeavesNoTemporaryFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "f.json")
+	for _, content := range []string{"one", "two"} {
+		if err := WriteFileAtomic(path, []byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Fatalf("directory holds %v", entries)
+	}
+	if data, _ := os.ReadFile(path); string(data) != "two" {
+		t.Fatalf("content %q", data)
+	}
+}

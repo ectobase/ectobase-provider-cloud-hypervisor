@@ -286,9 +286,9 @@ func migrationStatus(m *vmstate.Migration) *machinev1alpha1.MigrationStatus {
 	}
 }
 
-// powerOff stops machine id's guest: the ACPI power button, then, after
-// the graceful timeout, vm.shutdown. The VMM stays.
-func (s *Server) powerOff(ctx context.Context, id string) {
+// powerOff stops machine id's guest: the ACPI power button, then, at
+// deadline, vm.shutdown. The VMM stays.
+func (s *Server) powerOff(ctx context.Context, id string, deadline time.Time) {
 	c := s.client(id)
 	running := func() bool {
 		info, err := c.Info(ctx)
@@ -300,7 +300,6 @@ func (s *Server) powerOff(ctx context.Context, id string) {
 	if err := c.PowerButton(ctx); err != nil {
 		s.log.Warn("power button", "id", id, "error", err)
 	}
-	deadline := time.Now().Add(s.cfg.GracefulStopTimeout)
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():

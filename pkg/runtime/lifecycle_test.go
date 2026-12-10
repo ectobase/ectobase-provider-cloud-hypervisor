@@ -104,6 +104,35 @@ func TestPowerOffWithoutAGuestStopsAfterTheTimeout(t *testing.T) {
 	h.wait(t, r.Id, "STOPPED", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
 }
 
+// The poollet repeats POWER_OFF on every resync: a repeat does not restart
+// the graceful timer, so the VM stops at the first deadline.
+func TestRepeatedPowerOffKeepsTheFirstDeadline(t *testing.T) {
+	h := newHost(t, nil)
+	// No disk: the firmware ignores the power button.
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec(""))
+	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	first := time.Now()
+	deadline := first.Add(h.cfg.GracefulStopTimeout + 2*time.Second)
+	for {
+		if _, err := h.client.UpdatePower(t.Context(), &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := h.client.GetMachine(t.Context(), &machinev1alpha1.GetMachineRequest{Id: r.Id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.GetMachine().GetState() == machinev1alpha1.MachineState_MACHINE_STATE_STOPPED {
+			t.Logf("stopped after %v", time.Since(first))
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still %v %v after the first POWER_OFF", resp.GetMachine().GetState(), time.Since(first))
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
 func TestRestartReadoptsTheVMs(t *testing.T) {
 	h := newHost(t, nil)
 	ctx := t.Context()
@@ -124,12 +153,22 @@ func TestRestartReadoptsTheVMs(t *testing.T) {
 	}
 	// The same VM: still running the guest that booted before.
 	guestHas(t, h.serial(t, r.Id), "echo READOPTED-$((40+2))", "READOPTED-42")
-	// A machine powered off is powered off after the restart too.
-	if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
+	// A stop that a restart interrupts finishes after it, at the deadline
+	// its POWER_OFF set: a machine without a disk ignores the power button,
+	// so only vm.shutdown stops it.
+	deaf := ref(unique("m"), unique("machine"), 1)
+	h.create(t, deaf, active, spec(""))
+	h.wait(t, deaf.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	off := time.Now()
+	if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: deaf, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(h.cfg.GracefulStopTimeout / 2)
 	h.restart(t)
-	h.wait(t, r.Id, "STOPPED after the restart", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
+	h.wait(t, deaf.Id, "STOPPED after the restart", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
+	if took := time.Since(off); took > h.cfg.GracefulStopTimeout+time.Second {
+		t.Fatalf("stopped %v after the POWER_OFF: the restart gave the stop a new graceful timeout", took)
+	}
 
 	// The tombstones survive a restart.
 	if _, err := h.client.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: r}); err != nil {

@@ -131,7 +131,7 @@ type Server struct {
 	locks   map[string]*sync.Mutex
 
 	bgMu sync.Mutex
-	bg   map[string]context.CancelFunc
+	bg   map[string]*task
 
 	sessions console.Sessions
 	// chVersion is the VMM's version line, for the migration group.
@@ -176,7 +176,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	sctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
-		tracker: tracker, locks: map[string]*sync.Mutex{}, bg: map[string]context.CancelFunc{},
+		tracker: tracker, locks: map[string]*sync.Mutex{}, bg: map[string]*task{},
 		chVersion: strings.TrimSpace(string(out)),
 	}
 	if err := s.adopt(ctx); err != nil {
@@ -211,20 +211,45 @@ func (s *Server) lock(id string) func() {
 	return l.Unlock
 }
 
+// task is background work under a key.
+type task struct{ cancel context.CancelFunc }
+
 // goBackground runs fn under key, replacing what ran under key.
 func (s *Server) goBackground(key string, fn func(ctx context.Context)) {
-	ctx, cancel := context.WithCancel(s.ctx)
 	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
 	if old, ok := s.bg[key]; ok {
-		old()
+		old.cancel()
 	}
-	s.bg[key] = cancel
-	s.bgMu.Unlock()
+	s.spawn(key, fn)
+}
+
+// startBackground runs fn under key unless work runs under key already.
+func (s *Server) startBackground(key string, fn func(ctx context.Context)) {
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if _, ok := s.bg[key]; ok {
+		return
+	}
+	s.spawn(key, fn)
+}
+
+// spawn runs fn under key; bgMu is held. The key is free again once fn
+// returned.
+func (s *Server) spawn(key string, fn func(ctx context.Context)) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	t := &task{cancel: cancel}
+	s.bg[key] = t
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer cancel()
 		fn(ctx)
+		s.bgMu.Lock()
+		if s.bg[key] == t {
+			delete(s.bg, key)
+		}
+		s.bgMu.Unlock()
 	}()
 }
 
@@ -232,8 +257,8 @@ func (s *Server) goBackground(key string, fn func(ctx context.Context)) {
 func (s *Server) stopBackground(key string) {
 	s.bgMu.Lock()
 	defer s.bgMu.Unlock()
-	if cancel, ok := s.bg[key]; ok {
-		cancel()
+	if t, ok := s.bg[key]; ok {
+		t.cancel()
 		delete(s.bg, key)
 	}
 }
@@ -367,7 +392,12 @@ func (s *Server) adopt(ctx context.Context) error {
 			return err
 		}
 		if rec.Created && rec.Mode == subject.Active && spec.GetPower() == machinev1alpha1.Power_POWER_OFF {
-			s.goBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id) })
+			// The stop goes on towards the deadline its first POWER_OFF set.
+			deadline := rec.StopDeadline
+			if deadline.IsZero() {
+				deadline = time.Now().Add(s.cfg.GracefulStopTimeout)
+			}
+			s.startBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id, deadline) })
 		}
 		s.resume(rec)
 	}

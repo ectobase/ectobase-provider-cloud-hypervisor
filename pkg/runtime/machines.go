@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -170,7 +171,8 @@ func (s *Server) ListMachines(ctx context.Context, _ *machinev1alpha1.ListMachin
 
 // UpdatePower records the desired power and moves the VM towards it:
 // vm.boot for POWER_ON; for POWER_OFF the ACPI power button, then
-// vm.shutdown after the graceful timeout, in the background. The VMM
+// vm.shutdown after the graceful timeout, in the background; a repeated
+// POWER_OFF joins the stop in progress and keeps its deadline. The VMM
 // stays either way.
 func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePowerRequest) (*machinev1alpha1.UpdatePowerResponse, error) {
 	power := req.GetPower()
@@ -189,6 +191,13 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 		return nil, unavailable("%v", err)
 	}
 	spec.Power = power
+	// The first POWER_OFF sets the stop's deadline; a repeat keeps it.
+	switch {
+	case power == machinev1alpha1.Power_POWER_ON:
+		rec.StopDeadline = time.Time{}
+	case rec.StopDeadline.IsZero():
+		rec.StopDeadline = time.Now().Add(s.cfg.GracefulStopTimeout)
+	}
 	if err := rec.SetMachineSpec(spec); err != nil {
 		return nil, unavailable("%v", err)
 	}
@@ -216,7 +225,8 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 					}
 				}
 			case machinev1alpha1.Power_POWER_OFF:
-				s.goBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id) })
+				deadline := rec.StopDeadline
+				s.startBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id, deadline) })
 			}
 		}
 	}

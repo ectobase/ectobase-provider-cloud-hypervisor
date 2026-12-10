@@ -58,7 +58,7 @@ func prepareVolume(dir string, v *machinev1alpha1.Volume) error {
 }
 
 // removeVolume removes a volume's file from dir.
-func removeVolume(dir string, v *machinev1alpha1.Volume) { //nolint:unused // used from plan Task 12
+func removeVolume(dir string, v *machinev1alpha1.Volume) {
 	_ = os.Remove(filepath.Join(dir, volumeFile(v)))
 }
 

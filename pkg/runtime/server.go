@@ -386,6 +386,6 @@ func (s *Server) adopt(ctx context.Context) error {
 }
 
 // failedPrecondition refuses a call the machine's state does not allow.
-func failedPrecondition(format string, args ...any) error { //nolint:unused // used from plan Task 12
+func failedPrecondition(format string, args ...any) error {
 	return status.Errorf(codes.FailedPrecondition, format, args...)
 }

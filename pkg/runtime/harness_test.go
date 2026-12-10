@@ -142,7 +142,7 @@ func blockVolume(name, path string) *machinev1alpha1.Volume {
 }
 
 // tapInterface is an interface on a new tap.
-func tapInterface(name string) *machinev1alpha1.Interface { //nolint:unused // used from plan Task 12
+func tapInterface(name string) *machinev1alpha1.Interface {
 	return &machinev1alpha1.Interface{Name: name, Model: "virtio", Mac: "52:54:00:12:34:56",
 		Device: &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_Tap{Tap: &corev1alpha1.TapDevice{Name: unique("tap")[:12]}}}}
 }

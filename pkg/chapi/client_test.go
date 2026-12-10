@@ -214,3 +214,48 @@ func TestTimeout(t *testing.T) {
 		t.Fatalf("Ping took %v", d)
 	}
 }
+
+func TestALargeRequestIsSentWhole(t *testing.T) {
+	f, c := newFake(t)
+	c.Timeout = 10 * time.Second
+	path := strings.Repeat("x", 8<<20) // far more than a socket buffer
+	if err := c.AddDisk(t.Context(), DiskConfig{ID: "vol-big", Path: path}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.last(); !strings.Contains(got.body, path) {
+		t.Fatalf("the VMM got %d bytes of body", len(got.body))
+	}
+}
+
+func TestTimeoutCapsALaterDeadline(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "chapi-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	lis, err := net.Listen("unix", filepath.Join(dir, "api.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lis.Close() }()
+	go func() {
+		for {
+			conn, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+		}
+	}()
+	c := New(filepath.Join(dir, "api.sock"))
+	c.Timeout = 200 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+	defer cancel()
+	start := time.Now()
+	if _, err := c.Ping(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Ping of a VMM that never answers: %v, want DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Ping with an hour's deadline took %v, past the client's Timeout", d)
+	}
+}

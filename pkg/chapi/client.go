@@ -47,8 +47,8 @@ func (e *APIError) Error() string {
 // Client calls one VMM's API socket. Each call is its own connection.
 type Client struct {
 	socket string
-	// Timeout bounds a call whose context has no deadline; 0 is
-	// DefaultTimeout.
+	// Timeout bounds every call but the waiting ones (vm.receive-migration),
+	// also when the context has a later deadline; 0 is DefaultTimeout.
 	Timeout time.Duration
 }
 
@@ -59,16 +59,13 @@ func New(path string) *Client { return &Client{socket: path} }
 func (c *Client) Socket() string { return c.socket }
 
 // do sends one request, with fds attached as SCM_RIGHTS, and decodes a
-// success answer into out. wait disables the default timeout: the call
-// runs as long as ctx (vm.receive-migration answers when the migration
-// ends).
+// success answer into out. wait disables c.Timeout: the call runs as long
+// as ctx (vm.receive-migration answers when the migration ends).
 func (c *Client) do(ctx context.Context, method, endpoint string, body any, fds []int, out any, wait bool) error {
 	if !wait {
-		if _, ok := ctx.Deadline(); !ok {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, cmpOr(c.Timeout, DefaultTimeout))
-			defer cancel()
-		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cmpOr(c.Timeout, DefaultTimeout))
+		defer cancel()
 	}
 	var payload []byte
 	if body != nil {
@@ -101,7 +98,14 @@ func (c *Client) do(ctx context.Context, method, endpoint string, body any, fds 
 	if len(fds) > 0 {
 		oob = syscall.UnixRights(fds...)
 	}
-	if _, _, err := conn.(*net.UnixConn).WriteMsgUnix(buf.Bytes(), oob, nil); err != nil {
+	// The descriptors go with the first bytes; a stream socket may take
+	// fewer bytes than asked, so the rest follows.
+	msg := buf.Bytes()
+	n, _, err := conn.(*net.UnixConn).WriteMsgUnix(msg, oob, nil)
+	if err == nil && n < len(msg) {
+		_, err = conn.Write(msg[n:])
+	}
+	if err != nil {
 		return fmt.Errorf("cloud-hypervisor %s: %w", endpoint, ctxErr(ctx, err))
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(conn), req)

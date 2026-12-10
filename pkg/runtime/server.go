@@ -186,9 +186,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	return s, nil
 }
 
-// Register installs the MachineRuntime service.
+// Register installs the MachineRuntime and Identity services.
 func (s *Server) Register(g *grpc.Server) {
 	machinev1alpha1.RegisterMachineRuntimeServer(g, s)
+	s.registerIdentity(g)
 }
 
 // Close stops the server's background work. The VMs keep running.

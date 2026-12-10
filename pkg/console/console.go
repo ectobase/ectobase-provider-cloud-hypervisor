@@ -79,7 +79,6 @@ func dial(ctx context.Context, path string) (net.Conn, error) {
 	}
 }
 
-
 // pumpOnce carries one connection and closes it. done reports that the
 // session ended (ctx, in closed or out failed) rather than the socket. It
 // returns only after its reader stopped, so out is never called afterwards.
@@ -88,8 +87,10 @@ func dial(ctx context.Context, path string) (net.Conn, error) {
 func pumpOnce(ctx context.Context, conn net.Conn, in <-chan []byte, out func([]byte) error) (done bool, err error) {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	outErr := make(chan error, 1)
+	outErr := make(chan error, 1) // buffered: the reader never blocks on it
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		buf := make([]byte, 4096)
 		for {
 			n, rerr := conn.Read(buf)
@@ -106,7 +107,7 @@ func pumpOnce(ctx context.Context, conn net.Conn, in <-chan []byte, out func([]b
 		}
 	}()
 	// finish closes conn and waits for the reader to stop.
-	finish := func() { _ = conn.Close(); <-outErr }
+	finish := func() { _ = conn.Close(); <-stopped }
 	for {
 		select {
 		case <-ctx.Done():

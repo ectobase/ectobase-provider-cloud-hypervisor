@@ -5,9 +5,9 @@ package console
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
-	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -177,7 +177,10 @@ func TestPumpCancelUnblocksAWrite(t *testing.T) {
 	in <- big
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Pump = %v, want Canceled", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Pump stayed blocked in a write after ctx ended")
 	}
@@ -219,7 +222,10 @@ func TestPumpNoOutAfterReturn(t *testing.T) {
 	<-first
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Pump = %v, want Canceled", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Pump did not return")
 	}

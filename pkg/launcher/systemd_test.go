@@ -6,6 +6,7 @@ package launcher
 import (
 	"context"
 	"errors"
+	"io"
 	"slices"
 	"testing"
 	"time"
@@ -24,6 +25,16 @@ type fakeConn struct {
 	service  map[string]map[string]any
 	startErr error
 	stopErr  error
+	// units is what ListUnitsByPatterns answers.
+	units []sd.UnitStatus
+	// disconnected: the connection is gone.
+	disconnected bool
+	// dropErr fails the next GetUnitProperties call with it and drops the
+	// connection.
+	dropErr error
+	// calls counts the calls made on this connection.
+	calls  int
+	closed bool
 }
 
 func newFakeConn() *fakeConn {
@@ -59,6 +70,16 @@ func (f *fakeConn) ResetFailedUnitContext(_ context.Context, name string) error 
 }
 
 func (f *fakeConn) GetUnitPropertiesContext(_ context.Context, unit string) (map[string]any, error) {
+	f.calls++
+	if f.closed || f.disconnected {
+		return nil, godbus.ErrClosed
+	}
+	if f.dropErr != nil {
+		err := f.dropErr
+		f.dropErr = nil
+		f.disconnected = true
+		return nil, err
+	}
 	if p, ok := f.unit[unit]; ok {
 		return p, nil
 	}
@@ -70,14 +91,12 @@ func (f *fakeConn) GetUnitTypePropertiesContext(_ context.Context, unit, _ strin
 }
 
 func (f *fakeConn) ListUnitsByPatternsContext(context.Context, []string, []string) ([]sd.UnitStatus, error) {
-	return []sd.UnitStatus{
-		{Name: "ectobase-vm-a.service", LoadState: "loaded"},
-		{Name: "ectobase-vm-b.service", LoadState: "loaded"},
-		{Name: "ectobase-vm-gone.service", LoadState: "not-found"},
-	}, nil
+	return f.units, nil
 }
 
-func (f *fakeConn) Close() {}
+func (f *fakeConn) Connected() bool { return !f.disconnected && !f.closed }
+
+func (f *fakeConn) Close() { f.closed = true }
 
 func prop(props []sd.Property, name string) any {
 	for _, p := range props {
@@ -176,8 +195,117 @@ func TestStopAndKill(t *testing.T) {
 }
 
 func TestList(t *testing.T) {
-	ids, err := newSystemd(newFakeConn(), SystemdOptions{}).List(t.Context())
+	f := newFakeConn()
+	f.units = []sd.UnitStatus{
+		{Name: "ectobase-vm-a.service", LoadState: "loaded"},
+		{Name: "ectobase-vm-b.service", LoadState: "loaded"},
+		{Name: "ectobase-vm-gone.service", LoadState: "not-found"},
+		// Another provider's, whose prefix ectobase-vm-x- nests in ours.
+		{Name: "ectobase-vm-x-c.service", LoadState: "loaded"},
+		// Not an id.
+		{Name: "ectobase-vm-.hidden.service", LoadState: "loaded"},
+	}
+	for _, u := range []string{"a", "b", ".hidden"} {
+		f.service["ectobase-vm-"+u+".service"] = map[string]any{"Slice": "ectobase-vms.slice"}
+	}
+	f.service["ectobase-vm-x-c.service"] = map[string]any{"Slice": "other.slice"}
+	ids, err := newSystemd(f, SystemdOptions{}).List(t.Context())
 	if err != nil || !slices.Equal(ids, []string{"a", "b"}) {
 		t.Fatalf("List = %v, %v", ids, err)
+	}
+}
+
+func TestInvalidIDsAreRefused(t *testing.T) {
+	f := newFakeConn()
+	s := newSystemd(f, SystemdOptions{})
+	ctx := t.Context()
+	for _, id := range []string{"", "..", "a/b", "a b", "-x"} {
+		if err := s.Start(ctx, id, Spec{Argv: []string{"/bin/true"}}); err == nil {
+			t.Errorf("Start(%q) accepted", id)
+		}
+		if err := s.Stop(ctx, id); err == nil {
+			t.Errorf("Stop(%q) accepted", id)
+		}
+		if err := s.Kill(ctx, id); err == nil {
+			t.Errorf("Kill(%q) accepted", id)
+		}
+		if _, err := s.Status(ctx, id); err == nil {
+			t.Errorf("Status(%q) accepted", id)
+		}
+	}
+	if len(f.started)+len(f.stopped)+len(f.killed)+len(f.reset)+f.calls != 0 {
+		t.Fatalf("an invalid id reached systemd: %+v", f)
+	}
+}
+
+// redialing makes a Systemd over first whose redials hand out fresh fakes.
+func redialing(first *fakeConn) (*Systemd, *[]*fakeConn) {
+	s := newSystemd(first, SystemdOptions{})
+	var dialed []*fakeConn
+	s.dial = func(ctx context.Context) (dbusConn, error) {
+		if ctx.Done() != nil {
+			panic("redial with a cancellable context")
+		}
+		c := newFakeConn()
+		dialed = append(dialed, c)
+		return c, nil
+	}
+	return s, &dialed
+}
+
+func TestRedialsALostConnection(t *testing.T) {
+	first := newFakeConn()
+	first.disconnected = true
+	s, dialed := redialing(first)
+	if _, err := s.Status(t.Context(), "m"); err != nil {
+		t.Fatal(err)
+	}
+	if len(*dialed) != 1 || (*dialed)[0].calls != 1 || first.calls != 0 {
+		t.Fatalf("dialed %d, calls on the first %d", len(*dialed), first.calls)
+	}
+	if !first.closed {
+		t.Error("the lost connection was not closed")
+	}
+}
+
+func TestRetriesACallThatLostTheConnection(t *testing.T) {
+	for _, drop := range []error{godbus.ErrClosed, io.EOF} {
+		first := newFakeConn()
+		first.dropErr = drop
+		s, dialed := redialing(first)
+		if _, err := s.Status(t.Context(), "m"); err != nil {
+			t.Fatalf("%v: %v", drop, err)
+		}
+		if len(*dialed) != 1 || (*dialed)[0].calls != 1 {
+			t.Fatalf("%v: dialed %d", drop, len(*dialed))
+		}
+		// The next call uses the new connection.
+		if _, err := s.Status(t.Context(), "m"); err != nil || (*dialed)[0].calls != 2 || len(*dialed) != 1 {
+			t.Fatalf("%v: second call: %v, dialed %d", drop, err, len(*dialed))
+		}
+	}
+}
+
+func TestDoesNotRedialOnAnErrorOfTheCall(t *testing.T) {
+	first := newFakeConn()
+	s, dialed := redialing(first)
+	first.stopErr = godbus.Error{Name: "org.freedesktop.DBus.Error.AccessDenied"}
+	if err := s.Stop(t.Context(), "m"); err == nil {
+		t.Fatal("Stop succeeded")
+	}
+	if len(*dialed) != 0 {
+		t.Fatalf("redialed on a call's own error")
+	}
+}
+
+func TestNoRedialAfterClose(t *testing.T) {
+	first := newFakeConn()
+	s, dialed := redialing(first)
+	s.Close()
+	if _, err := s.Status(t.Context(), "m"); err == nil {
+		t.Fatal("Status after Close succeeded")
+	}
+	if len(*dialed) != 0 {
+		t.Fatal("redialed after Close")
 	}
 }

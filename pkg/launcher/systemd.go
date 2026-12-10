@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	sd "github.com/coreos/go-systemd/v22/dbus"
 	godbus "github.com/godbus/dbus/v5"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
 
 // The defaults of SystemdOptions.
@@ -45,6 +48,7 @@ type dbusConn interface {
 	GetUnitPropertiesContext(ctx context.Context, unit string) (map[string]any, error)
 	GetUnitTypePropertiesContext(ctx context.Context, unit, unitType string) (map[string]any, error)
 	ListUnitsByPatternsContext(ctx context.Context, states, patterns []string) ([]sd.UnitStatus, error)
+	Connected() bool
 	Close()
 }
 
@@ -65,8 +69,17 @@ type SystemdOptions struct {
 // Systemd runs each VMM in a transient service unit: RemainAfterExit=yes,
 // so an exited VMM's unit stays with its exit status until Stop;
 // KillMode=mixed; no restart.
+//
+// It redials a D-Bus connection that was lost (the manager restarted, or
+// the bus went away): before a call when the connection is gone, and once
+// for a call that failed because it was lost. A Start retried that way may
+// answer ErrExists for the unit it started itself.
 type Systemd struct {
-	conn dbusConn
+	mu     sync.Mutex
+	conn   dbusConn
+	closed bool
+	// dial makes a new connection; nil never redials.
+	dial func(context.Context) (dbusConn, error)
 	o    SystemdOptions
 }
 
@@ -85,22 +98,32 @@ func (o SystemdOptions) withDefaults() SystemdOptions {
 
 // NewSystemd connects to the system's (or the user's) manager. The
 // connection outlives ctx: go-systemd closes a connection when the context
-// it was made with ends, so it gets ctx without its cancellation.
+// it was made with ends, so it gets ctx without its cancellation; so do
+// the redials.
 func NewSystemd(ctx context.Context, o SystemdOptions) (*Systemd, error) {
-	var (
-		conn *sd.Conn
-		err  error
-	)
-	ctx = context.WithoutCancel(ctx)
-	if o.User {
-		conn, err = sd.NewUserConnectionContext(ctx)
-	} else {
-		conn, err = sd.NewSystemConnectionContext(ctx)
+	dial := func(ctx context.Context) (dbusConn, error) {
+		var (
+			conn *sd.Conn
+			err  error
+		)
+		ctx = context.WithoutCancel(ctx)
+		if o.User {
+			conn, err = sd.NewUserConnectionContext(ctx)
+		} else {
+			conn, err = sd.NewSystemConnectionContext(ctx)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("connecting to systemd: %w", err)
+		}
+		return conn, nil
 	}
+	conn, err := dial(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("connecting to systemd: %w", err)
+		return nil, err
 	}
-	return newSystemd(conn, o), nil
+	s := newSystemd(conn, o)
+	s.dial = dial
+	return s, nil
 }
 
 func newSystemd(conn dbusConn, o SystemdOptions) *Systemd {
@@ -108,7 +131,81 @@ func newSystemd(conn dbusConn, o SystemdOptions) *Systemd {
 }
 
 // Close closes the D-Bus connection. The units keep running.
-func (s *Systemd) Close() { s.conn.Close() }
+func (s *Systemd) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	s.conn.Close()
+}
+
+// current is the connection to call on, redialed when it was lost.
+func (s *Systemd) current(ctx context.Context) (dbusConn, error) {
+	s.mu.Lock()
+	c := s.conn
+	s.mu.Unlock()
+	if c.Connected() {
+		return c, nil
+	}
+	return s.redial(ctx, c)
+}
+
+// redial replaces lost, unless another call replaced it already.
+func (s *Systemd) redial(ctx context.Context, lost dbusConn) (dbusConn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.dial == nil {
+		return s.conn, nil
+	}
+	if s.conn != lost && s.conn.Connected() {
+		return s.conn, nil
+	}
+	c, err := s.dial(context.WithoutCancel(ctx))
+	if err != nil {
+		return nil, err
+	}
+	s.conn.Close()
+	s.conn = c
+	return c, nil
+}
+
+// lostConnection reports whether err failed a call on c because the
+// connection was lost: godbus fails pending calls with ErrClosed, or with
+// the read error (EOF) that ended the connection.
+func lostConnection(c dbusConn, err error) bool {
+	return errors.Is(err, godbus.ErrClosed) || (dbusName(err) == "" && !c.Connected())
+}
+
+// call runs f on the connection, redialing it when it was lost, and
+// retries f once when the connection was lost during the call.
+func (s *Systemd) call(ctx context.Context, f func(dbusConn) error) error {
+	c, err := s.current(ctx)
+	if err != nil {
+		return err
+	}
+	err = f(c)
+	if err == nil || !lostConnection(c, err) {
+		return err
+	}
+	s.mu.Lock()
+	retry := !s.closed && s.dial != nil
+	s.mu.Unlock()
+	if !retry {
+		return err
+	}
+	c, rerr := s.redial(ctx, c)
+	if rerr != nil {
+		return fmt.Errorf("%w (redialing: %v)", err, rerr)
+	}
+	return f(c)
+}
+
+// checkID refuses an id that cannot name a unit of this launcher.
+func checkID(id string) error {
+	if !vmstate.ValidID(id) {
+		return fmt.Errorf("launcher: invalid id %q", id)
+	}
+	return nil
+}
 
 // Unit is the unit name of id.
 func (s *Systemd) Unit(id string) string { return s.o.Prefix + id + ".service" }
@@ -135,6 +232,9 @@ func wait(ctx context.Context, what string, ch <-chan string) error {
 }
 
 func (s *Systemd) Start(ctx context.Context, id string, spec Spec) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
 	if len(spec.Argv) == 0 || !strings.HasPrefix(spec.Argv[0], "/") {
 		return fmt.Errorf("launcher: argv[0] must be an absolute path, got %q", spec.Argv)
 	}
@@ -160,7 +260,10 @@ func (s *Systemd) Start(ctx context.Context, id string, spec Spec) error {
 		props = append(props, sd.Property{Name: "CPUWeight", Value: godbus.MakeVariant(l.CPUWeight)})
 	}
 	ch := make(chan string, 1)
-	if _, err := s.conn.StartTransientUnitContext(ctx, unit, "fail", props, ch); err != nil {
+	if err := s.call(ctx, func(c dbusConn) error {
+		_, err := c.StartTransientUnitContext(ctx, unit, "fail", props, ch)
+		return err
+	}); err != nil {
 		if dbusName(err) == errUnitExists {
 			return ErrExists
 		}
@@ -170,9 +273,15 @@ func (s *Systemd) Start(ctx context.Context, id string, spec Spec) error {
 }
 
 func (s *Systemd) Stop(ctx context.Context, id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
 	unit := s.Unit(id)
 	ch := make(chan string, 1)
-	if _, err := s.conn.StopUnitContext(ctx, unit, "replace", ch); err != nil {
+	if err := s.call(ctx, func(c dbusConn) error {
+		_, err := c.StopUnitContext(ctx, unit, "replace", ch)
+		return err
+	}); err != nil {
 		if n := dbusName(err); n != errNoSuchUnit && n != errNotLoaded {
 			return fmt.Errorf("stopping %s: %w", unit, err)
 		}
@@ -180,7 +289,7 @@ func (s *Systemd) Stop(ctx context.Context, id string) error {
 		return err
 	}
 	// A failed unit stays loaded until reset.
-	if err := s.conn.ResetFailedUnitContext(ctx, unit); err != nil {
+	if err := s.call(ctx, func(c dbusConn) error { return c.ResetFailedUnitContext(ctx, unit) }); err != nil {
 		if n := dbusName(err); n != errNoSuchUnit && n != errNotLoaded {
 			return fmt.Errorf("resetting %s: %w", unit, err)
 		}
@@ -189,8 +298,11 @@ func (s *Systemd) Stop(ctx context.Context, id string) error {
 }
 
 func (s *Systemd) Kill(ctx context.Context, id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
 	unit := s.Unit(id)
-	if err := s.conn.KillUnitWithTarget(ctx, unit, sd.All, int32(syscall.SIGKILL)); err != nil {
+	if err := s.call(ctx, func(c dbusConn) error { return c.KillUnitWithTarget(ctx, unit, sd.All, int32(syscall.SIGKILL)) }); err != nil {
 		if n := dbusName(err); n != errNoSuchUnit && n != errNotLoaded {
 			return fmt.Errorf("killing %s: %w", unit, err)
 		}
@@ -216,8 +328,15 @@ func asInt(v any) int64 {
 }
 
 func (s *Systemd) Status(ctx context.Context, id string) (Status, error) {
+	if err := checkID(id); err != nil {
+		return Status{}, err
+	}
 	unit := s.Unit(id)
-	u, err := s.conn.GetUnitPropertiesContext(ctx, unit)
+	var u map[string]any
+	err := s.call(ctx, func(c dbusConn) (err error) {
+		u, err = c.GetUnitPropertiesContext(ctx, unit)
+		return err
+	})
 	if err != nil {
 		return Status{}, fmt.Errorf("reading %s: %w", unit, err)
 	}
@@ -230,7 +349,7 @@ func (s *Systemd) Status(ctx context.Context, id string) (Status, error) {
 			return Status{State: Running}, nil
 		}
 	}
-	p, err := s.conn.GetUnitTypePropertiesContext(ctx, unit, "Service")
+	p, err := s.serviceProperties(ctx, unit)
 	if err != nil {
 		return Status{}, fmt.Errorf("reading %s: %w", unit, err)
 	}
@@ -244,8 +363,25 @@ func (s *Systemd) Status(ctx context.Context, id string) (Status, error) {
 	return st, nil
 }
 
+func (s *Systemd) serviceProperties(ctx context.Context, unit string) (p map[string]any, err error) {
+	err = s.call(ctx, func(c dbusConn) (err error) {
+		p, err = c.GetUnitTypePropertiesContext(ctx, unit, "Service")
+		return err
+	})
+	return p, err
+}
+
+// List returns the ids of the loaded units that are this launcher's: their
+// name is <Prefix><id>.service with a valid id, and they are in Slice.
+// The slice tells them apart from another launcher's whose prefix extends
+// this one's (ectobase-vm- and ectobase-vm-x-): two launchers on one
+// manager whose prefixes nest need distinct slices.
 func (s *Systemd) List(ctx context.Context) ([]string, error) {
-	units, err := s.conn.ListUnitsByPatternsContext(ctx, nil, []string{s.o.Prefix + "*.service"})
+	var units []sd.UnitStatus
+	err := s.call(ctx, func(c dbusConn) (err error) {
+		units, err = c.ListUnitsByPatternsContext(ctx, nil, []string{s.o.Prefix + "*.service"})
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("listing units: %w", err)
 	}
@@ -254,7 +390,25 @@ func (s *Systemd) List(ctx context.Context) ([]string, error) {
 		if u.LoadState != "loaded" {
 			continue
 		}
-		ids = append(ids, strings.TrimSuffix(strings.TrimPrefix(u.Name, s.o.Prefix), ".service"))
+		id, ok := strings.CutPrefix(u.Name, s.o.Prefix)
+		if !ok {
+			continue
+		}
+		id, ok = strings.CutSuffix(id, ".service")
+		if !ok || !vmstate.ValidID(id) {
+			continue
+		}
+		p, err := s.serviceProperties(ctx, u.Name)
+		if err != nil {
+			if n := dbusName(err); n == errNoSuchUnit || n == errNotLoaded {
+				continue // gone since the listing
+			}
+			return nil, fmt.Errorf("reading %s: %w", u.Name, err)
+		}
+		if p["Slice"] != s.o.Slice {
+			continue
+		}
+		ids = append(ids, id)
 	}
 	return ids, nil
 }

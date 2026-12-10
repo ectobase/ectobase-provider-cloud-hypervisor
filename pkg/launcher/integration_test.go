@@ -4,6 +4,7 @@
 package launcher_test
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"os"
@@ -61,7 +62,7 @@ func TestUserManager(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		for _, id := range []string{"run", "exit3", "exit0"} {
-			_ = s.Kill(ctx, id)
+			_ = s.Kill(context.Background(), id)
 		}
 	})
 

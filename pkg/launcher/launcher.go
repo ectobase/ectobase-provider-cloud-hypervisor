@@ -119,3 +119,8 @@ func RelayOf(id string) (string, bool) {
 	}
 	return m, true
 }
+
+// FreezerCheckID is the unit id of a provider's freezer check (a short
+// unit it freezes and thaws at startup). It starts with ':', which is in
+// no machine id, and is no relay's id either.
+const FreezerCheckID = ":freezer-check"

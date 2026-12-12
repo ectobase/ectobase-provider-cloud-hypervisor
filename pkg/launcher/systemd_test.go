@@ -437,3 +437,24 @@ func TestRef(t *testing.T) {
 		t.Fatalf("Ref = %+v", got)
 	}
 }
+
+// TestTheFreezerCheckIsAUnitOfItsOwn: FreezerCheckID names a unit that is
+// no machine's and no relay's; the launcher starts it and lists it, so a
+// provider kills one a crash left.
+func TestTheFreezerCheckIsAUnitOfItsOwn(t *testing.T) {
+	if _, relay := RelayOf(FreezerCheckID); relay || vmstate.ValidID(FreezerCheckID) {
+		t.Fatalf("%q is a machine's or a relay's id", FreezerCheckID)
+	}
+	f := newFakeConn()
+	s := newSystemd(f, SystemdOptions{})
+	if err := s.Start(t.Context(), FreezerCheckID, Spec{Argv: []string{"/bin/true"}}); err != nil {
+		t.Fatalf("Start(%q): %v", FreezerCheckID, err)
+	}
+	unit := "ectobase-vm-" + FreezerCheckID + ".service"
+	f.units = []sd.UnitStatus{{Name: unit, LoadState: "loaded"}}
+	f.service[unit] = map[string]any{"Slice": "ectobase-vms.slice"}
+	ids, err := s.List(t.Context())
+	if err != nil || !slices.Equal(ids, []string{FreezerCheckID}) {
+		t.Fatalf("List = %v, %v", ids, err)
+	}
+}

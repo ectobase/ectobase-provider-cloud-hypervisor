@@ -206,12 +206,19 @@ func (s *Systemd) call(ctx context.Context, f func(dbusConn) error) error {
 }
 
 // checkID refuses an id that cannot name a unit of this launcher: a
-// machine's, or its relay's.
+// machine's, its relay's, or the freezer check's.
 func checkID(id string) error {
-	if _, relay := RelayOf(id); !vmstate.ValidID(id) && !relay {
+	if !unitID(id) {
 		return fmt.Errorf("launcher: invalid id %q", id)
 	}
 	return nil
+}
+
+// unitID reports whether id names a unit of a launcher: a machine's, its
+// relay's, or the freezer check's.
+func unitID(id string) bool {
+	_, relay := RelayOf(id)
+	return vmstate.ValidID(id) || relay || id == FreezerCheckID
 }
 
 // Unit is the unit name of id.
@@ -416,7 +423,7 @@ func (s *Systemd) List(ctx context.Context) ([]string, error) {
 			continue
 		}
 		id, ok = strings.CutSuffix(id, ".service")
-		if _, relay := RelayOf(id); !ok || (!vmstate.ValidID(id) && !relay) {
+		if !ok || !unitID(id) {
 			continue
 		}
 		p, err := s.serviceProperties(ctx, u.Name)

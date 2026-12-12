@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -288,4 +289,19 @@ func loopbackUp() error {
 	}
 	ifr.SetUint16(ifr.Uint16() | unix.IFF_UP)
 	return unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr)
+}
+
+// InOurNetwork prefixes argv, a command a unit of the user's systemd
+// manager runs, so that it runs in this test process's user and network
+// namespaces (InUserNS), where the tests' sockets listen on 127.0.0.1.
+// Outside them it returns argv as it is.
+func InOurNetwork(argv []string) ([]string, error) {
+	if os.Getenv(envInUserNS) != "1" {
+		return argv, nil
+	}
+	nsenter, err := exec.LookPath("nsenter")
+	if err != nil {
+		return nil, err
+	}
+	return append([]string{nsenter, "-t", strconv.Itoa(os.Getpid()), "-U", "-n", "--preserve-credentials"}, argv...), nil
 }

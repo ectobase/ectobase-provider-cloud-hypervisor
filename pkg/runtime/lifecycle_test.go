@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -421,5 +422,88 @@ func TestDeleteReleasesFirst(t *testing.T) {
 	}
 	if _, err := h.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: r.Id}); status.Code(err) != codes.NotFound {
 		t.Fatalf("GetMachine after Delete: %v", err)
+	}
+}
+
+// mapSizes are the sizes of the server's per-machine maps.
+func (s *Server) mapSizes() map[string]int {
+	s.locksMu.Lock()
+	locks := len(s.locks)
+	s.locksMu.Unlock()
+	s.bgMu.Lock()
+	bg := len(s.bg)
+	s.bgMu.Unlock()
+	s.exitedMu.Lock()
+	exited := len(s.exited)
+	s.exitedMu.Unlock()
+	s.execMu.Lock()
+	execs := len(s.execs)
+	s.execMu.Unlock()
+	return map[string]int{"locks": locks, "bg": bg, "exited": exited, "execs": execs}
+}
+
+// The server keeps nothing in memory for a deleted machine, nor for a call
+// with an invalid id: its maps do not grow across create/delete cycles.
+func TestDeletePrunesTheMaps(t *testing.T) {
+	h := newHost(t, nil)
+	ctx := t.Context()
+	before := h.srv.mapSizes()
+	for range 2 {
+		// A machine with a stop in progress (no disk: the firmware ignores
+		// the power button), a console session and an ended VMM.
+		r := ref(unique("m"), unique("machine"), 1)
+		h.create(t, r, active, spec(""))
+		h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+		h.exec(t, r)
+		if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
+			t.Fatal(err)
+		}
+		dead := ref(unique("m"), unique("machine"), 1)
+		h.create(t, dead, active, spec(""))
+		h.wait(t, dead.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+		ping, err := h.srv.client(dead.Id).Ping(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Kill(int(ping.Pid), syscall.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
+		h.wait(t, dead.Id, "TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
+		tgt := ref(unique("m"), unique("machine"), 1)
+		h.create(t, tgt, corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET, spec(""))
+		for _, d := range []*machinev1alpha1.MachineRef{r, dead, tgt} {
+			if _, err := h.client.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: d}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Calls with invalid ids are refused before they take a lock.
+	bad := ref("../"+unique("bad"), unique("machine"), 1)
+	if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: bad, Power: machinev1alpha1.Power_POWER_ON}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("UpdatePower of an invalid id: %v, want InvalidArgument", err)
+	}
+	if err := h.execErr(t, bad); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Exec of an invalid id: %v, want InvalidArgument", err)
+	}
+	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: bad}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("PrepareMigration of an invalid id: %v, want InvalidArgument", err)
+	}
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: bad, TargetEndpoint: "x"}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Migrate of an invalid id: %v, want InvalidArgument", err)
+	}
+	if _, err := h.client.CancelMigration(ctx, &machinev1alpha1.CancelMigrationRequest{Ref: bad}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("CancelMigration of an invalid id: %v, want InvalidArgument", err)
+	}
+	// The sessions and stops end asynchronously.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		after := h.srv.mapSizes()
+		if maps.Equal(after, before) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the maps grew across create/delete cycles: %v, before %v", after, before)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

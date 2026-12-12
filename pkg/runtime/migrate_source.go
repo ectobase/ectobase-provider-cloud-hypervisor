@@ -59,6 +59,9 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 		return nil, status.Error(codes.InvalidArgument, "Migrate needs a target endpoint")
 	}
 	ref := req.GetRef()
+	if err := checkRef(ref); err != nil {
+		return nil, err
+	}
 	unlock := s.lock(ref.GetId())
 	defer unlock()
 	rec, err := s.use(ref)
@@ -329,6 +332,9 @@ func (s *Server) finishSend(id, phase, message string) {
 // decides, and the outcome is read from it.
 func (s *Server) CancelMigration(ctx context.Context, req *machinev1alpha1.CancelMigrationRequest) (*machinev1alpha1.CancelMigrationResponse, error) {
 	ref := req.GetRef()
+	if err := checkRef(ref); err != nil {
+		return nil, err
+	}
 	unlock := s.lock(ref.GetId())
 	defer unlock()
 	rec, err := s.use(ref)

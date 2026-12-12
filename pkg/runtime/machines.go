@@ -128,6 +128,9 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 	}
 	s.stopAllBackground(ref.GetId())
 	s.endSession(ref.GetId())
+	s.exitedMu.Lock()
+	delete(s.exited, ref.GetId())
+	s.exitedMu.Unlock()
 	if rec != nil {
 		s.withdrawReceive(rec)
 	}
@@ -189,6 +192,9 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 		return nil, status.Errorf(codes.InvalidArgument, "power %v is not allowed", power)
 	}
 	ref := req.GetRef()
+	if err := checkRef(ref); err != nil {
+		return nil, err
+	}
 	unlock := s.lock(ref.GetId())
 	defer unlock()
 	rec, err := s.use(ref)

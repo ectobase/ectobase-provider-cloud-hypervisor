@@ -125,10 +125,10 @@ type Server struct {
 	mu      sync.Mutex
 	tracker *subject.Tracker
 
-	// locks serialize the calls on one machine. Lock order: a machine's
-	// lock, then mu.
+	// locks serialize the calls on one machine, by valid id only. Lock
+	// order: a machine's lock, then mu.
 	locksMu sync.Mutex
-	locks   map[string]*sync.Mutex
+	locks   map[string]*machineLock
 
 	bgMu sync.Mutex
 	bg   map[string]*task
@@ -189,7 +189,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	sctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
-		tracker: tracker, locks: map[string]*sync.Mutex{}, bg: map[string]*task{}, exited: map[string]bool{},
+		tracker: tracker, locks: map[string]*machineLock{}, bg: map[string]*task{}, exited: map[string]bool{},
 		execs: map[string]context.CancelCauseFunc{},
 		group: group,
 	}
@@ -212,17 +212,32 @@ func (s *Server) Close() {
 	s.wg.Wait()
 }
 
-// lock takes machine id's lock.
+// machineLock is a machine's lock; refs counts its holders and waiters.
+type machineLock struct {
+	sync.Mutex
+	refs int
+}
+
+// lock takes machine id's lock. The entry lives while someone holds or
+// waits for it, so the map holds only the machines in use.
 func (s *Server) lock(id string) func() {
 	s.locksMu.Lock()
 	l, ok := s.locks[id]
 	if !ok {
-		l = &sync.Mutex{}
+		l = &machineLock{}
 		s.locks[id] = l
 	}
+	l.refs++
 	s.locksMu.Unlock()
 	l.Lock()
-	return l.Unlock
+	return func() {
+		l.Unlock()
+		s.locksMu.Lock()
+		defer s.locksMu.Unlock()
+		if l.refs--; l.refs == 0 {
+			delete(s.locks, id)
+		}
+	}
 }
 
 // task is background work under a key.

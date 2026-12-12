@@ -53,6 +53,9 @@ func (s *Server) relayTarget(rec *vmstate.Record) migration.Target {
 // returned as it is; a failed or spent one is replaced.
 func (s *Server) PrepareMigration(ctx context.Context, req *machinev1alpha1.PrepareMigrationRequest) (*machinev1alpha1.PrepareMigrationResponse, error) {
 	ref := req.GetRef()
+	if err := checkRef(ref); err != nil {
+		return nil, err
+	}
 	unlock := s.lock(ref.GetId())
 	defer unlock()
 	rec, err := s.use(ref)

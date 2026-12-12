@@ -105,6 +105,9 @@ type Receive struct {
 	Expires  time.Time `json:"expires"`
 	// Outcome is "", or the receive's terminal event.
 	Outcome string `json:"outcome,omitempty"`
+	// Claimed: a source presented the token (the target relay recorded
+	// it), so it is spent; it is never routed again.
+	Claimed bool `json:"claimed,omitempty"`
 }
 
 // MachineSpec decodes the record's spec.

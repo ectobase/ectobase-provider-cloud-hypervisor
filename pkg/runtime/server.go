@@ -134,6 +134,9 @@ type Server struct {
 	bg   map[string]*task
 
 	sessions console.Sessions
+	// execs end the machines' console sessions.
+	execMu sync.Mutex
+	execs  map[string]context.CancelCauseFunc
 
 	// exited are the machines whose VMM's end was logged.
 	exitedMu sync.Mutex
@@ -187,6 +190,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	s := &Server{
 		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
 		tracker: tracker, locks: map[string]*sync.Mutex{}, bg: map[string]*task{}, exited: map[string]bool{},
+		execs: map[string]context.CancelCauseFunc{},
 		group: group,
 	}
 	if err := s.adopt(ctx); err != nil {

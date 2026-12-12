@@ -75,3 +75,60 @@ func TestExec(t *testing.T) {
 		t.Fatalf("Exec of an unknown machine: %v, want NotFound", err)
 	}
 }
+
+// DeleteMachine ends the machine's console session, which would otherwise
+// redial the removed socket and hold the machine's slot.
+func TestDeleteEndsTheSession(t *testing.T) {
+	h := newHost(t, nil)
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec(""))
+	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	stream, err := h.client.Exec(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&machinev1alpha1.ExecRequest{Input: &machinev1alpha1.ExecRequest_Start{Start: &machinev1alpha1.ExecStart{Ref: r}}}); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := stream.Recv(); err != nil {
+				ended <- err
+				return
+			}
+		}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for !h.srv.sessionOpen(r.Id) {
+		if time.Now().After(deadline) {
+			t.Fatal("the session never opened")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := h.client.DeleteMachine(t.Context(), &machinev1alpha1.DeleteMachineRequest{Ref: r}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-ended:
+		if status.Code(err) != codes.NotFound {
+			t.Fatalf("the session ended with %v, want NotFound", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session outlived DeleteMachine")
+	}
+	// The slot is free again.
+	release, ok := h.srv.sessions.Acquire(r.Id)
+	if !ok {
+		t.Fatal("the deleted machine still holds its console slot")
+	}
+	release()
+}
+
+// sessionOpen reports whether machine id has a console session.
+func (s *Server) sessionOpen(id string) bool {
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
+	_, ok := s.execs[id]
+	return ok
+}

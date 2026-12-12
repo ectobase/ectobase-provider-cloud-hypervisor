@@ -127,6 +127,7 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 		return nil, err
 	}
 	s.stopAllBackground(ref.GetId())
+	s.endSession(ref.GetId())
 	if rec != nil {
 		s.withdrawReceive(rec)
 	}

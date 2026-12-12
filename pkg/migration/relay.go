@@ -261,7 +261,8 @@ func freezeBounded(ctx context.Context, ctl vmmControl, log *slog.Logger) error 
 		return fmt.Errorf("freezing the source VMM: %w", err)
 	case <-fctx.Done():
 		go func() {
-			<-done
+			// Thawed whatever the late freeze answers.
+			log.Warn("migration relay: the freeze answered after its deadline; thawing the VMM", "error", <-done)
 			cancel()
 			thawBounded(ctx, ctl, timeout, log)
 		}()

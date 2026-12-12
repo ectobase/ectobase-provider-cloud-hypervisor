@@ -319,6 +319,11 @@ func (s *Systemd) Kill(ctx context.Context, id string) error {
 			return fmt.Errorf("killing %s: %w", unit, err)
 		}
 	}
+	// A frozen unit's processes die of the SIGKILL only once thawed, and its
+	// stop job fails ("frozen") until then. Thawed after the SIGKILL, they
+	// run no more code of their own. A unit not frozen (or gone) refuses the
+	// thaw, which is fine.
+	_ = s.call(ctx, func(c dbusConn) error { return c.ThawUnit(ctx, unit) })
 	return s.Stop(ctx, id)
 }
 

@@ -202,6 +202,11 @@ func TestStopAndKill(t *testing.T) {
 	if !slices.Equal(f.killed, []string{"p-m.service"}) || !slices.Equal(f.stopped, []string{"p-m.service"}) || !slices.Equal(f.reset, []string{"p-m.service"}) {
 		t.Fatalf("killed %v, stopped %v, reset %v", f.killed, f.stopped, f.reset)
 	}
+	// A frozen unit's stop job fails ("frozen"): Kill thaws it after the
+	// SIGKILL, which its processes then die of.
+	if !slices.Equal(f.thawed, []string{"p-m.service"}) {
+		t.Fatalf("thawed %v", f.thawed)
+	}
 	f.stopErr = godbus.Error{Name: errNoSuchUnit}
 	if err := s.Stop(t.Context(), "gone"); err != nil {
 		t.Fatalf("Stop of a missing unit: %v", err)

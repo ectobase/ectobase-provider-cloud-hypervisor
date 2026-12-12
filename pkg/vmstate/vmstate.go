@@ -39,7 +39,10 @@ var ErrNoRecord = errors.New("vmstate: no record")
 
 // idPattern is what an id, a machine id or a device name may be: each
 // names a directory, a unit or a file.
-var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+var idPattern = regexp.MustCompile(fmt.Sprintf(`^[A-Za-z0-9][A-Za-z0-9._-]{0,%d}$`, MaxIDLen-1))
+
+// MaxIDLen is the longest id, machine id or device name.
+const MaxIDLen = 63
 
 // ValidID reports whether s may be an id, a machine id or a device name.
 func ValidID(s string) bool { return idPattern.MatchString(s) }

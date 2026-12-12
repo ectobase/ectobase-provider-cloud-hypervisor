@@ -39,9 +39,6 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 	if err := validateSpec(spec); err != nil {
 		return nil, err
 	}
-	if err := checkDir(s.store.Dir(ref.GetId())); err != nil {
-		return nil, err
-	}
 	unlock := s.lock(ref.GetId())
 	defer unlock()
 

@@ -151,15 +151,24 @@ func TestLiveRefusal(t *testing.T) {
 	}
 }
 
-func TestCheckDir(t *testing.T) {
-	if err := checkDir("/var/lib/ectobase-ch/vm/" + strings.Repeat("a", 63)); err != nil {
+func TestCheckStateDir(t *testing.T) {
+	if err := checkStateDir("/var/lib/ectobase-ch"); err != nil {
 		t.Fatalf("the default state directory: %v", err)
 	}
-	if err := checkDir("/" + strings.Repeat("d", 100)); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("a long directory: %v", err)
+	if err := checkStateDir("/" + strings.Repeat("d", 30)); err == nil {
+		t.Fatal("a state directory too long for a machine's sockets was accepted")
 	}
 }
 
+// New refuses a state directory too long for the machines' sockets, before
+// any machine is created.
+func TestNewRefusesALongStateDir(t *testing.T) {
+	long := filepath.Join(t.TempDir(), strings.Repeat("d", 40))
+	_, err := New(t.Context(), Config{StateDir: long, Launcher: &failingKill{}, CloudHypervisor: "/nonexistent/cloud-hypervisor", Firmware: "/nonexistent/fw"})
+	if err == nil || !strings.Contains(err.Error(), "StateDir") {
+		t.Fatalf("New with a long StateDir: %v, want an error naming StateDir", err)
+	}
+}
 func TestIsBlockDevice(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "disk.raw")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {

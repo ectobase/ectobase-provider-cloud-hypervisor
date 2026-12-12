@@ -50,7 +50,8 @@ const (
 // Config configures a Server.
 type Config struct {
 	// StateDir holds the records and the VMs' directories. Required,
-	// absolute.
+	// absolute, and short enough for the sockets in a machine's directory
+	// (at most 107 bytes for StateDir/vm/<63-byte id>/migrate.sock).
 	StateDir string
 	// CloudHypervisor is the VMM binary, an absolute path. Required.
 	CloudHypervisor string
@@ -158,6 +159,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("runtime: Config.CloudHypervisor %q must be an absolute path", cfg.CloudHypervisor)
 	case cfg.Firmware == "":
 		return nil, errors.New("runtime: Config.Firmware is required")
+	}
+	if err := checkStateDir(cfg.StateDir); err != nil {
+		return nil, fmt.Errorf("runtime: Config.StateDir: %w", err)
 	}
 	if _, err := os.Stat(cfg.Firmware); err != nil {
 		return nil, fmt.Errorf("runtime: firmware: %w", err)

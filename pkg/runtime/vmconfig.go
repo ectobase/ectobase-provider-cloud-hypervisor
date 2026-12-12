@@ -5,8 +5,11 @@ package runtime
 
 import (
 	"cmp"
+	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -253,10 +256,12 @@ func argv(binary string) []string {
 	return []string{binary, "--api-socket", "path=" + apiSocket, "--event-monitor", "path=" + eventsFile, "--guest-shutdown-action", "shutdown-vm"}
 }
 
-// checkDir refuses a machine directory whose sockets are too long.
-func checkDir(dir string) error {
+// checkStateDir refuses a state directory too long for the sockets the
+// server dials in the machines' directories, at the longest id.
+func checkStateDir(root string) error {
+	dir := filepath.Join(root, "vm", strings.Repeat("x", vmstate.MaxIDLen))
 	if n := len(dir) + 1 + len(migrateSocket); n > maxSocketPath {
-		return status.Errorf(codes.InvalidArgument, "the machine's directory %s is too long for its sockets (%d > %d bytes)", dir, n, maxSocketPath)
+		return fmt.Errorf("%s is too long for the machines' sockets (%d > %d bytes)", root, n, maxSocketPath)
 	}
 	return nil
 }

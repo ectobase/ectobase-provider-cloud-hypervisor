@@ -219,15 +219,83 @@ func runTarget(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logge
 	})
 }
 
+// vmmControl freezes and thaws the source VMM's unit (launcher.Control).
+type vmmControl interface {
+	Freeze(ctx context.Context) error
+	Thaw(ctx context.Context) error
+}
+
+// newControl connects to the source VMM's manager; tests replace it.
+var newControl = func(ctx context.Context, ref launcher.UnitRef) (vmmControl, error) {
+	c, err := launcher.NewControl(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// freezeTimeout bounds the freeze of the source VMM before Complete.
+var freezeTimeout = 10 * time.Second
+
+// freezeBounded freezes the source VMM before Complete leaves. It runs
+// under the relay's state lock (Markers.Forwarded), so a manager that does
+// not answer must not hold the relay: past freezeTimeout, or on an error,
+// it thaws the VMM (best effort, also bounded) and fails, and Complete is
+// not forwarded. That is safe: the source runs on and the migration ends
+// FAILED. A freeze that completes after the timeout is thawed once it
+// has (the daemon also thaws a frozen VMM whose relay ended without
+// complete-forwarded).
+func freezeBounded(ctx context.Context, ctl vmmControl, log *slog.Logger) error {
+	ctx = context.WithoutCancel(ctx)
+	timeout := freezeTimeout
+	fctx, cancel := context.WithTimeout(ctx, timeout)
+	done := make(chan error, 1)
+	go func() { done <- ctl.Freeze(fctx) }()
+	select {
+	case err := <-done:
+		cancel()
+		if err == nil {
+			return nil
+		}
+		thawBounded(ctx, ctl, timeout, log)
+		return fmt.Errorf("freezing the source VMM: %w", err)
+	case <-fctx.Done():
+		go func() {
+			<-done
+			cancel()
+			thawBounded(ctx, ctl, timeout, log)
+		}()
+		thawBounded(ctx, ctl, timeout, log)
+		return fmt.Errorf("freezing the source VMM: no answer within %v", timeout)
+	}
+}
+
+// thawBounded thaws the source VMM, waiting at most timeout; a
+// failure is only logged.
+func thawBounded(ctx context.Context, ctl vmmControl, timeout time.Duration, log *slog.Logger) {
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- ctl.Thaw(tctx) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			log.Error("migration relay: thawing the VMM", "error", err)
+		}
+	case <-tctx.Done():
+		log.Error("migration relay: thawing the VMM", "error", fmt.Sprintf("no answer within %v", timeout))
+	}
+}
+
 func runSource(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logger) error {
 	conf, err := ClientConfig(cfg.CA, cfg.Cert, cfg.Key)
 	if err != nil {
 		return err
 	}
-	var ctl *launcher.Control
+	var ctl vmmControl
 	if cfg.VMM != nil {
 		// Connected first: a relay that cannot freeze its VMM sends nothing.
-		if ctl, err = launcher.NewControl(ctx, *cfg.VMM); err != nil {
+		if ctl, err = newControl(ctx, *cfg.VMM); err != nil {
 			return err
 		}
 	}
@@ -276,8 +344,7 @@ func runSource(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logge
 		// on a lost answer, whatever becomes of this process.
 		Forwarded: func() error {
 			if ctl != nil {
-				if err := ctl.Freeze(context.WithoutCancel(ctx)); err != nil {
-					_ = thaw()
+				if err := freezeBounded(ctx, ctl, log); err != nil {
 					return err
 				}
 			}

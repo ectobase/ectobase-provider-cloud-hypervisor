@@ -12,10 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 )
 
 // relayHosts are a source and a target host's directories and relay
@@ -284,5 +286,143 @@ func TestRelayConfigRoundTrips(t *testing.T) {
 	got, err := ReadRelayConfig(filepath.Join(dir, RelayConfigFile))
 	if err != nil || got.TokenHash != "h" || !got.Expires.Equal(cfg.Expires) {
 		t.Fatalf("ReadRelayConfig = %+v, %v", got, err)
+	}
+}
+
+// fakeControl freezes and thaws nothing: Freeze answers after freezeAfter
+// (never, while it is negative, until the test ends), or fails with
+// freezeErr; it counts the calls.
+type fakeControl struct {
+	freezeAfter time.Duration
+	freezeErr   error
+	done        <-chan struct{}
+
+	mu             sync.Mutex
+	freezes, thaws []time.Time
+}
+
+func (c *fakeControl) Freeze(ctx context.Context) error {
+	c.mu.Lock()
+	c.freezes = append(c.freezes, time.Now())
+	c.mu.Unlock()
+	if c.freezeAfter < 0 {
+		<-c.done // hangs, whatever its context says
+	} else {
+		time.Sleep(c.freezeAfter)
+	}
+	return c.freezeErr
+}
+
+func (c *fakeControl) Thaw(context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.thaws = append(c.thaws, time.Now())
+	return nil
+}
+
+func (c *fakeControl) calls() (freezes, thaws int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.freezes), len(c.thaws)
+}
+
+// withControl makes the source relay use ctl for its VMM, and freezes time
+// out after timeout.
+func withControl(t *testing.T, h *relayHosts, ctl *fakeControl, timeout time.Duration) {
+	t.Helper()
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	ctl.done = done
+	oldNew, oldTimeout := newControl, freezeTimeout
+	newControl = func(context.Context, launcher.UnitRef) (vmmControl, error) { return ctl, nil }
+	freezeTimeout = timeout
+	t.Cleanup(func() { newControl, freezeTimeout = oldNew, oldTimeout })
+	h.scfg.VMM = &launcher.UnitRef{User: true, Unit: "ectobase-test-vmm.service"}
+}
+
+// TestSourceRelayRefusesCompleteWhenTheFreezeFails: a freeze that hangs
+// past freezeTimeout, or fails, keeps Complete from the target, thaws the
+// VMM and ends both sides. The source runs on; the migration fails.
+func TestSourceRelayRefusesCompleteWhenTheFreezeFails(t *testing.T) {
+	for name, ctl := range map[string]*fakeControl{
+		"hangs": {freezeAfter: -1},
+		"fails": {freezeErr: errors.New("the manager refused")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const timeout = 200 * time.Millisecond
+			h := newRelayHosts(t)
+			withControl(t, h, ctl, timeout)
+			received := fakeTargetVMM(t, h.dst)
+			h.run(t)
+			vmm := sourceVMM(t, h.src)
+			for _, req := range [][]byte{frame(cmdStart, 0), frame(cmdConfig, 2, []byte("{}")), frame(cmdState, 2, []byte("{}"))} {
+				send(t, vmm, req)
+			}
+			start := time.Now()
+			if _, err := vmm.Write(frame(cmdComplete, 0)); err != nil {
+				t.Fatal(err)
+			}
+			// Both sides end: the VMM's connection closes, with no answer.
+			_ = vmm.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if n, err := vmm.Read(make([]byte, headerLen)); !errors.Is(err, io.EOF) {
+				t.Fatalf("the VMM's connection after a failed freeze: %d bytes, %v; want its end", n, err)
+			}
+			select {
+			case err := <-h.srcRun:
+				if err == nil || !strings.Contains(err.Error(), "freez") {
+					t.Fatalf("the source relay: %v, want an error about the freeze", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the source relay did not end")
+			}
+			if took := time.Since(start); took > timeout+5*time.Second {
+				t.Fatalf("the relay gave up after %v, want about %v", took, timeout)
+			}
+			if err := <-received; err == nil {
+				t.Fatal("the target VMM got Complete")
+			}
+			if exists(h.src, ForwardedFile) {
+				t.Fatal("complete-forwarded after a failed freeze")
+			}
+			if _, thaws := ctl.calls(); thaws == 0 {
+				t.Fatal("the VMM was not thawed after the failed freeze")
+			}
+			if st, err := ReadStatus(h.src); err != nil || st.Stranded {
+				t.Fatalf("the source relay's status: %+v, %v; want a failure, not stranded", st, err)
+			}
+		})
+	}
+}
+
+// TestALateFreezeIsThawed: a freeze that completes only after freezeTimeout
+// gave up on it is thawed again, so the source VMM, whose Complete never
+// left, does not stay frozen.
+func TestALateFreezeIsThawed(t *testing.T) {
+	ctl := &fakeControl{freezeAfter: 400 * time.Millisecond}
+	h := newRelayHosts(t)
+	withControl(t, h, ctl, 100*time.Millisecond)
+	fakeTargetVMM(t, h.dst)
+	h.run(t)
+	vmm := sourceVMM(t, h.src)
+	send(t, vmm, frame(cmdStart, 0))
+	if _, err := vmm.Write(frame(cmdComplete, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-h.srcRun; err == nil {
+		t.Fatal("the source relay ended well after its freeze timed out")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ctl.mu.Lock()
+		late := len(ctl.freezes) == 1 && len(ctl.thaws) > 0 && ctl.thaws[len(ctl.thaws)-1].After(ctl.freezes[0].Add(ctl.freezeAfter))
+		ctl.mu.Unlock()
+		if late {
+			return
+		}
+		if time.Now().After(deadline) {
+			f, th := ctl.calls()
+			t.Fatalf("no thaw after the late freeze completed (%d freezes, %d thaws)", f, th)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

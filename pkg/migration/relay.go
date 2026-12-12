@@ -12,9 +12,12 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
 
@@ -35,6 +38,9 @@ const (
 	// AckedFile after the target's OK came back, before the VMM has it.
 	ForwardedFile = "complete-forwarded"
 	AckedFile     = "complete-acked"
+	// DeliveredFile is recorded once the OK is in the VMM's connection, before
+	// the relay thaws the VMM.
+	DeliveredFile = "complete-delivered"
 	// ClaimedFile is recorded when a target relay admitted its source.
 	ClaimedFile = "relay-claimed"
 	// StatusFile is the relay's last word (RelayStatus).
@@ -65,6 +71,11 @@ type RelayConfig struct {
 	// TokenHash and Expires are the target's token.
 	TokenHash string    `json:"tokenHash,omitempty"`
 	Expires   time.Time `json:"expires,omitzero"`
+	// VMM is the source VMM's unit: the source relay freezes it before it
+	// forwards Complete, and thaws it once the target's OK is in its
+	// connection. Without an OK it stays frozen: closing the connection, or
+	// the relay's death, then cannot make the VMM resume the guest.
+	VMM *launcher.UnitRef `json:"vmm,omitempty"`
 	// Test changes the source relay for tests only.
 	Test RelayTest `json:"test,omitzero"`
 }
@@ -154,6 +165,11 @@ func Main(args []string) int {
 		log.Error("relay config", "error", err)
 		return 2
 	}
+	if cfg.Role == RoleSource {
+		// A stranded source relay holds its VMM: only SIGKILL (DeleteMachine)
+		// ends it, and the VMM is frozen by then.
+		signal.Ignore(syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	}
 	if err := Run(context.Background(), filepath.Dir(path), cfg, log); err != nil {
 		log.Error("migration relay", "role", cfg.Role, "machine", cfg.MachineID, "error", err)
 		return 1
@@ -208,6 +224,13 @@ func runSource(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logge
 	if err != nil {
 		return err
 	}
+	var ctl *launcher.Control
+	if cfg.VMM != nil {
+		// Connected first: a relay that cannot freeze its VMM sends nothing.
+		if ctl, err = launcher.NewControl(ctx, *cfg.VMM); err != nil {
+			return err
+		}
+	}
 	sock := filepath.Join(dir, cfg.Socket)
 	if err := os.Remove(sock); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -242,13 +265,45 @@ func runSource(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logge
 		remote = dropAfterComplete{Conn: remote}
 	}
 	log.Info("migration relay: sending", "machine", cfg.MachineID)
+	thaw := func() error {
+		if ctl == nil {
+			return nil
+		}
+		return ctl.Thaw(context.WithoutCancel(ctx))
+	}
 	res := RelaySource(vmm, remote, Markers{
-		Forwarded: func() error { return mark(dir, ForwardedFile) },
-		Acked:     func() error { return mark(dir, AckedFile) },
+		// Frozen before Complete leaves: from then on the VMM never acts
+		// on a lost answer, whatever becomes of this process.
+		Forwarded: func() error {
+			if ctl != nil {
+				if err := ctl.Freeze(context.WithoutCancel(ctx)); err != nil {
+					_ = thaw()
+					return err
+				}
+			}
+			if err := mark(dir, ForwardedFile); err != nil {
+				_ = thaw()
+				return err
+			}
+			return nil
+		},
+		Acked: func() error { return mark(dir, AckedFile) },
+		// The OK is in the frozen VMM's connection: thawed, it reads it.
+		Delivered: func() error {
+			if err := mark(dir, DeliveredFile); err != nil {
+				log.Error("migration relay: recording complete-delivered", "error", err)
+				return err
+			}
+			if err := thaw(); err != nil {
+				log.Error("migration relay: thawing the VMM", "error", err)
+				return err
+			}
+			return nil
+		},
 	})
 	switch {
 	case res.Stranded:
-		msg := fmt.Sprintf("Complete was forwarded to the target and its answer was lost (%v): the source stays paused", res.Err)
+		msg := fmt.Sprintf("Complete was forwarded to the target and its answer was lost (%v): the source VMM stays frozen", res.Err)
 		log.Error("migration relay: stranded", "machine", cfg.MachineID, "error", res.Err)
 		if err := writeStatus(dir, RelayStatus{Message: msg, Stranded: true}); err != nil {
 			log.Error("migration relay: recording the status", "error", err)

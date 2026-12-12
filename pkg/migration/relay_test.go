@@ -177,6 +177,7 @@ func TestRelaysCarryAMigrationAndRecordIt(t *testing.T) {
 	if !exists(h.src, ForwardedFile) || !exists(h.src, AckedFile) {
 		t.Fatal("complete-forwarded and complete-acked are not recorded")
 	}
+	waitFor(t, filepath.Join(h.src, DeliveredFile))
 	if err := <-received; err != nil {
 		t.Fatal(err)
 	}

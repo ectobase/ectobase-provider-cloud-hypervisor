@@ -1,0 +1,291 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package migration
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
+)
+
+// The relay roles.
+const (
+	RoleSource = "source"
+	RoleTarget = "target"
+)
+
+// The files a relay keeps in its VM's directory.
+const (
+	// RelayConfigFile is the relay's RelayConfig (0600: it holds the
+	// endpoint, token and all).
+	RelayConfigFile = "relay.json"
+	// HandoffSocket is a target relay's socket for the router.
+	HandoffSocket = "handoff.sock"
+	// ForwardedFile is recorded before Complete goes to the target;
+	// AckedFile after the target's OK came back, before the VMM has it.
+	ForwardedFile = "complete-forwarded"
+	AckedFile     = "complete-acked"
+	// ClaimedFile is recorded when a target relay admitted its source.
+	ClaimedFile = "relay-claimed"
+	// StatusFile is the relay's last word (RelayStatus).
+	StatusFile = "relay-status"
+)
+
+// DefaultAcceptTimeout bounds a source relay's wait for its VMM.
+const DefaultAcceptTimeout = 30 * time.Second
+
+// RelayConfig configures a relay process (Run): one migration's half.
+type RelayConfig struct {
+	Role string `json:"role"`
+	// CA, Cert and Key are the host's migration TLS files.
+	CA   string `json:"ca"`
+	Cert string `json:"cert"`
+	Key  string `json:"key"`
+	// MachineID and Epoch name the migrating machine.
+	MachineID string `json:"machineID"`
+	Epoch     int64  `json:"epoch"`
+	// Socket is the VMM's side, relative to the VM's directory: the
+	// source relay listens on it (relay.sock), the target relay connects
+	// to it (migrate.sock).
+	Socket string `json:"socket"`
+	// Endpoint is the source's target endpoint, token and all.
+	Endpoint string `json:"endpoint,omitempty"`
+	// AcceptTimeout bounds the source's wait for its VMM.
+	AcceptTimeout time.Duration `json:"acceptTimeout,omitempty"`
+	// TokenHash and Expires are the target's token.
+	TokenHash string    `json:"tokenHash,omitempty"`
+	Expires   time.Time `json:"expires,omitzero"`
+	// Test changes the source relay for tests only.
+	Test RelayTest `json:"test,omitzero"`
+}
+
+// RelayTest are the source relay's test hooks.
+type RelayTest struct {
+	// Rate limits the writes to the target to Rate bytes per second.
+	Rate int `json:"rate,omitempty"`
+	// DropAfterComplete closes the connection to the target right after
+	// Complete was written to it: the answer is lost.
+	DropAfterComplete bool `json:"dropAfterComplete,omitempty"`
+}
+
+// RelayStatus is a relay's last word, in StatusFile.
+type RelayStatus struct {
+	Message string `json:"message"`
+	// Stranded: Complete was forwarded and its answer lost; the source
+	// relay holds the VMM's connection, so the source stays paused.
+	Stranded bool `json:"stranded,omitempty"`
+}
+
+// WriteRelayConfig writes cfg to dir's RelayConfigFile, mode 0600.
+func WriteRelayConfig(dir string, cfg RelayConfig) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return vmstate.WriteFileAtomic(filepath.Join(dir, RelayConfigFile), data)
+}
+
+// ReadRelayConfig reads a RelayConfig.
+func ReadRelayConfig(path string) (RelayConfig, error) {
+	var cfg RelayConfig
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, err
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return cfg, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// ReadStatus reads dir's relay status; os.ErrNotExist when there is none.
+func ReadStatus(dir string) (RelayStatus, error) {
+	var st RelayStatus
+	data, err := os.ReadFile(filepath.Join(dir, StatusFile))
+	if err != nil {
+		return st, err
+	}
+	err = json.Unmarshal(data, &st)
+	return st, err
+}
+
+func writeStatus(dir string, st RelayStatus) error {
+	data, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return vmstate.WriteFileAtomic(filepath.Join(dir, StatusFile), data)
+}
+
+// mark records the marker name in dir durably.
+func mark(dir, name string) error {
+	return vmstate.WriteFileAtomic(filepath.Join(dir, name), []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"))
+}
+
+// errStranded ends a stranded source relay (only when its ctx ends).
+var errStranded = errors.New("migration relay: stranded after Complete")
+
+// Main is the ectobase-ch-relay command: args is the path of the
+// RelayConfig, in the VM's directory, which is the working directory. It
+// returns the exit status.
+func Main(args []string) int {
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if len(args) != 1 {
+		log.Error("usage: ectobase-ch-relay <relay.json>")
+		return 2
+	}
+	path, err := filepath.Abs(args[0])
+	if err != nil {
+		log.Error("relay config", "error", err)
+		return 2
+	}
+	cfg, err := ReadRelayConfig(path)
+	if err != nil {
+		log.Error("relay config", "error", err)
+		return 2
+	}
+	if err := Run(context.Background(), filepath.Dir(path), cfg, log); err != nil {
+		log.Error("migration relay", "role", cfg.Role, "machine", cfg.MachineID, "error", err)
+		return 1
+	}
+	return 0
+}
+
+// Run is one migration's relay half in dir, the VM's directory: a source
+// relay (listen on Socket for the VMM, dial the target, RelaySource) or a
+// target relay (ServeTarget on HandoffSocket). It records its markers and
+// its RelayStatus in dir. A source relay stranded after Complete never
+// returns before ctx ends, and keeps the VMM's connection open.
+func Run(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logger) error {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	var err error
+	switch cfg.Role {
+	case RoleSource:
+		err = runSource(ctx, dir, cfg, log)
+	case RoleTarget:
+		err = runTarget(ctx, dir, cfg, log)
+	default:
+		return fmt.Errorf("migration relay: unknown role %q", cfg.Role)
+	}
+	if err != nil && !errors.Is(err, errStranded) {
+		if serr := writeStatus(dir, RelayStatus{Message: err.Error()}); serr != nil {
+			log.Error("migration relay: recording the status", "error", serr)
+		}
+	}
+	return err
+}
+
+func runTarget(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logger) error {
+	conf, err := ServerConfig(cfg.CA, cfg.Cert, cfg.Key)
+	if err != nil {
+		return err
+	}
+	ln, err := ListenHandoff(filepath.Join(dir, HandoffSocket))
+	if err != nil {
+		return err
+	}
+	return ServeTarget(ctx, ln, TargetConfig{
+		TokenHash: cfg.TokenHash, MachineID: cfg.MachineID, Epoch: cfg.Epoch, Expires: cfg.Expires,
+		Socket: filepath.Join(dir, cfg.Socket), TLS: conf, Log: log,
+		Claimed: func() error { return mark(dir, ClaimedFile) },
+	})
+}
+
+func runSource(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logger) error {
+	conf, err := ClientConfig(cfg.CA, cfg.Cert, cfg.Key)
+	if err != nil {
+		return err
+	}
+	sock := filepath.Join(dir, cfg.Socket)
+	if err := os.Remove(sock); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+	if err != nil {
+		return err
+	}
+	timeout := cfg.AcceptTimeout
+	if timeout == 0 {
+		timeout = DefaultAcceptTimeout
+	}
+	_ = ln.SetDeadline(time.Now().Add(timeout))
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	// The VMM first, then the target: a send that never starts spends no
+	// token.
+	vmm, err := ln.Accept()
+	stop()
+	_ = ln.Close()
+	if err != nil {
+		return fmt.Errorf("migration relay: the VMM did not connect: %w", err)
+	}
+	remote, err := Dial(ctx, cfg.Endpoint, cfg.MachineID, conf)
+	if err != nil {
+		_ = vmm.Close()
+		return err
+	}
+	if cfg.Test.Rate > 0 {
+		remote = slowConn{Conn: remote, rate: cfg.Test.Rate}
+	}
+	if cfg.Test.DropAfterComplete {
+		remote = dropAfterComplete{Conn: remote}
+	}
+	log.Info("migration relay: sending", "machine", cfg.MachineID)
+	res := RelaySource(vmm, remote, Markers{
+		Forwarded: func() error { return mark(dir, ForwardedFile) },
+		Acked:     func() error { return mark(dir, AckedFile) },
+	})
+	switch {
+	case res.Stranded:
+		msg := fmt.Sprintf("Complete was forwarded to the target and its answer was lost (%v): the source stays paused", res.Err)
+		log.Error("migration relay: stranded", "machine", cfg.MachineID, "error", res.Err)
+		if err := writeStatus(dir, RelayStatus{Message: msg, Stranded: true}); err != nil {
+			log.Error("migration relay: recording the status", "error", err)
+		}
+		// Hold the VMM's connection: closing it resumes the source.
+		<-ctx.Done()
+		return errStranded
+	case res.Acked:
+		return writeStatus(dir, RelayStatus{Message: "the target acknowledged Complete"})
+	case res.Err != nil:
+		return res.Err
+	}
+	return writeStatus(dir, RelayStatus{Message: "the stream ended"})
+}
+
+// slowConn writes at most rate bytes per second (RelayTest.Rate).
+type slowConn struct {
+	net.Conn
+	rate int
+}
+
+func (c slowConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	time.Sleep(time.Duration(n) * time.Second / time.Duration(c.rate))
+	return n, err
+}
+
+// dropAfterComplete closes the connection once a Complete header was
+// written to it (RelayTest.DropAfterComplete).
+type dropAfterComplete struct{ net.Conn }
+
+func (c dropAfterComplete) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if len(b) == headerLen {
+		if cmd := binary.LittleEndian.Uint16(b); cmd == cmdComplete || cmd == cmdCompletePaused {
+			_ = c.Close()
+		}
+	}
+	return n, err
+}

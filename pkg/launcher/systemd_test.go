@@ -425,3 +425,10 @@ func TestStartSetsOOMScoreAdjust(t *testing.T) {
 		t.Fatalf("OOMScoreAdjust = %#v without one", got)
 	}
 }
+
+func TestRef(t *testing.T) {
+	s := newSystemd(newFakeConn(), SystemdOptions{User: true, Prefix: "p-"})
+	if got := s.Ref("m"); got != (UnitRef{User: true, Unit: "p-m.service"}) {
+		t.Fatalf("Ref = %+v", got)
+	}
+}

@@ -95,6 +95,8 @@ type Launcher interface {
 	Freeze(ctx context.Context, id string) error
 	// Thaw thaws the unit of id.
 	Thaw(ctx context.Context, id string) error
+	// Ref names the unit of id for another process (NewControl).
+	Ref(id string) UnitRef
 	// Status is the unit of id's state.
 	Status(ctx context.Context, id string) (Status, error)
 	// List returns the ids of the loaded units.

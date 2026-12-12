@@ -247,6 +247,7 @@ func (f *fakeUnits) Freeze(_ context.Context, id string) error {
 	f.frozen = append(f.frozen, id)
 	return nil
 }
+func (f *fakeUnits) Ref(id string) launcher.UnitRef { return launcher.UnitRef{Unit: id} }
 func (f *fakeUnits) Thaw(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

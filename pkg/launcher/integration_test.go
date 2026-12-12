@@ -97,6 +97,21 @@ func TestUserManager(t *testing.T) {
 		t.Fatalf("List = %v", ids)
 	}
 
+	// Another process freezes and thaws it by its reference.
+	ctl, err := launcher.NewControl(ctx, s.Ref("run"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctl.Freeze(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.Status(ctx, "run"); !st.Frozen {
+		t.Fatalf("after Control.Freeze: %+v", st)
+	}
+	if err := ctl.Thaw(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ctl.Close()
 	// Frozen, the process stops; SIGKILL still ends it.
 	if err := s.Freeze(ctx, "run"); err != nil {
 		t.Fatal(err)

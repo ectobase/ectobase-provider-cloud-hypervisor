@@ -471,3 +471,56 @@ func (s *Systemd) Thaw(ctx context.Context, id string) error {
 	}
 	return nil
 }
+
+// UnitRef names a unit on a manager, for another process to act on it.
+type UnitRef struct {
+	// User: the calling user's manager, not the system's.
+	User bool   `json:"user,omitempty"`
+	Unit string `json:"unit"`
+}
+
+func (s *Systemd) Ref(id string) UnitRef { return UnitRef{User: s.o.User, Unit: s.Unit(id)} }
+
+// Control freezes and thaws one unit by its UnitRef: for a process other
+// than the launcher's (a migration's relay).
+type Control struct {
+	conn *sd.Conn
+	unit string
+}
+
+// NewControl connects to ref's manager.
+func NewControl(ctx context.Context, ref UnitRef) (*Control, error) {
+	ctx = context.WithoutCancel(ctx)
+	var (
+		conn *sd.Conn
+		err  error
+	)
+	if ref.User {
+		conn, err = sd.NewUserConnectionContext(ctx)
+	} else {
+		conn, err = sd.NewSystemConnectionContext(ctx)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("connecting to systemd: %w", err)
+	}
+	return &Control{conn: conn, unit: ref.Unit}, nil
+}
+
+// Freeze freezes the unit; it returns once its processes are frozen.
+func (c *Control) Freeze(ctx context.Context) error {
+	if err := c.conn.FreezeUnit(ctx, c.unit); err != nil {
+		return fmt.Errorf("freezing %s: %w", c.unit, err)
+	}
+	return nil
+}
+
+// Thaw thaws the unit.
+func (c *Control) Thaw(ctx context.Context) error {
+	if err := c.conn.ThawUnit(ctx, c.unit); err != nil {
+		return fmt.Errorf("thawing %s: %w", c.unit, err)
+	}
+	return nil
+}
+
+// Close closes the connection.
+func (c *Control) Close() { c.conn.Close() }

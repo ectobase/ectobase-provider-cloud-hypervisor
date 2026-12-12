@@ -262,6 +262,12 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 		m.State = machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED
 		return m
 	}
+	if st.Frozen {
+		// A source VMM frozen past Complete answers nothing: its guest is
+		// stopped where it was, paused.
+		m.State, m.Power = machinev1alpha1.MachineState_MACHINE_STATE_RUNNING, machinev1alpha1.Power_POWER_ON
+		return m
+	}
 	info, err := s.client(rec.Ref.ID).Info(ctx)
 	if err != nil {
 		m.State = machinev1alpha1.MachineState_MACHINE_STATE_PENDING

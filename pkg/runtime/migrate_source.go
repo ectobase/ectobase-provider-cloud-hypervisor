@@ -33,13 +33,16 @@ var (
 	phaseCancelled = machinev1alpha1.MigrationPhase_MIGRATION_PHASE_CANCELLED.String()
 )
 
+// eventMigrationStarting is the event a send's worker emits as it starts.
+const eventMigrationStarting = "migration-starting"
+
 // msgCancelled is the message of a migration CancelMigration stopped.
 const msgCancelled = "cancelled by CancelMigration"
 
 // msgUnanswered is the message of a migration whose Complete was
 // forwarded and never answered.
 const msgUnanswered = "Complete was forwarded to the target and its answer never came back: " +
-	"the target may run the guest, and the source is kept paused or stopped; " +
+	"the target may run the guest; the source VMM is frozen; " +
 	"resolve it with compute.ectobase.dev/recover"
 
 // relayWait bounds the wait for a relay's socket.
@@ -110,7 +113,7 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 		return nil, unavailable("%v", err)
 	}
 	dir := s.store.Dir(id)
-	if err := removeFiles(dir, migration.ForwardedFile, migration.AckedFile, migration.StatusFile, relaySocket); err != nil {
+	if err := removeFiles(dir, migration.ForwardedFile, migration.AckedFile, migration.DeliveredFile, migration.StatusFile, relaySocket); err != nil {
 		return nil, unavailable("machine %s: %v", id, err)
 	}
 	events, err := chapi.ReadEvents(filepath.Join(dir, eventsFile))
@@ -125,6 +128,7 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	cfg := migration.RelayConfig{
 		Role: migration.RoleSource, CA: m.CA, Cert: m.Cert, Key: m.Key,
 		MachineID: rec.Ref.MachineID, Epoch: rec.Ref.Epoch, Socket: relaySocket, Endpoint: endpoint,
+		VMM:           new(s.cfg.Launcher.Ref(id)),
 		AcceptTimeout: migration.DefaultAcceptTimeout, Test: s.relayTest,
 	}
 	if err := s.startRelay(ctx, id, cfg); err != nil {
@@ -167,7 +171,10 @@ func (s *Server) startRelay(ctx context.Context, id string, cfg migration.RelayC
 		return err
 	}
 	rid := launcher.RelayID(id)
-	spec := launcher.Spec{Argv: append(append([]string(nil), s.cfg.Migration.Relay...), migration.RelayConfigFile), Dir: dir}
+	spec := launcher.Spec{Argv: append(append([]string(nil), s.cfg.Migration.Relay...), migration.RelayConfigFile), Dir: dir,
+		// Its death, while it holds a source VMM, is not to come from the OOM
+		// killer. A user manager cannot lower it, and leaves it.
+		OOMScoreAdjust: -1000}
 	err := s.cfg.Launcher.Start(ctx, rid, spec)
 	if errors.Is(err, launcher.ErrExists) {
 		if err := s.cfg.Launcher.Kill(ctx, rid); err != nil {
@@ -299,53 +306,63 @@ func (o outcome) final(cancelRequested bool) string {
 //     Complete) or on the VMM's migration-finished.
 //   - While complete-forwarded stands without complete-acked, the target
 //     may run the guest: it stays RUNNING, and once the relay has given
-//     up (stranded, or gone), with msgUnanswered for the operator.
+//     up (stranded, gone, or no answer within unansweredAfter), with the
+//     operator's message. The source VMM is kept frozen meanwhile (the
+//     relay froze it before it forwarded Complete); one found thawed is
+//     frozen again, and the message says whether its guest resumed.
 //   - FAILED (or CANCELLED) only once Complete can no longer reach the
-//     target: the relay unit has ended without complete-forwarded. Then a
+//     target: the relay unit has ended without complete-forwarded. A VMM
+//     the relay froze and left is thawed (it never sent Complete). Then a
 //     VMM that is gone failed it; a running one is asked whether it still
 //     migrates, and its guest must run again (Running) to be FAILED. A VM
-//     that is Created or gone is never FAILED: it may have been handed
-//     over.
+//     that is Created or gone after the send started is never FAILED: it
+//     may have been handed over; before it started, it is.
+//
+// A frozen VMM keeps a complete-acked migration's OK only if
+// complete-delivered stands; then it is thawed, to finish.
 func (s *Server) sendOutcome(ctx context.Context, id string, m *vmstate.Migration) outcome {
 	dir := s.store.Dir(id)
 	has := func(name string) bool {
 		_, err := os.Stat(filepath.Join(dir, name))
 		return err == nil
 	}
-	finished := func() bool {
-		events, err := chapi.ReadEvents(filepath.Join(dir, eventsFile))
-		if err != nil {
-			s.log.Warn("reading the event monitor", "id", id, "error", err)
-		}
-		return chapi.LastOf(events, m.EventsFrom, chapi.EventMigrationFinished) != ""
+	events, err := chapi.ReadEvents(filepath.Join(dir, eventsFile))
+	if err != nil {
+		s.log.Warn("reading the event monitor", "id", id, "error", err)
 	}
+	since := func(names ...string) string { return chapi.LastOf(events, m.EventsFrom, names...) }
 	// The relay's state first, then its markers: a relay that ended has
 	// written all of them.
 	relay, err := s.cfg.Launcher.Status(ctx, launcher.RelayID(id))
 	if err != nil {
 		return outcome{}
 	}
-	if has(migration.AckedFile) || finished() {
+	unit, err := s.cfg.Launcher.Status(ctx, id)
+	if err != nil {
+		return outcome{}
+	}
+	if has(migration.AckedFile) || since(chapi.EventMigrationFinished) != "" {
+		if unit.Frozen && has(migration.DeliveredFile) {
+			// The relay died between the OK and the thaw.
+			s.thaw(ctx, id)
+		}
 		return outcome{phase: phaseSucceeded}
 	}
 	st, stErr := migration.ReadStatus(dir)
 	if has(migration.ForwardedFile) {
-		stranded := stErr == nil && st.Stranded
-		if relay.State == launcher.Running && !stranded {
-			return outcome{} // the answer is on its way
-		}
-		return outcome{message: msgUnanswered}
+		return s.unanswered(ctx, id, dir, relay, unit, stErr == nil && st.Stranded, since("paused", "resumed"))
 	}
 	if relay.State == launcher.Running {
 		return outcome{}
 	}
+	if unit.Frozen {
+		// The relay froze the VMM and died before it recorded Complete:
+		// Complete never left.
+		s.thaw(ctx, id)
+	}
 	why := "the send never started"
 	if stErr == nil && st.Message != "" {
 		why = st.Message
-	}
-	unit, err := s.cfg.Launcher.Status(ctx, id)
-	if err != nil {
-		return outcome{}
 	}
 	if unit.State != launcher.Running {
 		return outcome{phase: phaseFailed, message: fmt.Sprintf("the VMM exited during the migration (%s); Complete never reached the target", exitString(unit))}
@@ -357,19 +374,64 @@ func (s *Server) sendOutcome(ctx context.Context, id string, m *vmstate.Migratio
 	if e := (*chapi.APIError)(nil); !errors.As(err, &e) || e.Status != http.StatusConflict {
 		return outcome{} // still migrating (or no answer)
 	}
+	started := since(eventMigrationStarting) != ""
 	info, err := c.Info(ctx)
 	switch {
+	case (errors.Is(err, chapi.ErrNotCreated) || err == nil && info.State == chapi.StateCreated) && !started:
+		// The guest powered off before the send: nothing was sent.
+		return outcome{phase: phaseFailed, message: "the VM is not running: the send never started"}
 	case errors.Is(err, chapi.ErrNotCreated):
-		return outcome{message: "the VMM has no VM: " + msgUnanswered}
+		return outcome{message: "the VMM has no VM though Complete never reached the target; resolve it with compute.ectobase.dev/recover"}
 	case err != nil:
 		return outcome{}
 	case info.State == chapi.StateRunning:
 		return outcome{phase: phaseFailed, message: why, cancellable: true}
 	case info.State == chapi.StateCreated:
-		return outcome{message: "the VM is Created: " + msgUnanswered}
+		return outcome{message: "the VM is Created though Complete never reached the target; resolve it with compute.ectobase.dev/recover"}
 	}
 	// Paused: the VMM resumes the guest after a failed send.
 	return outcome{}
+}
+
+// unansweredAfter is how long a forwarded Complete may wait for its answer
+// before the operator is told.
+var unansweredAfter = time.Minute
+
+// unanswered is the outcome of a migration whose Complete was forwarded
+// and not acknowledged: RUNNING, its source VMM kept frozen. lastRun is
+// the source's last paused or resumed event since the send.
+func (s *Server) unanswered(ctx context.Context, id, dir string, relay, unit launcher.Status, stranded bool, lastRun string) outcome {
+	resumed := false
+	if unit.State == launcher.Running && !unit.Frozen {
+		// The relay froze it before it forwarded Complete: something
+		// thawed it. Freeze it again.
+		resumed = lastRun == "resumed"
+		if err := s.cfg.Launcher.Freeze(ctx, id); err != nil {
+			s.log.Error("freezing the source VMM of an unanswered Complete", "id", id, "error", err)
+		}
+	}
+	if relay.State == launcher.Running && !stranded {
+		fi, err := os.Stat(filepath.Join(dir, migration.ForwardedFile))
+		if err != nil || time.Since(fi.ModTime()) < unansweredAfter {
+			return outcome{} // the answer is on its way
+		}
+	}
+	switch {
+	case resumed:
+		return outcome{message: "Complete was forwarded to the target and its answer never came back, and the source resumed the guest: " +
+			"both hosts may have run it; the source VMM is frozen now; resolve it with compute.ectobase.dev/recover"}
+	case unit.State != launcher.Running:
+		return outcome{message: "Complete was forwarded to the target and its answer never came back; the source VMM is gone (" +
+			exitString(unit) + "): the target may run the guest; resolve it with compute.ectobase.dev/recover"}
+	}
+	return outcome{message: msgUnanswered}
+}
+
+// thaw thaws machine id's VMM, logging a failure (the next look retries).
+func (s *Server) thaw(ctx context.Context, id string) {
+	if err := s.cfg.Launcher.Thaw(ctx, id); err != nil {
+		s.log.Warn("thawing the VMM", "id", id, "error", err)
+	}
 }
 
 // exitString says how a unit ended.
@@ -448,6 +510,10 @@ func (s *Server) CancelMigration(ctx context.Context, req *machinev1alpha1.Cance
 			if err := s.store.Save(rec); err != nil {
 				return nil, unavailable("saving machine %s: %v", rec.Ref.ID, err)
 			}
+		}
+		// A frozen VMM (past Complete) answers nothing, and could not cancel.
+		if st, err := s.cfg.Launcher.Status(ctx, rec.Ref.ID); err == nil && st.Frozen {
+			return &machinev1alpha1.CancelMigrationResponse{Migration: migrationStatus(m)}, nil
 		}
 		if err := s.client(rec.Ref.ID).CancelMigration(ctx); err != nil {
 			s.log.Info("cancel-migration", "id", rec.Ref.ID, "error", err)

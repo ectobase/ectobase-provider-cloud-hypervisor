@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -389,5 +390,116 @@ func TestAStaleReceiveWatcherRecordsNothing(t *testing.T) {
 	}
 	if got, _ := store.Load("m-1"); got.Receive.Outcome != chapi.EventMigrationReceiveFailed {
 		t.Fatalf("the fresh watcher recorded %q", got.Receive.Outcome)
+	}
+}
+
+// relayPid is the pid of machine id's relay process.
+func (h *host) relayPid(t *testing.T, id string) int {
+	t.Helper()
+	dir := filepath.Join(h.cfg.StateDir, "vm", id)
+	procs, _ := filepath.Glob("/proc/[0-9]*")
+	for _, p := range procs {
+		cmd, err := os.ReadFile(filepath.Join(p, "cmdline"))
+		if err != nil || !strings.Contains(string(cmd), relayArg+"\x00") {
+			continue
+		}
+		if cwd, err := os.Readlink(filepath.Join(p, "cwd")); err == nil && cwd == dir {
+			pid, _ := strconv.Atoi(filepath.Base(p))
+			return pid
+		}
+	}
+	t.Fatalf("no relay process of %s", id)
+	return 0
+}
+
+// TestAStrandedRelayThatDies: the source VMM was frozen before Complete
+// left, so the death of its stranded relay, which closes the VMM's
+// connection, cannot make it resume the guest; SIGTERM does not even end
+// the relay.
+func TestAStrandedRelayThatDies(t *testing.T) {
+	p := newPair(t, counterSpec(t, 256<<20))
+	p.src.srv.relayTest.DropAfterComplete = true
+	p.src.exec(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
+	p.neverTwo(t)
+	p.migrate(t, p.prepare(t))
+	// Once the VMM sends (the provider asked it)...
+	events := filepath.Join(p.src.cfg.StateDir, "vm", p.sref.Id, eventsFile)
+	for start := time.Now(); ; {
+		if ev, _ := chapi.ReadEvents(events); chapi.LastOf(ev, 0, eventMigrationStarting) != "" {
+			break
+		}
+		if time.Since(start) > 30*time.Second {
+			t.Fatal("the send never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// No provider runs at the source from here: the relay alone must keep
+	// the VMM from resuming.
+	p.src.grpc.Stop()
+	p.src.srv.Close()
+	dir := filepath.Join(p.src.cfg.StateDir, "vm", p.sref.Id)
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		if st, err := migration.ReadStatus(dir); err == nil && st.Stranded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the source relay never stranded")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	p.dst.wait(t, p.dref.Id, "the target RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	if st, _ := p.src.cfg.Launcher.Status(t.Context(), p.sref.Id); !st.Frozen {
+		t.Fatalf("the stranded source VMM is not frozen: %+v", st)
+	}
+
+	pid := p.src.relayPid(t, p.sref.Id)
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
+		if err := syscall.Kill(pid, sig); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(time.Second)
+	if st, _ := p.src.cfg.Launcher.Status(t.Context(), launcher.RelayID(p.sref.Id)); st.State != launcher.Running {
+		t.Fatalf("the stranded relay ended on SIGTERM, SIGINT or SIGHUP: %+v", st)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	// Long enough for an unfrozen VMM to resume (the review saw it within
+	// 3 s).
+	time.Sleep(6 * time.Second)
+	if p.src.guestRuns(p.sref.Id) {
+		t.Fatal("the source resumed the guest after its relay died")
+	}
+	// The provider comes back and adopts the migration.
+	p.src.start(t)
+	p.src.wait(t, p.sref.Id, "the operator's message", func(m *machinev1alpha1.Machine) bool {
+		return strings.Contains(m.GetMigration().GetMessage(), "compute.ectobase.dev/recover")
+	})
+	relay, _ := p.src.cfg.Launcher.Status(t.Context(), launcher.RelayID(p.sref.Id))
+	unit, _ := p.src.cfg.Launcher.Status(t.Context(), p.sref.Id)
+	resp, err := p.src.client.GetMachine(t.Context(), &machinev1alpha1.GetMachineRequest{Id: p.sref.Id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mig := resp.GetMachine().GetMigration()
+	t.Logf("after SIGKILL of the stranded relay: relay %+v; source VMM %+v; guests %d; migration %v %q",
+		relay, unit, p.guests(), mig.GetPhase(), mig.GetMessage())
+	if relay.State == launcher.Running || unit.State != launcher.Running || !unit.Frozen {
+		t.Fatalf("the relay %+v, the source VMM %+v: want the relay dead and the VMM frozen", relay, unit)
+	}
+	if mig.GetPhase() != phRunning || !strings.Contains(mig.GetMessage(), "frozen") || !strings.Contains(mig.GetMessage(), "compute.ectobase.dev/recover") {
+		t.Fatalf("migration %v", mig)
+	}
+	if p.src.guestRuns(p.sref.Id) || p.guests() != 1 {
+		t.Fatalf("the source's guest runs: %d guests", p.guests())
+	}
+	// The source goes (the operator's resolution); the target runs on.
+	if _, err := p.src.client.DeleteMachine(t.Context(), &machinev1alpha1.DeleteMachineRequest{Ref: p.sref}); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := p.src.cfg.Launcher.Status(t.Context(), p.sref.Id); st.State != launcher.Unknown {
+		t.Fatalf("the frozen VMM's unit after Delete: %+v", st)
 	}
 }

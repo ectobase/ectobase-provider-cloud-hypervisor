@@ -322,7 +322,8 @@ func TestSendOutcome(t *testing.T) {
 		failed    = chapi.EventMigrationFailed
 		cancelled = chapi.EventMigrationCancelled
 	)
-	type markers struct{ forwarded, acked bool }
+	type markers struct{ forwarded, acked, delivered bool }
+	frozen := launcher.Status{State: launcher.Running, Frozen: true}
 	for _, tt := range []struct {
 		name string
 		// events are after the one event before the send.
@@ -336,24 +337,28 @@ func TestSendOutcome(t *testing.T) {
 		want            machinev1alpha1.MigrationPhase
 		wantMessage     string // a part of the message
 		wantCancel      bool   // the VMM was asked to cancel
+		// forwardedAge is how long ago complete-forwarded was written.
+		forwardedAge time.Duration
+		// wantFreeze, wantThaw: the source VMM was frozen, thawed.
+		wantFreeze, wantThaw bool
 	}{
 		// Positive evidence of the hand-over.
 		{name: "finished", events: []string{starting, finished}, relay: exited(0, 0), unit: running, want: phSucceeded},
 		{name: "finished, the VMM exited", events: []string{starting, finished}, relay: exited(0, 0), unit: exited(0, 0), want: phSucceeded},
 		{name: "finished, after a cancel", events: []string{starting, finished}, relay: exited(0, 0), unit: exited(0, 0), cancelRequested: true, want: phSucceeded},
-		{name: "acked, no event, the VMM exited 0", events: []string{starting}, markers: markers{true, true}, relay: exited(0, 0), unit: exited(0, 0), want: phSucceeded},
-		{name: "acked, no event, the VMM SIGTERMed and exited 1", events: []string{starting}, markers: markers{true, true}, relay: exited(0, 0), unit: exited(1, 0), want: phSucceeded},
-		{name: "acked, no event, the VMM died by SIGSYS", events: []string{starting}, markers: markers{true, true}, relay: running, unit: exited(0, 31), want: phSucceeded},
-		{name: "acked, the unit is gone", markers: markers{true, true}, relay: gone, unit: gone, want: phSucceeded},
+		{name: "acked, no event, the VMM exited 0", events: []string{starting}, markers: markers{true, true, false}, relay: exited(0, 0), unit: exited(0, 0), want: phSucceeded},
+		{name: "acked, no event, the VMM SIGTERMed and exited 1", events: []string{starting}, markers: markers{true, true, false}, relay: exited(0, 0), unit: exited(1, 0), want: phSucceeded},
+		{name: "acked, no event, the VMM died by SIGSYS", events: []string{starting}, markers: markers{true, true, false}, relay: running, unit: exited(0, 31), want: phSucceeded},
+		{name: "acked, the unit is gone", markers: markers{true, true, false}, relay: gone, unit: gone, want: phSucceeded},
 		// Complete forwarded, no answer: the target may run the guest.
-		{name: "forwarded, the answer on its way", events: []string{starting}, markers: markers{true, false}, relay: running, unit: running, want: phRunning},
-		{name: "forwarded without an ack, the relay stranded", events: []string{starting}, markers: markers{true, false}, relay: running, unit: running, status: &migration.RelayStatus{Message: "lost", Stranded: true},
-			vmm: fakeVMM{cancel: 204, state: "Paused"}, want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
-		{name: "forwarded without an ack, the relay gone, CH resumed and failed", events: []string{starting, failed}, markers: markers{true, false}, relay: exited(0, 9), unit: running,
-			vmm: fakeVMM{cancel: 409, state: "Running"}, want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
-		{name: "forwarded without an ack, the VMM exited 1", events: []string{starting}, markers: markers{true, false}, relay: exited(1, 0), unit: exited(1, 0), want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
-		{name: "forwarded without an ack, after a cancel", events: []string{starting, cancelled}, markers: markers{true, false}, relay: gone, unit: running,
-			vmm: fakeVMM{cancel: 409, state: "Running"}, cancelRequested: true, want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "forwarded, the answer on its way", events: []string{starting}, markers: markers{true, false, false}, relay: running, unit: running, want: phRunning, wantFreeze: true},
+		{name: "forwarded without an ack, the relay stranded", events: []string{starting}, markers: markers{true, false, false}, relay: running, unit: running, status: &migration.RelayStatus{Message: "lost", Stranded: true},
+			vmm: fakeVMM{cancel: 204, state: "Paused"}, want: phRunning, wantFreeze: true, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "forwarded without an ack, the relay gone, CH resumed and failed", events: []string{starting, failed}, markers: markers{true, false, false}, relay: exited(0, 9), unit: running,
+			vmm: fakeVMM{cancel: 409, state: "Running"}, want: phRunning, wantFreeze: true, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "forwarded without an ack, the VMM exited 1", events: []string{starting}, markers: markers{true, false, false}, relay: exited(1, 0), unit: exited(1, 0), want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "forwarded without an ack, after a cancel", events: []string{starting, cancelled}, markers: markers{true, false, false}, relay: gone, unit: running,
+			vmm: fakeVMM{cancel: 409, state: "Running"}, cancelRequested: true, want: phRunning, wantFreeze: true, wantMessage: "compute.ectobase.dev/recover"},
 		// Not forwarded, but the relay may still forward Complete.
 		{name: "a send in progress", events: []string{starting}, relay: running, unit: running, vmm: fakeVMM{cancel: 204, state: "Running"}, want: phRunning},
 		{name: "a send in progress after a cancel", events: []string{starting}, relay: running, unit: running, vmm: fakeVMM{cancel: 204, state: "Running"}, cancelRequested: true, want: phRunning},
@@ -377,6 +382,19 @@ func TestSendOutcome(t *testing.T) {
 		// I1: a VM handed over (Created) or gone (404) is never FAILED.
 		{name: "probe, 409, Created", events: []string{starting}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Created"}, want: phRunning, wantCancel: true, wantMessage: "compute.ectobase.dev/recover"},
 		{name: "probe, 409, no VM", events: []string{starting}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409}, want: phRunning, wantCancel: true, wantMessage: "compute.ectobase.dev/recover"},
+		// The freeze (spec §9.17): a VMM whose Complete went out stays frozen
+		// until the OK is in its connection.
+		{name: "acked and delivered, the relay gone before it thawed", events: []string{starting}, markers: markers{true, true, true}, relay: gone, unit: frozen, want: phSucceeded, wantThaw: true},
+		{name: "acked, not delivered, the relay gone", events: []string{starting}, markers: markers{true, true, false}, relay: gone, unit: frozen, want: phSucceeded},
+		{name: "forwarded without an ack, the VMM frozen", events: []string{starting, "paused"}, markers: markers{true, false, false}, relay: exited(0, 9), unit: frozen, want: phRunning, wantMessage: "frozen"},
+		{name: "forwarded without an ack, the relay gone, the VMM thawed and paused", events: []string{starting, "paused"}, markers: markers{true, false, false}, relay: gone, unit: running, want: phRunning, wantMessage: "frozen", wantFreeze: true},
+		{name: "forwarded without an ack, the relay gone, the source resumed", events: []string{starting, "paused", "resumed"}, markers: markers{true, false, false}, relay: gone, unit: running, want: phRunning, wantMessage: "the source resumed the guest", wantFreeze: true},
+		{name: "forwarded without an ack, the source VMM gone", events: []string{starting, "paused"}, markers: markers{true, false, false}, relay: gone, unit: exited(0, 9), want: phRunning, wantMessage: "the source VMM is gone"},
+		{name: "forwarded a while ago, the relay still waiting", events: []string{starting, "paused"}, markers: markers{true, false, false}, relay: running, unit: frozen, forwardedAge: 2 * time.Minute, want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "frozen, not forwarded, the relay gone", events: []string{starting, "paused"}, relay: gone, unit: frozen, vmm: fakeVMM{cancel: 409, state: "Running"}, want: phFailed, wantThaw: true, wantCancel: true},
+		// M2: powered off before the send started.
+		{name: "Created, the send never started", relay: gone, unit: running, vmm: fakeVMM{cancel: 409, state: "Created"}, want: phFailed, wantCancel: true},
+		{name: "no VM, the send never started", relay: gone, unit: running, vmm: fakeVMM{cancel: 409}, want: phFailed, wantCancel: true},
 		{name: "an outcome before the send does not count", relay: running, unit: running, vmm: fakeVMM{cancel: 204, state: "Running"}, want: phRunning},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -395,9 +413,13 @@ func TestSendOutcome(t *testing.T) {
 			vmm.serve(t, dir)
 			// The event before the send is an outcome of an earlier one.
 			writeEvents(t, filepath.Join(dir, eventsFile), append([]string{finished}, tt.events...)...)
-			for name, set := range map[string]bool{migration.ForwardedFile: tt.markers.forwarded, migration.AckedFile: tt.markers.acked} {
+			for name, set := range map[string]bool{migration.ForwardedFile: tt.markers.forwarded, migration.AckedFile: tt.markers.acked, migration.DeliveredFile: tt.markers.delivered} {
 				if set {
 					if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					at := time.Now().Add(-tt.forwardedAge)
+					if err := os.Chtimes(filepath.Join(dir, name), at, at); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -419,6 +441,12 @@ func TestSendOutcome(t *testing.T) {
 			}
 			if !strings.Contains(o.message, tt.wantMessage) {
 				t.Errorf("message %q, want it to contain %q", o.message, tt.wantMessage)
+			}
+			if froze := len(units.frozen) > 0; froze != tt.wantFreeze {
+				t.Errorf("the VMM was frozen: %v, want %v", froze, tt.wantFreeze)
+			}
+			if thawed := len(units.thawed) > 0; thawed != tt.wantThaw {
+				t.Errorf("the VMM was thawed: %v, want %v", thawed, tt.wantThaw)
 			}
 			if asked := vmm.cancels.Load() > 0; asked != tt.wantCancel {
 				t.Errorf("the VMM was asked to cancel: %v, want %v", asked, tt.wantCancel)

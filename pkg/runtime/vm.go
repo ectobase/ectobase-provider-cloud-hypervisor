@@ -62,11 +62,6 @@ func prepareVolume(dir string, v *machinev1alpha1.Volume) error {
 	}
 }
 
-// removeVolume removes a volume's file from dir.
-func removeVolume(dir string, v *machinev1alpha1.Volume) {
-	_ = os.Remove(filepath.Join(dir, volumeFile(v)))
-}
-
 // prepareDir makes the machine's directory: its config disk (once: the
 // build is deterministic) and its devices' files.
 func (s *Server) prepareDir(ctx context.Context, rec *vmstate.Record, spec *machinev1alpha1.MachineSpec) error {

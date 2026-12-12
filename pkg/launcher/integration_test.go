@@ -97,6 +97,22 @@ func TestUserManager(t *testing.T) {
 		t.Fatalf("List = %v", ids)
 	}
 
+	// Frozen, the process stops; SIGKILL still ends it.
+	if err := s.Freeze(ctx, "run"); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := s.Status(ctx, "run"); err != nil || !st.Frozen || st.State != launcher.Running {
+		t.Fatalf("after Freeze: %+v, %v", st, err)
+	}
+	if err := s.Thaw(ctx, "run"); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := s.Status(ctx, "run"); err != nil || st.Frozen {
+		t.Fatalf("after Thaw: %+v, %v", st, err)
+	}
+	if err := s.Freeze(ctx, "run"); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Kill(ctx, "run"); err != nil {
 		t.Fatal(err)
 	}

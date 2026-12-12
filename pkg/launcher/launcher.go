@@ -19,6 +19,10 @@ import (
 // ErrExists: a unit of that id is loaded already.
 var ErrExists = errors.New("launcher: the unit exists")
 
+// ErrForeign: the unit of that name is not this launcher's (another slice):
+// it is never stopped or killed.
+var ErrForeign = errors.New("launcher: the unit is another launcher's")
+
 // State is what a unit's process is doing.
 type State int
 
@@ -48,6 +52,8 @@ type Status struct {
 	State    State
 	ExitCode int
 	Signal   int
+	// Frozen: the unit's processes are frozen (Freeze).
+	Frozen bool
 }
 
 // Limits are a unit's resource limits; zero leaves one unset.
@@ -67,6 +73,9 @@ type Spec struct {
 	// Dir is the working directory.
 	Dir    string
 	Limits Limits
+	// OOMScoreAdjust, when not 0, is the process's oom_score_adj. A user
+	// manager cannot lower it below its own and leaves it.
+	OOMScoreAdjust int
 }
 
 // Launcher starts, stops and observes the VMM units.
@@ -75,11 +84,17 @@ type Launcher interface {
 	// or exited.
 	Start(ctx context.Context, id string, spec Spec) error
 	// Stop stops the unit of id (SIGTERM, then SIGKILL after a timeout)
-	// and forgets it. A missing unit is no error.
+	// and forgets it. A missing unit is no error. ErrForeign for a unit of
+	// another launcher.
 	Stop(ctx context.Context, id string) error
 	// Kill kills every process of the unit of id at once and forgets it.
-	// A missing unit is no error.
+	// A missing unit is no error. ErrForeign for a unit of another launcher.
 	Kill(ctx context.Context, id string) error
+	// Freeze freezes the processes of the unit of id (the cgroup freezer):
+	// they stop where they are, until Thaw; SIGKILL still ends them.
+	Freeze(ctx context.Context, id string) error
+	// Thaw thaws the unit of id.
+	Thaw(ctx context.Context, id string) error
 	// Status is the unit of id's state.
 	Status(ctx context.Context, id string) (Status, error)
 	// List returns the ids of the loaded units.

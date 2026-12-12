@@ -37,6 +37,8 @@ type fakeConn struct {
 	// calls counts the calls made on this connection.
 	calls  int
 	closed bool
+	frozen []string
+	thawed []string
 }
 
 func newFakeConn() *fakeConn {
@@ -94,6 +96,16 @@ func (f *fakeConn) GetUnitTypePropertiesContext(_ context.Context, unit, _ strin
 
 func (f *fakeConn) ListUnitsByPatternsContext(context.Context, []string, []string) ([]sd.UnitStatus, error) {
 	return f.units, nil
+}
+
+func (f *fakeConn) FreezeUnit(_ context.Context, unit string) error {
+	f.frozen = append(f.frozen, unit)
+	return nil
+}
+
+func (f *fakeConn) ThawUnit(_ context.Context, unit string) error {
+	f.thawed = append(f.thawed, unit)
+	return nil
 }
 
 func (f *fakeConn) Connected() bool { return !f.disconnected && !f.closed }
@@ -354,5 +366,62 @@ func TestRelayUnits(t *testing.T) {
 	ids, err := s.List(t.Context())
 	if err != nil || !slices.Equal(ids, []string{"a", "a:relay"}) {
 		t.Fatalf("List = %v, %v", ids, err)
+	}
+}
+
+// A unit of another launcher (another slice), which a nested prefix can
+// make share a name with ours, is never stopped or killed.
+func TestKillAndStopRefuseAUnitOfAnotherSlice(t *testing.T) {
+	f := newFakeConn()
+	s := newSystemd(f, SystemdOptions{})
+	f.unit["ectobase-vm-x-a.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "active", "SubState": "running"}
+	f.service["ectobase-vm-x-a.service"] = map[string]any{"Slice": "other.slice"}
+	if err := s.Kill(t.Context(), "x-a"); !errors.Is(err, ErrForeign) {
+		t.Fatalf("Kill of another slice's unit: %v, want ErrForeign", err)
+	}
+	if err := s.Stop(t.Context(), "x-a"); !errors.Is(err, ErrForeign) {
+		t.Fatalf("Stop of another slice's unit: %v, want ErrForeign", err)
+	}
+	if len(f.killed)+len(f.stopped)+len(f.reset) != 0 {
+		t.Fatalf("killed %v, stopped %v, reset %v", f.killed, f.stopped, f.reset)
+	}
+	f.service["ectobase-vm-x-a.service"] = map[string]any{"Slice": "ectobase-vms.slice"}
+	if err := s.Kill(t.Context(), "x-a"); err != nil {
+		t.Fatalf("Kill of our unit: %v", err)
+	}
+}
+
+func TestFreezeAndThaw(t *testing.T) {
+	f := newFakeConn()
+	s := newSystemd(f, SystemdOptions{})
+	if err := s.Freeze(t.Context(), "m"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Thaw(t.Context(), "m"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.frozen, []string{"ectobase-vm-m.service"}) || !slices.Equal(f.thawed, []string{"ectobase-vm-m.service"}) {
+		t.Fatalf("frozen %v, thawed %v", f.frozen, f.thawed)
+	}
+	f.unit["ectobase-vm-m.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "active", "SubState": "running", "FreezerState": "frozen"}
+	if st, err := s.Status(t.Context(), "m"); err != nil || st != (Status{State: Running, Frozen: true}) {
+		t.Fatalf("Status of a frozen unit: %+v, %v", st, err)
+	}
+}
+
+func TestStartSetsOOMScoreAdjust(t *testing.T) {
+	f := newFakeConn()
+	s := newSystemd(f, SystemdOptions{})
+	if err := s.Start(t.Context(), "m", Spec{Argv: []string{"/bin/relay"}, OOMScoreAdjust: -1000}); err != nil {
+		t.Fatal(err)
+	}
+	if got := prop(f.started["ectobase-vm-m.service"], "OOMScoreAdjust"); got != int32(-1000) {
+		t.Fatalf("OOMScoreAdjust = %#v", got)
+	}
+	if err := s.Start(t.Context(), "n", Spec{Argv: []string{"/bin/vmm"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := prop(f.started["ectobase-vm-n.service"], "OOMScoreAdjust"); got != nil {
+		t.Fatalf("OOMScoreAdjust = %#v without one", got)
 	}
 }

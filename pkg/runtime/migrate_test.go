@@ -223,6 +223,8 @@ type fakeUnits struct {
 	mu     sync.Mutex
 	st     map[string]launcher.Status
 	killed []string
+	frozen []string
+	thawed []string
 }
 
 func (f *fakeUnits) Start(context.Context, string, launcher.Spec) error { return nil }
@@ -239,6 +241,18 @@ func (f *fakeUnits) Status(_ context.Context, id string) (launcher.Status, error
 	return f.st[id], nil
 }
 func (f *fakeUnits) List(context.Context) ([]string, error) { return nil, nil }
+func (f *fakeUnits) Freeze(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.frozen = append(f.frozen, id)
+	return nil
+}
+func (f *fakeUnits) Thaw(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.thawed = append(f.thawed, id)
+	return nil
+}
 
 // fakeVMM answers vm.info and vm.cancel-migration on a machine's API
 // socket, and counts the cancels.

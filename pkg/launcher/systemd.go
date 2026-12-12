@@ -48,6 +48,8 @@ type dbusConn interface {
 	GetUnitPropertiesContext(ctx context.Context, unit string) (map[string]any, error)
 	GetUnitTypePropertiesContext(ctx context.Context, unit, unitType string) (map[string]any, error)
 	ListUnitsByPatternsContext(ctx context.Context, states, patterns []string) ([]sd.UnitStatus, error)
+	FreezeUnit(ctx context.Context, unit string) error
+	ThawUnit(ctx context.Context, unit string) error
 	Connected() bool
 	Close()
 }
@@ -260,6 +262,9 @@ func (s *Systemd) Start(ctx context.Context, id string, spec Spec) error {
 	if l := spec.Limits; l.CPUWeight > 0 {
 		props = append(props, sd.Property{Name: "CPUWeight", Value: godbus.MakeVariant(l.CPUWeight)})
 	}
+	if spec.OOMScoreAdjust != 0 {
+		props = append(props, sd.Property{Name: "OOMScoreAdjust", Value: godbus.MakeVariant(int32(spec.OOMScoreAdjust))})
+	}
 	ch := make(chan string, 1)
 	if err := s.call(ctx, func(c dbusConn) error {
 		_, err := c.StartTransientUnitContext(ctx, unit, "fail", props, ch)
@@ -275,6 +280,9 @@ func (s *Systemd) Start(ctx context.Context, id string, spec Spec) error {
 
 func (s *Systemd) Stop(ctx context.Context, id string) error {
 	if err := checkID(id); err != nil {
+		return err
+	}
+	if err := s.ours(ctx, id); err != nil {
 		return err
 	}
 	unit := s.Unit(id)
@@ -300,6 +308,9 @@ func (s *Systemd) Stop(ctx context.Context, id string) error {
 
 func (s *Systemd) Kill(ctx context.Context, id string) error {
 	if err := checkID(id); err != nil {
+		return err
+	}
+	if err := s.ours(ctx, id); err != nil {
 		return err
 	}
 	unit := s.Unit(id)
@@ -347,7 +358,7 @@ func (s *Systemd) Status(ctx context.Context, id string) (Status, error) {
 	switch u["ActiveState"] {
 	case "active", "activating", "reloading", "deactivating":
 		if u["SubState"] != "exited" {
-			return Status{State: Running}, nil
+			return Status{State: Running, Frozen: u["FreezerState"] == "frozen"}, nil
 		}
 	}
 	p, err := s.serviceProperties(ctx, unit)
@@ -412,4 +423,51 @@ func (s *Systemd) List(ctx context.Context) ([]string, error) {
 		ids = append(ids, id)
 	}
 	return ids, nil
+}
+
+// ours refuses a loaded unit of id that is in another slice: another
+// launcher's, whose prefix nests in this one's (ectobase-vm- and
+// ectobase-vm-x- both name ectobase-vm-x-a.service).
+func (s *Systemd) ours(ctx context.Context, id string) error {
+	unit := s.Unit(id)
+	var u map[string]any
+	if err := s.call(ctx, func(c dbusConn) (err error) {
+		u, err = c.GetUnitPropertiesContext(ctx, unit)
+		return err
+	}); err != nil {
+		return fmt.Errorf("reading %s: %w", unit, err)
+	}
+	if u["LoadState"] != "loaded" {
+		return nil
+	}
+	p, err := s.serviceProperties(ctx, unit)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", unit, err)
+	}
+	if p["Slice"] != s.o.Slice {
+		return fmt.Errorf("%s is in %v, not %s: %w", unit, p["Slice"], s.o.Slice, ErrForeign)
+	}
+	return nil
+}
+
+func (s *Systemd) Freeze(ctx context.Context, id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	unit := s.Unit(id)
+	if err := s.call(ctx, func(c dbusConn) error { return c.FreezeUnit(ctx, unit) }); err != nil {
+		return fmt.Errorf("freezing %s: %w", unit, err)
+	}
+	return nil
+}
+
+func (s *Systemd) Thaw(ctx context.Context, id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	unit := s.Unit(id)
+	if err := s.call(ctx, func(c dbusConn) error { return c.ThawUnit(ctx, unit) }); err != nil {
+		return fmt.Errorf("thawing %s: %w", unit, err)
+	}
+	return nil
 }

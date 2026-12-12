@@ -10,7 +10,10 @@ package launcher
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
 
 // ErrExists: a unit of that id is loaded already.
@@ -81,4 +84,21 @@ type Launcher interface {
 	Status(ctx context.Context, id string) (Status, error)
 	// List returns the ids of the loaded units.
 	List(ctx context.Context) ([]string, error)
+}
+
+// RelaySuffix ends the id of a machine's relay unit: RelayID(id) is the
+// unit of id's live-migration relay. ':' is in no machine id, so a
+// relay's unit is never a machine's.
+const RelaySuffix = ":relay"
+
+// RelayID is the unit id of machine id's relay.
+func RelayID(id string) string { return id + RelaySuffix }
+
+// RelayOf is the machine whose relay unit id names, if it names one.
+func RelayOf(id string) (string, bool) {
+	m, ok := strings.CutSuffix(id, RelaySuffix)
+	if !ok || !vmstate.ValidID(m) {
+		return "", false
+	}
+	return m, true
 }

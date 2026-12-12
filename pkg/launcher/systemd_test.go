@@ -13,6 +13,8 @@ import (
 
 	sd "github.com/coreos/go-systemd/v22/dbus"
 	godbus "github.com/godbus/dbus/v5"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
 
 // fakeConn is a systemd manager that records what it was asked.
@@ -307,5 +309,50 @@ func TestNoRedialAfterClose(t *testing.T) {
 	}
 	if len(*dialed) != 0 {
 		t.Fatal("redialed after Close")
+	}
+}
+
+func TestRelayUnits(t *testing.T) {
+	if RelayID("m-1") != "m-1:relay" {
+		t.Fatalf("RelayID = %q", RelayID("m-1"))
+	}
+	// A relay's unit name is no machine's: ':' is in no id.
+	if vmstate.ValidID(RelayID("m-1")) {
+		t.Fatal("a relay id is a valid machine id")
+	}
+	for id, want := range map[string]string{"m-1:relay": "m-1", "m-1": "", "m-1-relay": "", ":relay": "", "..:relay": ""} {
+		if got, ok := RelayOf(id); got != want || ok != (want != "") {
+			t.Errorf("RelayOf(%q) = %q, %v; want %q", id, got, ok, want)
+		}
+	}
+
+	f := newFakeConn()
+	s := newSystemd(f, SystemdOptions{})
+	if err := s.Start(t.Context(), RelayID("m-1"), Spec{Argv: []string{"/bin/relay"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.started["ectobase-vm-m-1:relay.service"]; !ok {
+		t.Fatalf("started %v", f.started)
+	}
+	if err := s.Kill(t.Context(), RelayID("m-1")); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"..:relay", "m-1:other", ":relay"} {
+		if err := s.Start(t.Context(), bad, Spec{Argv: []string{"/bin/relay"}}); err == nil {
+			t.Errorf("Start(%q) accepted", bad)
+		}
+	}
+
+	f.units = []sd.UnitStatus{
+		{Name: "ectobase-vm-a.service", LoadState: "loaded"},
+		{Name: "ectobase-vm-a:relay.service", LoadState: "loaded"},
+		{Name: "ectobase-vm-b:other.service", LoadState: "loaded"},
+	}
+	for _, u := range []string{"a", "a:relay", "b:other"} {
+		f.service["ectobase-vm-"+u+".service"] = map[string]any{"Slice": "ectobase-vms.slice"}
+	}
+	ids, err := s.List(t.Context())
+	if err != nil || !slices.Equal(ids, []string{"a", "a:relay"}) {
+		t.Fatalf("List = %v, %v", ids, err)
 	}
 }

@@ -15,7 +15,7 @@ build: ## Build every package
 	$(GO) build ./...
 
 .PHONY: binaries
-binaries: ## Build the binary into bin/
+binaries: ## Build the binaries (the daemon and its relay) into bin/
 	$(GO) build -o $(LOCALBIN)/ ./cmd/...
 
 .PHONY: fmt
@@ -57,7 +57,7 @@ SYSTEM = $(shell nix eval --raw --impure --expr builtins.currentSystem 2>/dev/nu
 test-vm: ## Run the two-host end-to-end test with provider-ceph's krbd VolumeNode in NixOS VMs (needs /dev/kvm, no root)
 	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
 	$(GO) test -c -tags $(E2E_TAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
-	$(GO) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime
+	$(GO) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime ./cmd/ectobase-ch-relay
 	$(GO) build -tags tentacle -o $(VMTEST_BIN)/ github.com/ectobase/ectobase-provider-ceph/cmd/ectobase-ceph-volumenode
 	cd $(VMTEST_BIN) && ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" \
 		"$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-e2e.driver)/bin/nixos-test-driver"

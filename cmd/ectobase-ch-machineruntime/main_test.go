@@ -1,0 +1,142 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
+	"github.com/ectobase/ectobase/eri/socket"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
+)
+
+// fakeRelay writes an executable named ectobase-ch-relay into dir.
+func fakeRelay(t *testing.T, dir string) string {
+	t.Helper()
+	p := filepath.Join(dir, "ectobase-ch-relay")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// besideThisBinary makes the daemon's executable one in dir.
+func besideThisBinary(t *testing.T, dir string) {
+	t.Helper()
+	old := executable
+	executable = func() (string, error) { return filepath.Join(dir, "ectobase-ch-machineruntime"), nil }
+	t.Cleanup(func() { executable = old })
+}
+
+func TestParseFlags(t *testing.T) {
+	env := chtest.Require(t)
+	c, err := parseFlags([]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.endpoint != defaultEndpoint || c.runtime.StateDir != defaultStateDir || c.runtime.GracefulStopTimeout != 60*time.Second ||
+		c.systemd.Prefix != "ectobase-vm-" || c.systemd.Slice != "ectobase-vms.slice" || c.systemd.User {
+		t.Fatalf("defaults: %+v", c)
+	}
+
+	// The relay defaults to ectobase-ch-relay next to the daemon.
+	bin := t.TempDir()
+	besideThisBinary(t, bin)
+	live := []string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor,
+		"--migration-listen=:7461", "--migration-advertise=h:7461", "--migration-ca=/ca", "--migration-cert=/c", "--migration-key=/k"}
+	if _, err := parseFlags(live); err == nil || !strings.Contains(err.Error(), "--relay") {
+		t.Fatalf("parseFlags without a relay binary: %v, want a --relay error", err)
+	}
+	relay := fakeRelay(t, bin)
+	if c, err = parseFlags(live); err != nil || len(c.relay) != 1 || c.relay[0] != relay {
+		t.Fatalf("parseFlags: relay %v, %v; want [%s]", c.relay, err, relay)
+	}
+	if c, err = parseFlags(append(live, "--relay="+env.CloudHypervisor)); err != nil || c.relay[0] != env.CloudHypervisor {
+		t.Fatalf("parseFlags --relay: %v, %v", c.relay, err)
+	}
+
+	for _, tt := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration"}, "--firmware is required"},
+		{[]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor}, "is required unless --disable-live-migration"},
+		{[]string{"--firmware=/fw", "--cloud-hypervisor=/nonexistent/ch", "--disable-live-migration"}, "--cloud-hypervisor"},
+		{[]string{"--firmware=/fw", "--endpoint=tcp://x", "--disable-live-migration"}, "must be a unix socket"},
+		{[]string{"--firmware=/fw", "--state-dir=rel", "--disable-live-migration"}, "must be absolute"},
+		{append(live, "--relay=rel/ectobase-ch-relay"), "--relay"},
+		{append(live, "--relay=/nonexistent/ectobase-ch-relay"), "--relay"},
+		{append(live, "--log-level=loud"), "log-level"},
+	} {
+		if _, err := parseFlags(tt.args); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("parseFlags(%v): %v, want %q", tt.args, err, tt.want)
+		}
+	}
+}
+
+func TestRun(t *testing.T) {
+	env := chtest.Require(t)
+	chtest.RequireSystemd(t)
+	dir := chtest.ShortDir(t, "cmd-")
+	h := certtest.NewCA(t).Host(t, "host")
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	tag := hex.EncodeToString(b)
+	endpoint := "unix://" + filepath.Join(dir, "eri", "machine.sock")
+	c, err := parseFlags([]string{
+		"--endpoint=" + endpoint, "--state-dir=" + filepath.Join(dir, "state"),
+		"--firmware=" + env.Firmware, "--cloud-hypervisor=" + env.CloudHypervisor,
+		"--systemd-user", "--unit-prefix=ectobase-cmdtest-" + tag + "-", "--slice=ectobase-cmdtest-" + tag + ".slice",
+		"--migration-listen=127.0.0.1:0", "--migration-advertise=127.0.0.1:1",
+		"--migration-ca=" + h.CA, "--migration-cert=" + h.Cert, "--migration-key=" + h.Key,
+		"--relay=" + fakeRelay(t, dir),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, c, slog.New(slog.DiscardHandler)) }()
+	var info *identityv1alpha1.GetInfoResponse
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if conn, err := socket.Dial(endpoint); err == nil {
+			info, err = identityv1alpha1.NewIdentityClient(conn).GetInfo(ctx, &identityv1alpha1.GetInfoRequest{})
+			_ = conn.Close()
+			if err == nil {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the MachineRuntime does not answer")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if info.GetCapabilities()["eri.ectobase.dev/live-migration"] != "true" {
+		t.Fatalf("GetInfo = %v", info)
+	}
+	fi, err := os.Stat(strings.TrimPrefix(endpoint, "unix://"))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the ERI socket: %v, %v; want mode 0600", fi, err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return")
+	}
+}

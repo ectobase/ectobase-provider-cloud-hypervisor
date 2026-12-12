@@ -1,0 +1,122 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/runtime"
+)
+
+// The flags' defaults.
+const (
+	defaultEndpoint = "unix:///run/ectobase/eri/machine.sock"
+	defaultStateDir = "/var/lib/ectobase-ch"
+	// relayName is the relay binary, installed next to this one.
+	relayName = "ectobase-ch-relay"
+)
+
+// executable is this binary's path (a variable for the tests).
+var executable = os.Executable
+
+// config is the parsed command line.
+type config struct {
+	endpoint string
+	runtime  runtime.Config
+	systemd  launcher.SystemdOptions
+
+	disableLive bool
+	listen      string
+	advertise   string
+	ca          string
+	cert        string
+	key         string
+	relay       []string
+	tokenTTL    time.Duration
+
+	level slog.Level
+}
+
+// defaultRelay is the relay binary next to this one, or "" when this
+// binary's path is unknown.
+func defaultRelay() string {
+	exe, err := executable()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(exe), relayName)
+}
+
+func parseFlags(args []string) (*config, error) {
+	fs := flag.NewFlagSet("ectobase-ch-machineruntime", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	c := &config{}
+	var relay string
+	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the MachineRuntime listens on; the poollet's --machine-runtime-endpoint.")
+	fs.StringVar(&c.runtime.StateDir, "state-dir", defaultStateDir, "Records and VM directories; keep it short: socket paths are limited to 107 bytes.")
+	fs.StringVar(&c.runtime.Firmware, "firmware", "", "The VMs' firmware: OVMF-cloud-hypervisor's CLOUDHV.fd. Required.")
+	fs.StringVar(&c.runtime.CloudHypervisor, "cloud-hypervisor", "cloud-hypervisor", "The cloud-hypervisor binary (v55), looked up on PATH unless absolute.")
+	fs.DurationVar(&c.runtime.GracefulStopTimeout, "graceful-stop-timeout", runtime.DefaultGracefulStopTimeout, "How long POWER_OFF waits for the guest after the ACPI power button before it stops the VM.")
+	fs.Int64Var(&c.runtime.MemoryOverhead, "memory-overhead", runtime.DefaultMemoryOverhead, "Bytes added to a machine's memory for its unit's MemoryMax.")
+	fs.BoolVar(&c.systemd.User, "systemd-user", false, "Run the VMs under the calling user's systemd manager (development and tests).")
+	fs.StringVar(&c.systemd.Prefix, "unit-prefix", launcher.DefaultPrefix, "Prefix of the VM and relay units' names. Two providers on one manager need distinct prefixes and slices.")
+	fs.StringVar(&c.systemd.Slice, "slice", launcher.DefaultSlice, "Slice of the VM and relay units.")
+	fs.BoolVar(&c.disableLive, "disable-live-migration", false, "Report no live migration, and refuse PrepareMigration and Migrate.")
+	fs.StringVar(&c.listen, "migration-listen", "", "host:port of the live-migration relay listener (the router of incoming streams).")
+	fs.StringVar(&c.advertise, "migration-advertise", "", "host:port other hosts dial for the relay: the host of PrepareMigration's endpoints. It must match this host's certificate.")
+	fs.StringVar(&c.ca, "migration-ca", "", "PEM CA of the hosts' migration certificates.")
+	fs.StringVar(&c.cert, "migration-cert", "", "PEM certificate of this host, for the relay's server and client side.")
+	fs.StringVar(&c.key, "migration-key", "", "PEM key of --migration-cert.")
+	fs.StringVar(&relay, "relay", defaultRelay(), "The ectobase-ch-relay binary, an absolute path, run in a unit of its own per migration. Default: next to this binary.")
+	fs.DurationVar(&c.tokenTTL, "migration-token-ttl", runtime.DefaultTokenTTL, "How long a prepared target admits its source.")
+	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(c.endpoint, "unix:///") {
+		return nil, fmt.Errorf("--endpoint %q: must be a unix socket, unix:///abs/path", c.endpoint)
+	}
+	if c.runtime.Firmware == "" {
+		return nil, errors.New("--firmware is required")
+	}
+	if !filepath.IsAbs(c.runtime.StateDir) {
+		return nil, fmt.Errorf("--state-dir %q must be absolute", c.runtime.StateDir)
+	}
+	bin, err := exec.LookPath(c.runtime.CloudHypervisor)
+	if err != nil {
+		return nil, fmt.Errorf("--cloud-hypervisor: %w", err)
+	}
+	if c.runtime.CloudHypervisor, err = filepath.Abs(bin); err != nil {
+		return nil, err
+	}
+	if c.disableLive {
+		return c, nil
+	}
+	for _, f := range []struct{ name, v string }{
+		{"--migration-listen", c.listen}, {"--migration-advertise", c.advertise},
+		{"--migration-ca", c.ca}, {"--migration-cert", c.cert}, {"--migration-key", c.key},
+	} {
+		if f.v == "" {
+			return nil, fmt.Errorf("%s is required unless --disable-live-migration", f.name)
+		}
+	}
+	if !filepath.IsAbs(relay) {
+		return nil, fmt.Errorf("--relay %q must be an absolute path", relay)
+	}
+	if _, err := exec.LookPath(relay); err != nil {
+		return nil, fmt.Errorf("--relay: %w", err)
+	}
+	c.relay = []string{relay}
+	return c, nil
+}

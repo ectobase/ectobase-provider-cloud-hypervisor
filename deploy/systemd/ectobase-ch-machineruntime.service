@@ -1,0 +1,76 @@
+# Copyright ectobase contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example unit of the cloud-hypervisor MachineRuntime, one per host next to
+# core's poollet (its --machine-runtime-endpoint is this --endpoint).
+#
+# Install both binaries side by side: /usr/bin/ectobase-ch-machineruntime
+# and /usr/bin/ectobase-ch-relay (--relay; its default is the relay next to
+# the daemon's own executable). The relay is no service of its own: the
+# daemon runs one ectobase-ch-relay per migration half, in a transient unit
+# ectobase-vm-<id>:relay.service, with the path of that migration's
+# relay.json. It reads the --migration-ca, --migration-cert and
+# --migration-key files itself.
+#
+# Units. Each VM runs in a transient unit of its own,
+# ectobase-vm-<id>.service, and each migration's relay beside it, both in
+# ectobase-vms.slice (--unit-prefix, --slice), started over D-Bus: VMs and
+# migrations survive a restart, stop or upgrade of this service, which
+# re-adopts them by name. KillMode=process keeps a stop of this unit from
+# touching anything but its own process. Two providers on one manager need
+# distinct prefixes and distinct slices.
+#
+# root. It runs as root on the system manager: it opens the host's tap
+# devices (CAP_NET_ADMIN), starts units on the system manager, and its
+# VMMs use /dev/kvm. The VMs' working directories are under --state-dir
+# (0700, root's); the ERI socket is 0600. Root's manager is also what makes
+# the relay units' OOMScoreAdjust=-1000 take effect: a relay that holds a
+# source VMM past the switchover must not die of the OOM killer (a user
+# manager cannot lower a score below its own and leaves it, so
+# --systemd-user is for development and tests only).
+#
+# The cgroup v2 freezer. A source relay freezes its VMM's unit (systemd's
+# FreezeUnit, the cgroup v2 cgroup.freeze) before the migration's Complete
+# leaves, so that a relay that dies past that point never lets the source
+# resume a guest the target already runs. This needs systemd on the
+# unified cgroup v2 hierarchy (no hybrid or legacy v1 mode; Linux >= 5.2);
+# without it a relay cannot freeze and every live migration fails before
+# the switchover. AssertControlGroupController=v2 refuses to start the
+# service otherwise.
+#
+# The relay listener (--migration-listen) must be reachable from the other
+# hosts of the migration group; it routes each stream, in the clear and by
+# its token's hash, to the relay unit that serves the TLS. Its port is the
+# only one a host needs. --migration-advertise is the address the others
+# dial, and must be in this host's certificate (IP or DNS SAN). All hosts'
+# certificates come from one CA dedicated to migration, each valid for
+# both TLS server and client use.
+
+[Unit]
+Description=ectobase cloud-hypervisor MachineRuntime
+After=network-online.target dbus.service
+Wants=network-online.target
+AssertControlGroupController=v2
+
+[Service]
+ExecStart=/usr/bin/ectobase-ch-machineruntime \
+  --firmware=/usr/share/cloud-hypervisor/CLOUDHV.fd \
+  --cloud-hypervisor=/usr/bin/cloud-hypervisor \
+  --state-dir=/var/lib/ectobase-ch \
+  --relay=/usr/bin/ectobase-ch-relay \
+  --migration-listen=0.0.0.0:7461 \
+  --migration-advertise=%H:7461 \
+  --migration-ca=/etc/ectobase/migration/ca.pem \
+  --migration-cert=/etc/ectobase/migration/host.pem \
+  --migration-key=/etc/ectobase/migration/host-key.pem
+User=root
+KillMode=process
+Restart=on-failure
+RestartSec=2s
+StateDirectory=ectobase-ch
+StateDirectoryMode=0700
+RuntimeDirectory=ectobase/eri
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

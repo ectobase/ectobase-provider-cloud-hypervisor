@@ -52,6 +52,9 @@ var ackGrace = 30 * time.Second
 type Markers struct {
 	Forwarded func() error
 	Acked     func() error
+	// Delivered, if set, runs once the OK is written to the VMM's
+	// connection (its error is only the caller's concern).
+	Delivered func() error
 }
 
 // SourceResult is how a source relay ended.
@@ -90,9 +93,8 @@ func RelaySource(vmm, remote net.Conn, m Markers) SourceResult {
 		select {
 		case err := <-reqs:
 			reqDone = true
-			switch r.state() {
+			switch r.abortPre() {
 			case statePre:
-				r.abort()
 				closeBoth()
 				drain(resps)
 				return r.result(err)
@@ -104,9 +106,8 @@ func RelaySource(vmm, remote net.Conn, m Markers) SourceResult {
 			// Committed: the VMM ended or wrote on after Complete. The
 			// target's answer still decides; wait for it.
 		case err := <-resps:
-			switch r.state() {
+			switch r.abortPre() {
 			case statePre:
-				r.abort()
 				closeBoth()
 				if !reqDone {
 					drain(reqs)
@@ -156,11 +157,17 @@ func (r *sourceRelay) state() relayState {
 	return r.st
 }
 
-// abort keeps a Complete not yet forwarded from the target.
-func (r *sourceRelay) abort() {
+// abortPre keeps a Complete not yet recorded from the target, atomically
+// with reading the state: it aborts only before Complete, and returns the
+// state it found. A Complete being recorded meanwhile is waited for (the
+// commit holds the lock), and then counts as forwarded.
+func (r *sourceRelay) abortPre() relayState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.aborted = true
+	if r.st == statePre {
+		r.aborted = true
+	}
+	return r.st
 }
 
 func (r *sourceRelay) result(err error) SourceResult {
@@ -290,6 +297,9 @@ func (r *sourceRelay) responses() error {
 			}
 			if _, err := r.vmm.Write(hdr); err != nil {
 				return fmt.Errorf("migration relay: passing the OK on: %w", err)
+			}
+			if r.m.Delivered != nil {
+				_ = r.m.Delivered()
 			}
 			_, err := io.Copy(r.vmm, in)
 			return err

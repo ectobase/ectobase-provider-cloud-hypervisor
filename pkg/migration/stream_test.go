@@ -49,12 +49,18 @@ var (
 type markers struct {
 	forwarded atomic.Bool
 	acked     atomic.Bool
-	failWith  error
+	delivered atomic.Bool
+	// gate, when set, holds Forwarded until it is closed.
+	gate     chan struct{}
+	failWith error
 }
 
 func (m *markers) Markers() Markers {
 	return Markers{
 		Forwarded: func() error {
+			if m.gate != nil {
+				<-m.gate
+			}
 			if m.failWith != nil {
 				return m.failWith
 			}
@@ -63,6 +69,10 @@ func (m *markers) Markers() Markers {
 		},
 		Acked: func() error {
 			m.acked.Store(true)
+			return nil
+		},
+		Delivered: func() error {
+			m.delivered.Store(true)
 			return nil
 		},
 	}
@@ -309,5 +319,100 @@ func TestRelaySourceDoesNotForwardAnUnrecordedComplete(t *testing.T) {
 	// Nothing was forwarded: the VMM may resume, so its connection ends.
 	if stillOpen(vmm, 200*time.Millisecond) {
 		t.Fatal("the VMM's connection stayed open")
+	}
+}
+
+func TestRelaySourceRecordsTheDelivery(t *testing.T) {
+	m := &markers{}
+	vmm, remote, done := relayPair(t, m)
+	precopy(t, vmm, remote)
+	exchangeComplete := func() {
+		go func() { _, _ = vmm.Write(frame(cmdComplete, 0)) }()
+		if _, err := io.ReadFull(remote, make([]byte, headerLen)); err != nil {
+			t.Fatal(err)
+		}
+		go func() { _, _ = remote.Write(respOK) }()
+		if _, err := io.ReadFull(vmm, make([]byte, headerLen)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exchangeComplete()
+	deadline := time.Now().Add(5 * time.Second)
+	for !m.delivered.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("complete-delivered was never recorded")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = vmm.Close()
+	if r := result(t, done); !r.Acked {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+func TestRelaySourceTakesACompleteSplitAcrossWrites(t *testing.T) {
+	m := &markers{}
+	vmm, remote, done := relayPair(t, m)
+	precopy(t, vmm, remote)
+	go func() {
+		c := frame(cmdComplete, 0)
+		_, _ = vmm.Write(c[:3])
+		time.Sleep(100 * time.Millisecond)
+		_, _ = vmm.Write(c[3:9])
+		time.Sleep(100 * time.Millisecond)
+		_, _ = vmm.Write(c[9:])
+	}()
+	got := make([]byte, headerLen)
+	if _, err := io.ReadFull(remote, got); err != nil {
+		t.Fatal(err)
+	}
+	if !m.forwarded.Load() || !bytes.Equal(got, frame(cmdComplete, 0)) {
+		t.Fatalf("the target got %x; complete-forwarded %v", got, m.forwarded.Load())
+	}
+	go func() { _, _ = remote.Write(respOK) }()
+	if _, err := io.ReadFull(vmm, make([]byte, headerLen)); err != nil {
+		t.Fatal(err)
+	}
+	_ = vmm.Close()
+	if r := result(t, done); !r.Forwarded || !r.Acked {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+func TestRelaySourceEndsOnAnUnexpectedResponse(t *testing.T) {
+	m := &markers{}
+	vmm, remote, done := relayPair(t, m)
+	exchange(t, vmm, remote, frame(cmdStart, 0), respOK)
+	go func() { _, _ = vmm.Write(frame(cmdConfig, 2, []byte("{}"))) }()
+	if _, err := io.ReadFull(remote, make([]byte, headerLen+2)); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = remote.Write(frame(7, 0)) }()
+	if got, err := io.ReadAll(vmm); len(got) != 0 {
+		t.Fatalf("the VMM got %x, %v: want nothing and the end", got, err)
+	}
+	r := result(t, done)
+	if r.Forwarded || r.Stranded || r.Err == nil {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+// A network failure while Complete is being recorded: once the record
+// stands, Complete counts as forwarded, and the VMM's side stays open.
+func TestRelaySourceFailureDuringTheCommit(t *testing.T) {
+	m := &markers{gate: make(chan struct{})}
+	vmm, remote, done := relayPair(t, m)
+	precopy(t, vmm, remote)
+	go func() { _, _ = vmm.Write(frame(cmdComplete, 0)) }()
+	time.Sleep(100 * time.Millisecond) // the relay is in Forwarded
+	_ = remote.Close()
+	time.Sleep(100 * time.Millisecond)
+	close(m.gate)
+	r := result(t, done)
+	if !r.Forwarded || !r.Stranded {
+		t.Fatalf("result %+v", r)
+	}
+	if !stillOpen(vmm, 500*time.Millisecond) {
+		t.Fatal("the VMM's connection ended after Complete was recorded")
 	}
 }

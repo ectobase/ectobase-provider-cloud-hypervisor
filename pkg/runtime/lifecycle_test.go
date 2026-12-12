@@ -173,7 +173,15 @@ func TestRestartReadoptsTheVMs(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(h.cfg.GracefulStopTimeout / 2)
+	// The restart comes within the graceful timeout: the guest still runs,
+	// and only adopt's stop, at the persisted deadline, stops it.
+	if m := h.wait(t, deaf.Id, "RUNNING", func(*machinev1alpha1.Machine) bool { return true }); m.GetState() != machinev1alpha1.MachineState_MACHINE_STATE_RUNNING {
+		t.Fatalf("the machine without a guest is %v before the restart, want RUNNING: it ignores the power button", m.GetState())
+	}
 	h.restart(t)
+	if took := time.Since(off); took >= h.cfg.GracefulStopTimeout {
+		t.Fatalf("the restart took until %v after the POWER_OFF, past the graceful timeout", took)
+	}
 	h.wait(t, deaf.Id, "STOPPED after the restart", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
 	if took := time.Since(off); took > h.cfg.GracefulStopTimeout+time.Second {
 		t.Fatalf("stopped %v after the POWER_OFF: the restart gave the stop a new graceful timeout", took)

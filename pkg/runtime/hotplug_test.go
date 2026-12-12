@@ -17,6 +17,7 @@ import (
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 )
 
 func emptyDisk(name string, size int64) *machinev1alpha1.Volume {
@@ -242,12 +243,14 @@ func TestAttachAfterACrashBeforeTheRecord(t *testing.T) {
 	}
 }
 
+// A migration target is not hot-plugged, neither before PrepareMigration
+// nor while it receives.
 func TestHotPlugOfATargetIsModeConflict(t *testing.T) {
 	h := newHost(t, certtest.NewCA(t))
 	ctx := t.Context()
 	r := ref(unique("m"), unique("machine"), 2)
 	h.create(t, r, corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET, spec(""))
-	for name, call := range map[string]func() error{
+	calls := map[string]func() error{
 		"AttachVolume": func() error {
 			_, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: emptyDisk("data", 1<<20)})
 			return err
@@ -264,9 +267,21 @@ func TestHotPlugOfATargetIsModeConflict(t *testing.T) {
 			_, err := h.client.DetachInterface(ctx, &machinev1alpha1.DetachInterfaceRequest{Ref: r, Name: "eth0"})
 			return err
 		},
-	} {
-		if err := call(); eristatus.Reason(err) != eristatus.ReasonModeConflict {
-			t.Errorf("%s on a migration target: %v, want MODE_CONFLICT", name, err)
+	}
+	check := func(when string) {
+		t.Helper()
+		for name, call := range calls {
+			if err := call(); eristatus.Reason(err) != eristatus.ReasonModeConflict {
+				t.Errorf("%s on a migration target %s: %v, want MODE_CONFLICT", name, when, err)
+			}
 		}
 	}
+	check("before PrepareMigration")
+	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r}); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := h.cfg.Launcher.Status(ctx, r.Id); st.State != launcher.Running {
+		t.Fatalf("the receiver's unit is %v after PrepareMigration", st.State)
+	}
+	check("that receives")
 }

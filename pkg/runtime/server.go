@@ -400,7 +400,8 @@ func (s *Server) use(ref *machinev1alpha1.MachineRef) (*vmstate.Record, error) {
 
 // adopt reconciles the records with the units after a start: a unit
 // without a record is killed; a machine being powered off gets its stop
-// again. A record whose unit is gone reads as TERMINATED.
+// again. A record whose unit is gone reads as TERMINATED. A record that
+// does not load is logged and skipped, and its unit kept.
 func (s *Server) adopt(ctx context.Context) error {
 	ids, err := s.store.IDs()
 	if err != nil {
@@ -416,13 +417,17 @@ func (s *Server) adopt(ctx context.Context) error {
 			_ = s.store.Remove(id)
 			continue
 		}
-		if err != nil {
-			return err
-		}
+		// A record that does not load is left as it is, its VM too: one
+		// machine does not keep the others from being adopted.
 		known[id] = true
+		if err != nil {
+			s.log.Error("skipping a machine whose record does not load", "id", id, "error", err)
+			continue
+		}
 		spec, err := rec.MachineSpec()
 		if err != nil {
-			return err
+			s.log.Error("skipping a machine whose spec does not load", "id", id, "error", err)
+			continue
 		}
 		if rec.Created && rec.Mode == subject.Active && spec.GetPower() == machinev1alpha1.Power_POWER_OFF {
 			// The stop goes on towards the deadline its first POWER_OFF set.

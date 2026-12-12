@@ -11,6 +11,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -505,5 +506,34 @@ func TestDeletePrunesTheMaps(t *testing.T) {
 			t.Fatalf("the maps grew across create/delete cycles: %v, before %v", after, before)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// A record that does not load is logged and skipped: the server starts,
+// adopts the other machines, and leaves that machine's VM running.
+func TestRestartSkipsACorruptRecord(t *testing.T) {
+	h := newHost(t, nil)
+	ctx := t.Context()
+	good := ref(unique("m"), unique("machine"), 1)
+	h.create(t, good, active, spec(""))
+	bad := ref(unique("m"), unique("machine"), 1)
+	h.create(t, bad, active, spec(""))
+	h.wait(t, good.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	h.wait(t, bad.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	if err := os.WriteFile(filepath.Join(h.cfg.StateDir, "vm", bad.Id, "state.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := &logBuffer{}
+	h.cfg.Log = slog.New(slog.NewTextHandler(logs, nil))
+	h.restart(t)
+	h.wait(t, good.Id, "RUNNING after the restart", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	if !strings.Contains(logs.String(), bad.Id) {
+		t.Fatalf("the corrupt record is not logged:\n%s", logs)
+	}
+	if st, _ := h.cfg.Launcher.Status(ctx, bad.Id); st.State != launcher.Running {
+		t.Fatalf("the VM of the corrupt record is %v, want it left running", st.State)
+	}
+	if _, err := h.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: bad.Id}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("GetMachine of the corrupt record: %v, want Unavailable", err)
 	}
 }

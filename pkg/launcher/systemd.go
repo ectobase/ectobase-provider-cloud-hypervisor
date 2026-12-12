@@ -59,7 +59,11 @@ type SystemdOptions struct {
 	// User connects to the calling user's manager instead of the system's.
 	User bool
 	// Prefix starts every unit name: <Prefix><id>.service. Default
-	// DefaultPrefix. Two providers on one manager need distinct prefixes.
+	// DefaultPrefix. Two providers on one manager need distinct prefixes,
+	// and distinct slices: prefixes can nest (ectobase-vm- and
+	// ectobase-vm-x- both name ectobase-vm-x-a.service, for machines x-a
+	// and a), and the slice tells their units apart: List leaves out, and
+	// Stop and Kill refuse (ErrForeign), a unit of another slice.
 	Prefix string
 	// Slice holds the units. Default DefaultSlice.
 	Slice string

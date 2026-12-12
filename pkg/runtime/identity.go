@@ -43,12 +43,16 @@ func (s *Server) registerIdentity(g *grpc.Server) {
 
 // Capabilities are the endpoint's capabilities: the network device kinds
 // it plugs and, with live migration enabled, live migration and the
-// migration group.
+// migration group. A host whose cgroup freezer does not work reports
+// live migration "false" and no migration group.
 func (s *Server) Capabilities() map[string]string {
 	caps := map[string]string{
 		CapabilityDeviceKinds: corev1alpha1.DeviceKind_DEVICE_KIND_TAP.String() + "," + corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER.String(),
 	}
-	if s.cfg.Migration != nil {
+	switch {
+	case s.cfg.Migration != nil && s.noFreezer != "":
+		caps[CapabilityLiveMigration] = "false"
+	case s.cfg.Migration != nil:
 		caps[CapabilityLiveMigration] = "true"
 		caps[CapabilityMigrationGroup] = s.group
 	}

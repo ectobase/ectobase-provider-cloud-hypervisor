@@ -29,6 +29,9 @@ func (s *Server) refuseLive(spec *machinev1alpha1.MachineSpec) error {
 	if s.cfg.Migration == nil {
 		return eristatus.Unsupported("live migration is disabled on this host")
 	}
+	if s.noFreezer != "" {
+		return eristatus.Unsupported("live migration is unavailable on this host: the cgroup freezer does not work (%s)", s.noFreezer)
+	}
 	if why := liveRefusal(spec); why != "" {
 		return eristatus.Unsupported("%s", why)
 	}

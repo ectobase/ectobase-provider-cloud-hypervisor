@@ -145,6 +145,9 @@ type Server struct {
 	// exited are the machines whose VMM's end was logged.
 	exitedMu sync.Mutex
 	exited   map[string]bool
+	// noFreezer, when set, is why the cgroup freezer does not work for
+	// this host's units: live migration, enabled, is unavailable then.
+	noFreezer string
 	// group is the migration group, with live migration enabled.
 	group string
 	// relayTest are the source relays' test hooks (tests).
@@ -207,6 +210,13 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err := s.adopt(ctx); err != nil {
 		s.Close()
 		return nil, err
+	}
+	if cfg.Migration != nil {
+		// After adopt, which kills a check unit a crash left.
+		if err := checkFreezer(ctx, cfg.Launcher, cfg.CloudHypervisor, cfg.StateDir); err != nil {
+			s.noFreezer = err.Error()
+			s.log.Warn("live migration is unavailable: the cgroup freezer does not work for this host's units (live-migration is advertised \"false\"; PrepareMigration and Migrate are UNSUPPORTED)", "error", err)
+		}
 	}
 	return s, nil
 }

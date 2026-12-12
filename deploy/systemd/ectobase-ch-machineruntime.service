@@ -36,7 +36,10 @@
 # unified cgroup v2 hierarchy (no hybrid or legacy v1 mode; Linux >= 5.2);
 # without it a relay cannot freeze and every live migration fails before
 # the switchover. AssertControlGroupController=v2 refuses to start the
-# service otherwise.
+# service otherwise. At startup the daemon also freezes and thaws a short
+# unit of its own (<prefix>:freezer-check.service in its slice); if that
+# fails it logs a warning, advertises live-migration "false" without a
+# migration group, and refuses PrepareMigration and Migrate (UNSUPPORTED).
 #
 # The relay listener (--migration-listen) must be reachable from the other
 # hosts of the migration group; it routes each stream, in the clear and by

@@ -7,11 +7,14 @@ import (
 	"context"
 	"time"
 
+	"github.com/ectobase/ectobase/eri/subject"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
 
-// withdrawReceive unregisters rec's token.
+// withdrawReceive unroutes rec's token.
 func (s *Server) withdrawReceive(rec *vmstate.Record) {
 	if rec.Receive == nil || s.cfg.Migration == nil {
 		return
@@ -21,21 +24,28 @@ func (s *Server) withdrawReceive(rec *vmstate.Record) {
 	}
 }
 
-// resume picks up a machine's migration after a restart. A source's is
-// resolved by its VMM, never assumed: the relay died with the old
-// process, so the watch asks the VMM whether it still migrates (and
-// cancels what nothing relays), then reads the outcome from its event
-// monitor, its API and its unit (sendOutcome). A target's token is
-// registered again while it is valid, and its receive watched.
-func (s *Server) resume(rec *vmstate.Record) {
+// resume picks up a machine's migration after a restart. Its relay unit
+// outlived the old process and carries on. A source's outcome is watched
+// (sendOutcome). A target's token is routed again only while it is
+// unclaimed, unexpired and its relay runs, and its receive is watched.
+func (s *Server) resume(ctx context.Context, rec *vmstate.Record) {
 	id := rec.Ref.ID
 	if m := rec.Migration; m != nil && m.Phase == phaseRunning {
-		s.goBackground("send/"+id, func(ctx context.Context) { s.watchSend(ctx, id, true) })
+		s.goBackground("send/"+id, func(ctx context.Context) { s.watchSend(ctx, id) })
 	}
-	if r := rec.Receive; r != nil && r.Outcome == "" && s.cfg.Migration != nil {
-		if _, token, err := migration.ParseEndpoint(r.Endpoint); err == nil && time.Now().Before(r.Expires) {
-			s.cfg.Migration.Listener.Register(migration.HashToken(token), s.relayTarget(rec))
+	r := rec.Receive
+	if r == nil || r.Outcome != "" || s.cfg.Migration == nil || rec.Mode != subject.MigrationTarget {
+		return
+	}
+	if !s.claimed(rec) {
+		_, token, err := migration.ParseEndpoint(r.Endpoint)
+		relay, serr := s.cfg.Launcher.Status(ctx, launcher.RelayID(id))
+		if err == nil && serr == nil && relay.State == launcher.Running && time.Now().Before(r.Expires) {
+			s.cfg.Migration.Listener.Register(migration.HashToken(token), s.route(rec))
 		}
-		s.goBackground("watch-recv/"+id, func(ctx context.Context) { s.watchReceive(ctx, id) })
+	} else if err := s.store.Save(rec); err != nil {
+		s.log.Warn("saving a claim", "id", id, "error", err)
 	}
+	endpoint := r.Endpoint
+	s.goBackground("watch-recv/"+id, func(ctx context.Context) { s.watchReceive(ctx, id, endpoint) })
 }

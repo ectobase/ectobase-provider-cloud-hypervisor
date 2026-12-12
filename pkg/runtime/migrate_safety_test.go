@@ -1,0 +1,393 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package runtime
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/chapi"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
+)
+
+// guestRuns reports whether machine id's guest runs: its VMM runs and its
+// event monitor's last word on the VM's vCPUs is booted or resumed.
+// vm.info is no evidence: during a send it repeats the state from before
+// the send.
+func (h *host) guestRuns(id string) bool {
+	st, err := h.cfg.Launcher.Status(context.Background(), id)
+	if err != nil || st.State != launcher.Running {
+		return false
+	}
+	events, _ := chapi.ReadEvents(filepath.Join(h.cfg.StateDir, "vm", id, eventsFile))
+	switch chapi.LastOf(events, 0, "booted", "resumed", "paused", "shutdown", "deleted", chapi.EventMigrationReceiveFailed) {
+	case "booted", "resumed":
+		return true
+	}
+	return false
+}
+
+// guests counts the guests of the pair that run.
+func (p *pair) guests() int {
+	n := 0
+	if p.src.guestRuns(p.sref.Id) {
+		n++
+	}
+	if p.dst.guestRuns(p.dref.Id) {
+		n++
+	}
+	return n
+}
+
+// neverTwo samples both VMMs until the test ends and fails it if the
+// guest ever ran on both at once (in two samples in a row: the event
+// monitor writes a moment late).
+func (p *pair) neverTwo(t *testing.T) {
+	t.Helper()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	two, run := 0, 0
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			if p.guests() == 2 {
+				if run++; run >= 2 {
+					two++
+				}
+			} else {
+				run = 0
+			}
+		}
+	})
+	t.Cleanup(func() {
+		close(stop)
+		wg.Wait()
+		if two > 0 {
+			t.Errorf("the guest ran on both hosts at once (%d samples)", two)
+		}
+	})
+}
+
+// vmmPid is the pid of machine id's VMM.
+func (h *host) vmmPid(t *testing.T, id string) int {
+	t.Helper()
+	ping, err := h.srv.client(id).Ping(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int(ping.Pid)
+}
+
+// marker reports whether machine id's directory holds the relay marker
+// name.
+func (h *host) marker(id, name string) bool {
+	_, err := os.Stat(filepath.Join(h.cfg.StateDir, "vm", id, name))
+	return err == nil
+}
+
+// startSlowly starts a slow migration of a running counter guest of
+// memory bytes, and waits until it is under way.
+func startSlowly(t *testing.T, memory int64) (*pair, string) {
+	t.Helper()
+	p := newPair(t, counterSpec(t, memory))
+	p.slowly()
+	p.src.exec(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
+	p.neverTwo(t)
+	endpoint := p.prepare(t)
+	p.migrate(t, endpoint)
+	time.Sleep(3 * time.Second)
+	if !p.src.guestRuns(p.sref.Id) {
+		t.Fatal("the source's guest does not run during the send")
+	}
+	return p, endpoint
+}
+
+// settledAtTarget checks a migration that handed the guest over: the
+// source's VM is gone, the target's runs, and its guest answers.
+func (p *pair) settledAtTarget(t *testing.T) {
+	t.Helper()
+	p.dst.wait(t, p.dref.Id, "the target RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	p.src.wait(t, p.sref.Id, "the source TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
+	guestHas(t, p.dst.exec(t, p.dref), "echo alive", "alive")
+	if n := p.guests(); n != 1 {
+		t.Fatalf("%d guests run, want 1", n)
+	}
+}
+
+func TestSIGKILLOfTheSourceVMMDuringTheSend(t *testing.T) {
+	p, _ := startSlowly(t, 1<<30)
+	if err := syscall.Kill(p.src.vmmPid(t, p.sref.Id), syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	st := p.outcome(t)
+	t.Logf("after SIGKILL: %v %q; complete-forwarded %v, complete-acked %v", st.GetPhase(), st.GetMessage(),
+		p.src.marker(p.sref.Id, migration.ForwardedFile), p.src.marker(p.sref.Id, migration.AckedFile))
+	// Killed before Complete: Complete never reached the target, which
+	// never resumed. The guest died with its VMM.
+	if st.GetPhase() != phFailed || !strings.Contains(st.GetMessage(), "signal 9") {
+		t.Fatalf("migration %v, want FAILED by signal 9", st)
+	}
+	p.src.wait(t, p.sref.Id, "the source TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
+	p.dst.wait(t, p.dref.Id, "the target AWAITING_MIGRATION", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
+	if n := p.guests(); n != 0 {
+		t.Fatalf("%d guests run", n)
+	}
+}
+
+func TestSIGTERMOfTheSourceVMMDuringTheSend(t *testing.T) {
+	p, endpoint := startSlowly(t, 512<<20)
+	if err := syscall.Kill(p.src.vmmPid(t, p.sref.Id), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	// cloud-hypervisor finishes the send before it exits: the relay's
+	// markers decide, whatever the exit status and the event monitor say.
+	st := p.outcome(t)
+	unit, _ := p.src.cfg.Launcher.Status(t.Context(), p.sref.Id)
+	events, _ := chapi.ReadEvents(filepath.Join(p.src.cfg.StateDir, "vm", p.sref.Id, eventsFile))
+	t.Logf("after SIGTERM: %v %q; the VMM %v (exit %d, signal %d); migration-finished written: %v; complete-acked %v",
+		st.GetPhase(), st.GetMessage(), unit.State, unit.ExitCode, unit.Signal,
+		chapi.LastOf(events, 0, chapi.EventMigrationFinished) != "", p.src.marker(p.sref.Id, migration.AckedFile))
+	if st.GetPhase() != phSucceeded || st.GetTargetEndpoint() != endpoint {
+		t.Fatalf("migration %v, want SUCCEEDED", st)
+	}
+	p.settledAtTarget(t)
+}
+
+func TestRestartOfTheSourceDuringAMigration(t *testing.T) {
+	p, _ := startSlowly(t, 512<<20)
+	// The relay runs in a unit of its own: the restart does not cut it.
+	p.src.restart(t)
+	if st, err := p.src.cfg.Launcher.Status(t.Context(), launcher.RelayID(p.sref.Id)); err != nil || st.State != launcher.Running {
+		t.Fatalf("the relay unit after the restart: %+v, %v", st, err)
+	}
+	st := p.outcome(t)
+	t.Logf("after the restart: %v %q", st.GetPhase(), st.GetMessage())
+	if st.GetPhase() != phSucceeded {
+		t.Fatalf("migration %v, want SUCCEEDED", st)
+	}
+	p.settledAtTarget(t)
+}
+
+func TestRestartOfTheTargetDuringAReceive(t *testing.T) {
+	p, endpoint := startSlowly(t, 512<<20)
+	_, token, err := migration.ParseEndpoint(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A new process has a new router, with no routes.
+	p.dst.cfg.Migration.Listener.Unregister(migration.HashToken(token))
+	p.dst.restart(t)
+	// The claim is persisted: the spent token is not routed again.
+	if p.dst.cfg.Migration.Listener.Pending(migration.HashToken(token)) {
+		t.Fatal("a claimed token was routed again after a restart")
+	}
+	if st, err := p.dst.cfg.Launcher.Status(t.Context(), launcher.RelayID(p.dref.Id)); err != nil || st.State != launcher.Running {
+		t.Fatalf("the target's relay unit after the restart: %+v, %v", st, err)
+	}
+	st := p.outcome(t)
+	t.Logf("after the target's restart: %v %q", st.GetPhase(), st.GetMessage())
+	if st.GetPhase() != phSucceeded {
+		t.Fatalf("migration %v, want SUCCEEDED", st)
+	}
+	p.settledAtTarget(t)
+	if _, err := p.dst.client.Promote(t.Context(), &machinev1alpha1.PromoteRequest{Ref: p.dref}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrepareAndPromoteDuringAReceive(t *testing.T) {
+	p, endpoint := startSlowly(t, 512<<20)
+	// A repeated PrepareMigration never kills a receiving VMM.
+	if again := p.prepare(t); again != endpoint {
+		t.Fatalf("PrepareMigration during the receive: %q, want %q", again, endpoint)
+	}
+	// Nothing was received yet: no Promote.
+	_, err := p.dst.client.Promote(t.Context(), &machinev1alpha1.PromoteRequest{Ref: p.dref})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("Promote during the receive: %v, want FAILED_PRECONDITION", err)
+	}
+	st := p.outcome(t)
+	if st.GetPhase() != phSucceeded {
+		t.Fatalf("migration %v, want SUCCEEDED", st)
+	}
+	p.settledAtTarget(t)
+	if again := p.prepare(t); again != endpoint {
+		t.Fatalf("PrepareMigration after the receive: %q, want %q", again, endpoint)
+	}
+	for i := range 2 {
+		resp, err := p.dst.client.Promote(t.Context(), &machinev1alpha1.PromoteRequest{Ref: p.dref})
+		if err != nil || resp.GetMachine().GetMode() != active || resp.GetMachine().GetState() != machinev1alpha1.MachineState_MACHINE_STATE_RUNNING {
+			t.Fatalf("Promote #%d: %v, %v", i+1, resp, err)
+		}
+	}
+}
+
+func TestPromoteOfATargetNotReceived(t *testing.T) {
+	h := newHost(t, certtest.NewCA(t))
+	ctx := t.Context()
+	r := ref(unique("m"), unique("machine"), 2)
+	h.create(t, r, target, spec("", guestVolume(t)))
+	if _, err := h.client.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: r}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("Promote of an unprepared target: %v, want FAILED_PRECONDITION", err)
+	}
+	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: r}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("Promote of a waiting target: %v, want FAILED_PRECONDITION", err)
+	}
+	// Deleted (a rollback releases the target): never promoted after.
+	if _, err := h.client.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: r}); err != nil {
+		t.Fatal(err)
+	}
+	for _, unit := range []string{r.Id, launcher.RelayID(r.Id)} {
+		if st, _ := h.cfg.Launcher.Status(ctx, unit); st.State != launcher.Unknown {
+			t.Fatalf("unit %s is %v after Delete", unit, st.State)
+		}
+	}
+	if _, err := h.client.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: r}); eristatus.Reason(err) != eristatus.ReasonModeConflict {
+		t.Fatalf("Promote after Delete: %v, want MODE_CONFLICT", err)
+	}
+	if _, err := h.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: r.Id}); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetMachine after Promote after Delete: %v", err)
+	}
+}
+
+// TestTheCompleteWindow cuts the stream right after the source relay
+// forwarded Complete: the target resumes the guest, its OK never comes
+// back. The source must stay paused, and the migration RUNNING for the
+// operator; the guest never runs twice.
+func TestTheCompleteWindow(t *testing.T) {
+	p := newPair(t, counterSpec(t, 256<<20))
+	p.src.srv.relayTest.DropAfterComplete = true
+	p.src.exec(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
+	p.neverTwo(t)
+	p.migrate(t, p.prepare(t))
+	m := p.src.wait(t, p.sref.Id, "the operator's message", func(m *machinev1alpha1.Machine) bool {
+		return strings.Contains(m.GetMigration().GetMessage(), "compute.ectobase.dev/recover")
+	})
+	t.Logf("the source: %v %q", m.GetMigration().GetPhase(), m.GetMigration().GetMessage())
+	p.dst.wait(t, p.dref.Id, "the target RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	dcon := p.dst.exec(t, p.dref)
+	guestHas(t, dcon, "echo alive", "alive")
+	if !p.src.marker(p.sref.Id, migration.ForwardedFile) || p.src.marker(p.sref.Id, migration.AckedFile) {
+		t.Fatal("the markers of an unanswered Complete")
+	}
+	// It stays so: the source paused, the migration RUNNING.
+	time.Sleep(5 * time.Second)
+	resp, err := p.src.client.GetMachine(t.Context(), &machinev1alpha1.GetMachineRequest{Id: p.sref.Id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ph := resp.GetMachine().GetMigration().GetPhase(); ph != phRunning {
+		t.Fatalf("the migration is %v, want RUNNING", ph)
+	}
+	if p.src.guestRuns(p.sref.Id) {
+		t.Fatal("the source's guest runs again")
+	}
+	// A cancel changes nothing past the switchover.
+	if _, err := p.src.client.CancelMigration(t.Context(), &machinev1alpha1.CancelMigrationRequest{Ref: p.sref}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
+	if p.src.guestRuns(p.sref.Id) {
+		t.Fatal("the source's guest runs again after a cancel")
+	}
+	if n := p.guests(); n != 1 {
+		t.Fatalf("%d guests run, want 1", n)
+	}
+	// The operator's resolution: the source goes; its relay goes after
+	// its VMM.
+	if _, err := p.src.client.DeleteMachine(t.Context(), &machinev1alpha1.DeleteMachineRequest{Ref: p.sref}); err != nil {
+		t.Fatal(err)
+	}
+	for _, unit := range []string{p.sref.Id, launcher.RelayID(p.sref.Id)} {
+		if st, _ := p.src.cfg.Launcher.Status(t.Context(), unit); st.State != launcher.Unknown {
+			t.Fatalf("unit %s is %v after Delete", unit, st.State)
+		}
+	}
+	guestHas(t, dcon, "echo still-alive", "still-alive")
+}
+
+func TestDeleteOfAMachineWhoseRecordDoesNotLoad(t *testing.T) {
+	h := newHost(t, nil)
+	ctx := t.Context()
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec(""))
+	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	dir := filepath.Join(h.cfg.StateDir, "vm", r.Id)
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: r}); err != nil {
+		t.Fatalf("DeleteMachine of a machine whose record does not load: %v", err)
+	}
+	if st, _ := h.cfg.Launcher.Status(ctx, r.Id); st.State != launcher.Unknown {
+		t.Fatalf("its unit is %v", st.State)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("its directory: %v", err)
+	}
+	// The holder is tombstoned.
+	if _, err := h.client.CreateMachine(ctx, &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: spec("")}); err == nil {
+		t.Fatal("the deleted holder was created again")
+	}
+}
+
+// TestAStaleReceiveWatcherRecordsNothing: a watcher of a replaced
+// receiver, or one stopped while it waited for the lock, never records
+// its outcome over a fresh receiver's.
+func TestAStaleReceiveWatcherRecordsNothing(t *testing.T) {
+	store, err := vmstate.Open(chtest.ShortDir(t, "rw-"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{cfg: Config{Launcher: &fakeUnits{}}.withDefaults(), store: store, log: slog.New(slog.DiscardHandler), locks: map[string]*machineLock{}}
+	rec := &vmstate.Record{Ref: vmstate.Ref{ID: "m-1", MachineID: "m", Epoch: 2}, Mode: subject.MigrationTarget, Receive: &vmstate.Receive{Endpoint: "ch-migrate://h:1/fresh"}}
+	if err := store.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	if !s.applyReceive(t.Context(), "m-1", "ch-migrate://h:1/stale", chapi.EventMigrationReceiveFailed) {
+		t.Fatal("a stale watcher goes on")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s.applyReceive(ctx, "m-1", "ch-migrate://h:1/fresh", chapi.EventMigrationReceiveFailed)
+	got, err := store.Load("m-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Receive.Outcome != "" {
+		t.Fatalf("a stale watcher recorded %q", got.Receive.Outcome)
+	}
+	if !s.applyReceive(t.Context(), "m-1", "ch-migrate://h:1/fresh", chapi.EventMigrationReceiveFailed) {
+		t.Fatal("the fresh watcher goes on")
+	}
+	if got, _ := store.Load("m-1"); got.Receive.Outcome != chapi.EventMigrationReceiveFailed {
+		t.Fatalf("the fresh watcher recorded %q", got.Receive.Outcome)
+	}
+}

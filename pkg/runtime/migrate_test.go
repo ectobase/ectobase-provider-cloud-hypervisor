@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +29,7 @@ import (
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/chapi"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
 
@@ -142,22 +145,13 @@ func TestLiveMigrationCarriesTheGuest(t *testing.T) {
 	}
 }
 
-// slowConn writes at most rate bytes per second.
-type slowConn struct {
-	net.Conn
-	rate int
-}
-
-func (c slowConn) Write(b []byte) (int, error) {
-	n, err := c.Conn.Write(b)
-	time.Sleep(time.Duration(n) * time.Second / time.Duration(c.rate))
-	return n, err
-}
+// slowly makes the source's relay write at most 20 MB/s to the target:
+// a migration of a 1 GiB guest runs for most of a minute.
+func (p *pair) slowly() { p.src.srv.relayTest.Rate = 20 << 20 }
 
 func TestCancelBeforeTheHandOff(t *testing.T) {
 	p := newPair(t, counterSpec(t, 1<<30))
-	// 1 GiB at 20 MB/s: the migration runs for most of a minute.
-	p.src.srv.relayHook = func(c net.Conn) net.Conn { return slowConn{c, 20 << 20} }
+	p.slowly()
 	con := p.src.exec(t, p.sref)
 	con.WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
 	endpoint := p.prepare(t)
@@ -177,29 +171,18 @@ func TestCancelBeforeTheHandOff(t *testing.T) {
 	guestHas(t, con, "echo alive", "alive")
 	// The target's receive failed; a new PrepareMigration starts afresh.
 	p.dst.wait(t, p.dref.Id, "the target AWAITING_MIGRATION", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
-	time.Sleep(time.Second)
-	if again := p.prepare(t); again == endpoint {
-		t.Fatal("PrepareMigration after a failed receive returned the spent endpoint")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		again := p.prepare(t)
+		if again != endpoint {
+			break
+		}
+		// The receive's failure is recorded a poll late.
+		if time.Now().After(deadline) {
+			t.Fatal("PrepareMigration after a failed receive returned the spent endpoint")
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
-}
-
-func TestRestartOfTheSourceDuringAMigration(t *testing.T) {
-	p := newPair(t, counterSpec(t, 1<<30))
-	p.src.srv.relayHook = func(c net.Conn) net.Conn { return slowConn{c, 20 << 20} }
-	p.src.exec(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
-	p.migrate(t, p.prepare(t))
-	time.Sleep(2 * time.Second)
-	// The relay dies with the old server; the VMM fails the send and runs
-	// on, and the new server reads that from it.
-	p.src.restart(t)
-	st := p.outcome(t)
-	t.Logf("after the restart: %v %q", st.GetPhase(), st.GetMessage())
-	if st.GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_FAILED {
-		t.Fatalf("migration %v, want FAILED", st)
-	}
-	p.src.wait(t, p.sref.Id, "the source RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-	// The guest ran on at the source throughout.
-	guestHas(t, p.src.exec(t, p.sref), "echo alive", "alive")
 }
 
 func TestMigrateRefusals(t *testing.T) {
@@ -235,14 +218,25 @@ func TestMigrateRefusals(t *testing.T) {
 	}
 }
 
-// fakeUnits is a launcher whose units have a set status.
-type fakeUnits struct{ st launcher.Status }
+// fakeUnits is a launcher whose units have set statuses, by id.
+type fakeUnits struct {
+	mu     sync.Mutex
+	st     map[string]launcher.Status
+	killed []string
+}
 
 func (f *fakeUnits) Start(context.Context, string, launcher.Spec) error { return nil }
 func (f *fakeUnits) Stop(context.Context, string) error                 { return nil }
-func (f *fakeUnits) Kill(context.Context, string) error                 { return nil }
-func (f *fakeUnits) Status(context.Context, string) (launcher.Status, error) {
-	return f.st, nil
+func (f *fakeUnits) Kill(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.killed = append(f.killed, id)
+	return nil
+}
+func (f *fakeUnits) Status(_ context.Context, id string) (launcher.Status, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.st[id], nil
 }
 func (f *fakeUnits) List(context.Context) ([]string, error) { return nil, nil }
 
@@ -294,64 +288,90 @@ func writeEvents(t *testing.T, path string, events ...string) {
 	}
 }
 
-// TestSendOutcome checks how the source decides a migration's outcome
-// from its VMM, also after a restart: SUCCEEDED from the VMM's word only,
-// CANCELLED only while the VMM runs the guest, and a running migration
-// left alone while the VMM still migrates.
+// TestSendOutcome checks how the source decides a migration's outcome,
+// also after a restart: SUCCEEDED on positive evidence only (the relay's
+// complete-acked or the VMM's migration-finished), never from the VMM's
+// exit; FAILED or CANCELLED only once Complete can no longer have reached
+// the target (the relay ended without complete-forwarded); and a
+// migration whose Complete was forwarded without an answer stays RUNNING
+// for the operator, whatever the VMM did since.
 func TestSendOutcome(t *testing.T) {
 	exited := func(code, sig int) launcher.Status {
 		return launcher.Status{State: launcher.Exited, ExitCode: code, Signal: sig}
 	}
 	running := launcher.Status{State: launcher.Running}
+	gone := launcher.Status{}
 	const (
 		starting  = "migration-starting"
 		finished  = chapi.EventMigrationFinished
 		failed    = chapi.EventMigrationFailed
 		cancelled = chapi.EventMigrationCancelled
 	)
+	type markers struct{ forwarded, acked bool }
 	for _, tt := range []struct {
 		name string
 		// events are after the one event before the send.
-		events          []string
-		unit            launcher.Status
-		vmm             fakeVMM
+		events      []string
+		markers     markers
+		relay, unit launcher.Status
+		vmm         fakeVMM
+		// status is the relay's RelayStatus, if any.
+		status          *migration.RelayStatus
 		cancelRequested bool
-		probe           bool
 		want            machinev1alpha1.MigrationPhase
-		wantCancel      bool // the VMM was asked to cancel
+		wantMessage     string // a part of the message
+		wantCancel      bool   // the VMM was asked to cancel
 	}{
-		{name: "finished", events: []string{starting, finished}, unit: running, want: phSucceeded},
-		{name: "finished, the VMM exited", events: []string{starting, finished}, unit: exited(0, 0), want: phSucceeded},
-		{name: "finished, after a cancel", events: []string{starting, finished}, unit: exited(0, 0), cancelRequested: true, want: phSucceeded},
-		{name: "the VMM exited cleanly after starting, its event not written", events: []string{starting}, unit: exited(0, 0), want: phSucceeded},
-		{name: "the VMM killed during the send", events: []string{starting}, unit: exited(0, 9), want: phFailed},
-		{name: "the VMM exited with an error", events: []string{starting}, unit: exited(1, 0), want: phFailed},
-		{name: "the VMM exited before the send started", unit: exited(0, 0), want: phFailed},
-		{name: "the unit is gone", events: []string{starting}, unit: launcher.Status{}, want: phFailed},
-		{name: "a send in progress", events: []string{starting}, unit: running, vmm: fakeVMM{cancel: 204, state: "Running"}, want: phRunning},
-		{name: "a send in progress after a cancel", events: []string{starting}, unit: running, vmm: fakeVMM{cancel: 204, state: "Running"}, cancelRequested: true, want: phRunning},
-		{name: "failed, the guest runs", events: []string{starting, failed}, unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, want: phFailed, wantCancel: true},
-		{name: "failed after a cancel, the guest runs", events: []string{starting, failed}, unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, cancelRequested: true, want: phCancelled, wantCancel: true},
-		{name: "cancelled, the guest runs", events: []string{starting, cancelled}, unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, cancelRequested: true, want: phCancelled, wantCancel: true},
-		{name: "cancelled, the VMM still winding the migration up", events: []string{starting, cancelled}, unit: running, vmm: fakeVMM{cancel: 204, state: "Running"}, cancelRequested: true, want: phRunning, wantCancel: true},
-		{name: "cancelled, the guest paused", events: []string{starting, cancelled}, unit: running, vmm: fakeVMM{cancel: 409, state: "Paused"}, cancelRequested: true, want: phFailed, wantCancel: true},
-		{name: "cancelled, the VMM exited after", events: []string{starting, cancelled}, unit: exited(0, 0), cancelRequested: true, want: phFailed},
-		{name: "failed, the VM gone, the VMM exiting", events: []string{starting, failed}, unit: running, vmm: fakeVMM{cancel: 409}, want: phRunning, wantCancel: true},
-		{name: "restart: a send in progress is cancelled, its relay gone", events: []string{starting}, unit: running, vmm: fakeVMM{cancel: 204, state: "Running"}, probe: true, want: phRunning, wantCancel: true},
-		{name: "restart: the send never started", unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, probe: true, want: phFailed, wantCancel: true},
-		{name: "restart: the send never started, a cancel requested", unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, probe: true, cancelRequested: true, want: phCancelled, wantCancel: true},
-		{name: "restart: finished", events: []string{starting, finished}, unit: exited(0, 0), probe: true, want: phSucceeded},
-		{name: "restart: the VMM cancelled for the lost relay", events: []string{starting, cancelled}, unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, probe: true, want: phFailed, wantCancel: true},
-		{name: "an outcome before the send does not count", unit: running, vmm: fakeVMM{cancel: 204, state: "Running"}, want: phRunning},
+		// Positive evidence of the hand-over.
+		{name: "finished", events: []string{starting, finished}, relay: exited(0, 0), unit: running, want: phSucceeded},
+		{name: "finished, the VMM exited", events: []string{starting, finished}, relay: exited(0, 0), unit: exited(0, 0), want: phSucceeded},
+		{name: "finished, after a cancel", events: []string{starting, finished}, relay: exited(0, 0), unit: exited(0, 0), cancelRequested: true, want: phSucceeded},
+		{name: "acked, no event, the VMM exited 0", events: []string{starting}, markers: markers{true, true}, relay: exited(0, 0), unit: exited(0, 0), want: phSucceeded},
+		{name: "acked, no event, the VMM SIGTERMed and exited 1", events: []string{starting}, markers: markers{true, true}, relay: exited(0, 0), unit: exited(1, 0), want: phSucceeded},
+		{name: "acked, no event, the VMM died by SIGSYS", events: []string{starting}, markers: markers{true, true}, relay: running, unit: exited(0, 31), want: phSucceeded},
+		{name: "acked, the unit is gone", markers: markers{true, true}, relay: gone, unit: gone, want: phSucceeded},
+		// Complete forwarded, no answer: the target may run the guest.
+		{name: "forwarded, the answer on its way", events: []string{starting}, markers: markers{true, false}, relay: running, unit: running, want: phRunning},
+		{name: "forwarded without an ack, the relay stranded", events: []string{starting}, markers: markers{true, false}, relay: running, unit: running, status: &migration.RelayStatus{Message: "lost", Stranded: true},
+			vmm: fakeVMM{cancel: 204, state: "Paused"}, want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "forwarded without an ack, the relay gone, CH resumed and failed", events: []string{starting, failed}, markers: markers{true, false}, relay: exited(0, 9), unit: running,
+			vmm: fakeVMM{cancel: 409, state: "Running"}, want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "forwarded without an ack, the VMM exited 1", events: []string{starting}, markers: markers{true, false}, relay: exited(1, 0), unit: exited(1, 0), want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "forwarded without an ack, after a cancel", events: []string{starting, cancelled}, markers: markers{true, false}, relay: gone, unit: running,
+			vmm: fakeVMM{cancel: 409, state: "Running"}, cancelRequested: true, want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
+		// Not forwarded, but the relay may still forward Complete.
+		{name: "a send in progress", events: []string{starting}, relay: running, unit: running, vmm: fakeVMM{cancel: 204, state: "Running"}, want: phRunning},
+		{name: "a send in progress after a cancel", events: []string{starting}, relay: running, unit: running, vmm: fakeVMM{cancel: 204, state: "Running"}, cancelRequested: true, want: phRunning},
+		{name: "failed, the relay still running", events: []string{starting, failed}, relay: running, unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, want: phRunning},
+		{name: "the VMM killed during the send, the relay still running", events: []string{starting}, relay: running, unit: exited(0, 9), want: phRunning},
+		// Not forwarded, and the relay is done: Complete never reached the
+		// target, which resumes only on Complete.
+		{name: "the VMM killed during the send", events: []string{starting}, relay: exited(1, 0), unit: exited(0, 9), want: phFailed, wantMessage: "signal 9"},
+		{name: "the VMM exited with an error", events: []string{starting}, relay: exited(1, 0), unit: exited(1, 0), want: phFailed, wantMessage: "exit status 1"},
+		{name: "the VMM exited 0 without a hand-over", events: []string{starting}, relay: exited(1, 0), unit: exited(0, 0), want: phFailed},
+		{name: "the unit is gone", events: []string{starting}, relay: gone, unit: gone, want: phFailed, wantMessage: "unit is gone"},
+		{name: "the relay ended, the VMM still winding the send up", events: []string{starting}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 204, state: "Paused"}, want: phRunning, wantCancel: true},
+		{name: "failed, the guest runs", events: []string{starting, failed}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, want: phFailed, wantCancel: true},
+		{name: "failed after a cancel, the guest runs", events: []string{starting, failed}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, cancelRequested: true, want: phCancelled, wantCancel: true},
+		{name: "cancelled, the guest runs", events: []string{starting, cancelled}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, cancelRequested: true, want: phCancelled, wantCancel: true},
+		{name: "the relay was refused", events: []string{starting, failed}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Running"},
+			status: &migration.RelayStatus{Message: "migration relay h:1: refused: unknown token"}, want: phFailed, wantCancel: true, wantMessage: "unknown token"},
+		{name: "the send never started", relay: gone, unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, want: phFailed, wantCancel: true},
+		{name: "the send never started, a cancel requested", relay: gone, unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, cancelRequested: true, want: phCancelled, wantCancel: true},
+		{name: "failed, the guest still paused", events: []string{starting, failed}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Paused"}, want: phRunning, wantCancel: true},
+		// I1: a VM handed over (Created) or gone (404) is never FAILED.
+		{name: "probe, 409, Created", events: []string{starting}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Created"}, want: phRunning, wantCancel: true, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "probe, 409, no VM", events: []string{starting}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409}, want: phRunning, wantCancel: true, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "an outcome before the send does not count", relay: running, unit: running, vmm: fakeVMM{cancel: 204, state: "Running"}, want: phRunning},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			store, err := vmstate.Open(chtest.ShortDir(t, "so-"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			units := &fakeUnits{st: tt.unit}
-			s := &Server{cfg: Config{Launcher: units}.withDefaults(), store: store, log: slog.New(slog.DiscardHandler)}
 			id := "m-1"
+			units := &fakeUnits{st: map[string]launcher.Status{id: tt.unit, launcher.RelayID(id): tt.relay}}
+			s := &Server{cfg: Config{Launcher: units}.withDefaults(), store: store, log: slog.New(slog.DiscardHandler)}
 			dir := store.Dir(id)
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				t.Fatal(err)
@@ -360,14 +380,30 @@ func TestSendOutcome(t *testing.T) {
 			vmm.serve(t, dir)
 			// The event before the send is an outcome of an earlier one.
 			writeEvents(t, filepath.Join(dir, eventsFile), append([]string{finished}, tt.events...)...)
+			for name, set := range map[string]bool{migration.ForwardedFile: tt.markers.forwarded, migration.AckedFile: tt.markers.acked} {
+				if set {
+					if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tt.status != nil {
+				data, _ := json.Marshal(tt.status)
+				if err := os.WriteFile(filepath.Join(dir, migration.StatusFile), data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			m := &vmstate.Migration{Phase: phaseRunning, TargetEndpoint: "ch-migrate://h:1/t", EventsFrom: 1, CancelRequested: tt.cancelRequested}
-			phase, msg := s.sendOutcome(t.Context(), id, m, tt.probe)
+			o := s.sendOutcome(t.Context(), id, m)
 			got := machinev1alpha1.MigrationPhase_MIGRATION_PHASE_RUNNING
-			if phase != "" {
-				got = machinev1alpha1.MigrationPhase(machinev1alpha1.MigrationPhase_value[phase])
+			if o.phase != "" {
+				got = machinev1alpha1.MigrationPhase(machinev1alpha1.MigrationPhase_value[o.final(tt.cancelRequested)])
 			}
 			if got != tt.want {
-				t.Errorf("outcome %v (%q), want %v", got, msg, tt.want)
+				t.Errorf("outcome %v (%q), want %v", got, o.message, tt.want)
+			}
+			if !strings.Contains(o.message, tt.wantMessage) {
+				t.Errorf("message %q, want it to contain %q", o.message, tt.wantMessage)
 			}
 			if asked := vmm.cancels.Load() > 0; asked != tt.wantCancel {
 				t.Errorf("the VMM was asked to cancel: %v, want %v", asked, tt.wantCancel)

@@ -10,11 +10,9 @@ package runtime
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,8 +81,13 @@ type MigrationConfig struct {
 	// Advertise is the host:port of Listener that other hosts dial: the
 	// host of PrepareMigration's endpoints.
 	Advertise string
-	// ClientTLS is this host's client config (migration.ClientConfig).
-	ClientTLS *tls.Config
+	// CA, Cert and Key are this host's migration TLS files: the CA bundle,
+	// the host's certificate and its key. The relay units read them.
+	CA, Cert, Key string
+	// Relay is the relay command: the ectobase-ch-relay binary (an
+	// absolute path) and any arguments before its relay.json, which it
+	// runs in a unit of its own per migration (<prefix><id>:relay).
+	Relay []string
 	// TokenTTL is how long a prepared target admits its source.
 	TokenTTL time.Duration
 }
@@ -144,8 +147,8 @@ type Server struct {
 	exited   map[string]bool
 	// group is the migration group, with live migration enabled.
 	group string
-	// relayHook wraps the source's relay connection (tests).
-	relayHook func(net.Conn) net.Conn
+	// relayTest are the source relays' test hooks (tests).
+	relayTest migration.RelayTest
 }
 
 // New opens the state directory, restores the epoch tracker, and
@@ -159,6 +162,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("runtime: Config.CloudHypervisor %q must be an absolute path", cfg.CloudHypervisor)
 	case cfg.Firmware == "":
 		return nil, errors.New("runtime: Config.Firmware is required")
+	case cfg.Migration != nil && (len(cfg.Migration.Relay) == 0 || !filepath.IsAbs(cfg.Migration.Relay[0])):
+		return nil, errors.New("runtime: Config.Migration.Relay needs the relay binary's absolute path")
+	case cfg.Migration != nil && (cfg.Migration.CA == "" || cfg.Migration.Cert == "" || cfg.Migration.Key == ""):
+		return nil, errors.New("runtime: Config.Migration needs CA, Cert and Key")
 	}
 	if err := checkStateDir(cfg.StateDir); err != nil {
 		return nil, fmt.Errorf("runtime: Config.StateDir: %w", err)
@@ -210,7 +217,8 @@ func (s *Server) Register(g *grpc.Server) {
 	s.registerIdentity(g)
 }
 
-// Close stops the server's background work. The VMs keep running.
+// Close stops the server's background work. The VMs and the migrations'
+// relay units keep running.
 func (s *Server) Close() {
 	s.cancel()
 	s.wg.Wait()
@@ -437,7 +445,7 @@ func (s *Server) adopt(ctx context.Context) error {
 			}
 			s.startBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id, deadline) })
 		}
-		s.resume(rec)
+		s.resume(ctx, rec)
 		if rec.Created {
 			if st, err := s.cfg.Launcher.Status(ctx, id); err == nil {
 				s.noteExit(id, st)
@@ -449,8 +457,13 @@ func (s *Server) adopt(ctx context.Context) error {
 		return err
 	}
 	for _, id := range units {
-		if !known[id] {
-			s.log.Warn("killing a VM unit without a record", "id", id)
+		// A relay unit is its machine's.
+		m := id
+		if r, ok := launcher.RelayOf(id); ok {
+			m = r
+		}
+		if !known[m] {
+			s.log.Warn("killing a unit without a record", "unit", id)
 			if err := s.cfg.Launcher.Kill(ctx, id); err != nil {
 				return err
 			}

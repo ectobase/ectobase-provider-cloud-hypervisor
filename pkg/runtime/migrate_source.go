@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,25 +33,25 @@ var (
 	phaseCancelled = machinev1alpha1.MigrationPhase_MIGRATION_PHASE_CANCELLED.String()
 )
 
-// eventMigrationStarting is the event a send's worker emits as it starts.
-const eventMigrationStarting = "migration-starting"
-
 // msgCancelled is the message of a migration CancelMigration stopped.
 const msgCancelled = "cancelled by CancelMigration"
 
-// eventGrace is how long the source waits for an outcome event after the
-// VMM said it has no migration: its event monitor writes the file from a
-// thread of its own.
-var eventGrace = time.Second
+// msgUnanswered is the message of a migration whose Complete was
+// forwarded and never answered.
+const msgUnanswered = "Complete was forwarded to the target and its answer never came back: " +
+	"the target may run the guest, and the source is kept paused or stopped; " +
+	"resolve it with compute.ectobase.dev/recover"
 
-// relayAcceptTimeout bounds the wait for the VMM to connect to relay.sock.
-var relayAcceptTimeout = 30 * time.Second
+// relayWait bounds the wait for a relay's socket.
+var relayWait = 10 * time.Second
 
 // Migrate starts sending an ACTIVE machine to a target endpoint: the
-// source dials the target's relay, presents the token, and relays its
-// VMM's vm.send-migration stream. A running migration to the same
-// endpoint, or a succeeded one, is returned as it is; one to another
-// endpoint is CONFLICT.
+// machine's source relay, a unit of its own, takes the VMM's
+// vm.send-migration stream on relay.sock, dials the target and carries
+// the stream, recording the switchover (complete-forwarded,
+// complete-acked). A running migration to the same endpoint, or a
+// succeeded one, is returned as it is; one to another endpoint is
+// CONFLICT.
 func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateRequest) (*machinev1alpha1.MigrateResponse, error) {
 	endpoint := req.GetTargetEndpoint()
 	if endpoint == "" {
@@ -105,7 +104,16 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	if info, err := s.client(id).Info(ctx); err != nil || info.State != chapi.StateRunning {
 		return nil, failedPrecondition("machine %s is not running", id)
 	}
-	events, err := chapi.ReadEvents(filepath.Join(s.store.Dir(id), eventsFile))
+	// No migration runs: a leftover relay unit and the files of an earlier
+	// (ended) migration go.
+	if err := s.cfg.Launcher.Kill(ctx, launcher.RelayID(id)); err != nil {
+		return nil, unavailable("%v", err)
+	}
+	dir := s.store.Dir(id)
+	if err := removeFiles(dir, migration.ForwardedFile, migration.AckedFile, migration.StatusFile, relaySocket); err != nil {
+		return nil, unavailable("machine %s: %v", id, err)
+	}
+	events, err := chapi.ReadEvents(filepath.Join(dir, eventsFile))
 	if err != nil {
 		return nil, unavailable("%v", err)
 	}
@@ -113,60 +121,123 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	if err := s.store.Save(rec); err != nil {
 		return nil, unavailable("saving machine %s: %v", id, err)
 	}
-	machineID := rec.Ref.MachineID
-	s.goBackground("send/"+id, func(ctx context.Context) { s.send(ctx, id, machineID, endpoint) })
+	m := s.cfg.Migration
+	cfg := migration.RelayConfig{
+		Role: migration.RoleSource, CA: m.CA, Cert: m.Cert, Key: m.Key,
+		MachineID: rec.Ref.MachineID, Epoch: rec.Ref.Epoch, Socket: relaySocket, Endpoint: endpoint,
+		AcceptTimeout: migration.DefaultAcceptTimeout, Test: s.relayTest,
+	}
+	if err := s.startRelay(ctx, id, cfg); err != nil {
+		// Nothing was sent: the guest runs on.
+		rec.Migration.Phase, rec.Migration.Message = phaseFailed, fmt.Sprintf("starting the relay: %v", err)
+		if err := s.store.Save(rec); err != nil {
+			return nil, unavailable("saving machine %s: %v", id, err)
+		}
+		return &machinev1alpha1.MigrateResponse{Migration: migrationStatus(rec.Migration)}, nil
+	}
+	s.goBackground("send/"+id, func(ctx context.Context) { s.send(ctx, id) })
 	return &machinev1alpha1.MigrateResponse{Migration: migrationStatus(rec.Migration)}, nil
 }
 
-// send relays machine id's migration to endpoint and records its outcome.
-func (s *Server) send(ctx context.Context, id, machineID, endpoint string) {
-	remote, err := migration.Dial(ctx, endpoint, machineID, s.cfg.Migration.ClientTLS)
+// removeFiles removes names from dir, durably.
+func removeFiles(dir string, names ...string) error {
+	for _, n := range names {
+		if err := os.Remove(filepath.Join(dir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return syncDir(dir)
+}
+
+// syncDir fsyncs the directory dir.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
 	if err != nil {
-		s.endUnsent(id, err.Error())
-		return
+		return err
 	}
-	if s.relayHook != nil {
-		remote = s.relayHook(remote)
+	defer func() { _ = d.Close() }()
+	return d.Sync()
+}
+
+// startRelay writes machine id's relay config and starts its relay unit,
+// replacing a leftover one.
+func (s *Server) startRelay(ctx context.Context, id string, cfg migration.RelayConfig) error {
+	dir := s.store.Dir(id)
+	if err := migration.WriteRelayConfig(dir, cfg); err != nil {
+		return err
 	}
-	defer func() { _ = remote.Close() }()
+	rid := launcher.RelayID(id)
+	spec := launcher.Spec{Argv: append(append([]string(nil), s.cfg.Migration.Relay...), migration.RelayConfigFile), Dir: dir}
+	err := s.cfg.Launcher.Start(ctx, rid, spec)
+	if errors.Is(err, launcher.ErrExists) {
+		if err := s.cfg.Launcher.Kill(ctx, rid); err != nil {
+			return err
+		}
+		err = s.cfg.Launcher.Start(ctx, rid, spec)
+	}
+	return err
+}
+
+// waitSocket waits up to relayWait for the socket path, while unit runs.
+func (s *Server) waitSocket(ctx context.Context, unit, path string) error {
+	deadline := time.Now().Add(relayWait)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
+		if st, err := s.cfg.Launcher.Status(ctx, unit); err == nil && st.State != launcher.Running {
+			return fmt.Errorf("%s ended (%s)", unit, exitString(st))
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s does not listen on %s", unit, filepath.Base(path))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// send has machine id's VMM send to its relay, then watches the outcome.
+func (s *Server) send(ctx context.Context, id string) {
 	sock := filepath.Join(s.store.Dir(id), relaySocket)
-	_ = os.Remove(sock)
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		s.endUnsent(id, err.Error())
-		return
-	}
-	defer func() { _ = ln.Close() }()
-	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
-	defer stop()
-	if s.cancelRequested(id) {
-		s.endUnsent(id, msgCancelled)
+	if err := s.waitSocket(ctx, launcher.RelayID(id), sock); err != nil {
+		if ctx.Err() == nil {
+			s.log.Warn("the source relay", "id", id, "error", err)
+		}
+		// The watch decides: the relay ended, or will, without Complete.
+		s.watchSend(ctx, id)
 		return
 	}
 	c := s.client(id)
-	// probe: whether the VMM migrates is not known, so the watch asks it.
-	probe := false
-	if err := c.SendMigration(ctx, chapi.SendMigrationData{DestinationURL: "unix:" + relaySocket}); err != nil {
-		if e := (*chapi.APIError)(nil); errors.As(err, &e) {
-			// The VMM refused: nothing was sent.
-			s.endUnsent(id, err.Error())
-			return
-		}
-		// The VMM may have started the send before the call failed.
-		s.log.Warn("send-migration", "id", id, "error", err)
-		probe = true
-	}
 	if s.cancelRequested(id) {
+		// The VMM was never asked: the relay, which dials the target only
+		// once the VMM connected, holds no stream.
+		s.killRelay(ctx, id)
+	} else if err := c.SendMigration(ctx, chapi.SendMigrationData{DestinationURL: "unix:" + relaySocket}); err != nil {
+		var e *chapi.APIError
+		if errors.As(err, &e) {
+			// The VMM refused: it never connects to the relay.
+			s.log.Info("send-migration refused", "id", id, "error", err)
+			s.killRelay(ctx, id)
+		} else {
+			// The VMM may have started the send before the call failed.
+			s.log.Warn("send-migration", "id", id, "error", err)
+		}
+	} else if s.cancelRequested(id) {
 		// CancelMigration may have come before the VMM migrated.
 		_ = c.CancelMigration(ctx)
 	}
-	_ = ln.(*net.UnixListener).SetDeadline(time.Now().Add(relayAcceptTimeout))
-	if vmm, err := ln.Accept(); err == nil {
-		go migration.Splice(vmm, remote)
-	} else {
-		probe = true
+	s.watchSend(ctx, id)
+}
+
+// killRelay kills machine id's relay unit; only ever before its VMM
+// connected.
+func (s *Server) killRelay(ctx context.Context, id string) {
+	if err := s.cfg.Launcher.Kill(ctx, launcher.RelayID(id)); err != nil {
+		s.log.Warn("killing the relay", "id", id, "error", err)
 	}
-	s.watchSend(ctx, id, probe)
 }
 
 // cancelRequested reports whether CancelMigration asked to stop machine
@@ -179,19 +250,24 @@ func (s *Server) cancelRequested(id string) bool {
 }
 
 // watchSend records the outcome of machine id's running migration, as
-// sendOutcome reads it from the VMM. probe: nothing (any more) relays the
-// stream, or whether the VMM migrates is not known.
-func (s *Server) watchSend(ctx context.Context, id string, probe bool) {
+// sendOutcome reads it. It stops when the migration ended or the machine
+// is gone; a record it cannot read or save is tried again.
+func (s *Server) watchSend(ctx context.Context, id string) {
 	for {
 		unlock := s.lock(id)
 		rec, err := s.store.Load(id)
 		unlock()
-		if err != nil || rec.Migration == nil || rec.Migration.Phase != phaseRunning {
+		switch {
+		case errors.Is(err, vmstate.ErrNoRecord):
 			return
-		}
-		if phase, message := s.sendOutcome(ctx, id, rec.Migration, probe); phase != "" {
-			s.finishSend(id, phase, message)
+		case err != nil:
+			s.log.Warn("reading a migrating machine", "id", id, "error", err)
+		case rec.Migration == nil || rec.Migration.Phase != phaseRunning:
 			return
+		default:
+			if s.applySend(id, s.sendOutcome(ctx, id, rec.Migration)) {
+				return
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -201,94 +277,99 @@ func (s *Server) watchSend(ctx context.Context, id string, probe bool) {
 	}
 }
 
-// sendOutcome is the outcome of machine id's running migration m as its
-// VMM tells it, or "" while it runs. It never guesses:
-//   - SUCCEEDED on the VMM's migration-finished event, or on the VMM's
-//     clean exit after the send started: the VMM exits 0 after a finished
-//     send, and its event monitor thread may not have written the event
-//     by then. The provider never stops a VMM with SIGTERM.
-//   - CANCELLED only while the VMM runs the guest, has no migration left,
-//     and CancelMigration asked for it.
-//   - FAILED when the VMM failed or cancelled the send (or never ran it)
-//     and holds the VM, or when it is gone without having finished.
-//
-// While the VMM still migrates it is "". With probe, nothing relays the
-// stream any more (a restart), or the send's start is not known: the VMM
-// is asked to cancel, which also tells whether it migrates (409 when not).
-func (s *Server) sendOutcome(ctx context.Context, id string, m *vmstate.Migration, probe bool) (phase, message string) {
-	path := filepath.Join(s.store.Dir(id), eventsFile)
-	read := func() (last string, started bool) {
-		events, err := chapi.ReadEvents(path)
+// outcome is a source's decision: phase "" while it runs (with message
+// shown meanwhile, if any). cancellable: the guest runs on at the
+// source untouched, so a requested cancel makes it CANCELLED.
+type outcome struct {
+	phase, message string
+	cancellable    bool
+}
+
+// final is the phase to record, given whether a cancel was requested.
+func (o outcome) final(cancelRequested bool) string {
+	if o.cancellable && cancelRequested && o.phase == phaseFailed {
+		return phaseCancelled
+	}
+	return o.phase
+}
+
+// sendOutcome is the outcome of machine id's running migration m, from
+// positive evidence only; the VMM's exit is never evidence:
+//   - SUCCEEDED on complete-acked (the relay read the target's OK to
+//     Complete) or on the VMM's migration-finished.
+//   - While complete-forwarded stands without complete-acked, the target
+//     may run the guest: it stays RUNNING, and once the relay has given
+//     up (stranded, or gone), with msgUnanswered for the operator.
+//   - FAILED (or CANCELLED) only once Complete can no longer reach the
+//     target: the relay unit has ended without complete-forwarded. Then a
+//     VMM that is gone failed it; a running one is asked whether it still
+//     migrates, and its guest must run again (Running) to be FAILED. A VM
+//     that is Created or gone is never FAILED: it may have been handed
+//     over.
+func (s *Server) sendOutcome(ctx context.Context, id string, m *vmstate.Migration) outcome {
+	dir := s.store.Dir(id)
+	has := func(name string) bool {
+		_, err := os.Stat(filepath.Join(dir, name))
+		return err == nil
+	}
+	finished := func() bool {
+		events, err := chapi.ReadEvents(filepath.Join(dir, eventsFile))
 		if err != nil {
 			s.log.Warn("reading the event monitor", "id", id, "error", err)
 		}
-		return chapi.LastOf(events, m.EventsFrom, chapi.EventMigrationFinished, chapi.EventMigrationFailed, chapi.EventMigrationCancelled),
-			chapi.LastOf(events, m.EventsFrom, eventMigrationStarting) != ""
+		return chapi.LastOf(events, m.EventsFrom, chapi.EventMigrationFinished) != ""
 	}
-	last, _ := read()
-	if last == chapi.EventMigrationFinished {
-		return phaseSucceeded, ""
-	}
-	st, err := s.cfg.Launcher.Status(ctx, id)
+	// The relay's state first, then its markers: a relay that ended has
+	// written all of them.
+	relay, err := s.cfg.Launcher.Status(ctx, launcher.RelayID(id))
 	if err != nil {
-		return "", ""
+		return outcome{}
 	}
-	if st.State != launcher.Running {
-		// The VMM is gone and its file final: read it once more.
-		last, started := read()
-		switch {
-		case last == chapi.EventMigrationFinished:
-			return phaseSucceeded, ""
-		case last == "" && started && st.State == launcher.Exited && st.ExitCode == 0 && st.Signal == 0:
-			return phaseSucceeded, "the VMM exited cleanly after the send, as it does once the migration finished"
+	if has(migration.AckedFile) || finished() {
+		return outcome{phase: phaseSucceeded}
+	}
+	st, stErr := migration.ReadStatus(dir)
+	if has(migration.ForwardedFile) {
+		stranded := stErr == nil && st.Stranded
+		if relay.State == launcher.Running && !stranded {
+			return outcome{} // the answer is on its way
 		}
-		return phaseFailed, fmt.Sprintf("the VMM exited during the migration (%s)", exitString(st))
+		return outcome{message: msgUnanswered}
 	}
-	if last == "" && !probe {
-		return "", ""
+	if relay.State == launcher.Running {
+		return outcome{}
 	}
-	// Ask the VMM whether it still migrates. A cancel is harmless here: the
-	// send has ended, or nothing relays it.
+	why := "the send never started"
+	if stErr == nil && st.Message != "" {
+		why = st.Message
+	}
+	unit, err := s.cfg.Launcher.Status(ctx, id)
+	if err != nil {
+		return outcome{}
+	}
+	if unit.State != launcher.Running {
+		return outcome{phase: phaseFailed, message: fmt.Sprintf("the VMM exited during the migration (%s); Complete never reached the target", exitString(unit))}
+	}
+	// Ask the VMM whether it still migrates. A cancel is harmless here:
+	// the relay is gone, so no Complete can reach the target.
 	c := s.client(id)
 	err = c.CancelMigration(ctx)
 	if e := (*chapi.APIError)(nil); !errors.As(err, &e) || e.Status != http.StatusConflict {
-		// Still migrating (or no answer): wait for the VMM's outcome.
-		return "", ""
-	}
-	if last == "" {
-		// No migration, and no outcome yet: the event of a send that just
-		// ended may still be on its way to the file.
-		select {
-		case <-ctx.Done():
-			return "", ""
-		case <-time.After(eventGrace):
-		}
-		if last, _ = read(); last == chapi.EventMigrationFinished {
-			return phaseSucceeded, ""
-		}
+		return outcome{} // still migrating (or no answer)
 	}
 	info, err := c.Info(ctx)
-	if err != nil {
-		// No VM (a finished send, the VMM exiting) or no answer: the unit
-		// decides at the next look.
-		return "", ""
-	}
-	why := "the VMM failed the migration"
 	switch {
-	case last == chapi.EventMigrationCancelled && !m.CancelRequested:
-		why = "the VMM cancelled the migration: its relay was lost"
-	case last == chapi.EventMigrationCancelled:
-		why = msgCancelled
-	case last == "":
-		why = "the VMM is not migrating: the send never started, or its relay was lost"
+	case errors.Is(err, chapi.ErrNotCreated):
+		return outcome{message: "the VMM has no VM: " + msgUnanswered}
+	case err != nil:
+		return outcome{}
+	case info.State == chapi.StateRunning:
+		return outcome{phase: phaseFailed, message: why, cancellable: true}
+	case info.State == chapi.StateCreated:
+		return outcome{message: "the VM is Created: " + msgUnanswered}
 	}
-	if info.State != chapi.StateRunning {
-		return phaseFailed, fmt.Sprintf("%s; the VM is %s", why, info.State)
-	}
-	if m.CancelRequested {
-		return phaseCancelled, msgCancelled
-	}
-	return phaseFailed, why
+	// Paused: the VMM resumes the guest after a failed send.
+	return outcome{}
 }
 
 // exitString says how a unit ended.
@@ -303,33 +384,49 @@ func exitString(st launcher.Status) string {
 	}
 }
 
-// endUnsent ends machine id's migration that the VMM never sent: the
-// guest runs on, untouched.
-func (s *Server) endUnsent(id, message string) {
-	phase := phaseFailed
-	if s.cancelRequested(id) {
-		phase, message = phaseCancelled, msgCancelled
-	}
-	s.finishSend(id, phase, message)
-}
-
-// finishSend records a terminal phase of machine id's running migration.
-func (s *Server) finishSend(id, phase, message string) {
+// applySend records o for machine id's running migration: a terminal
+// phase, or a new message while it runs. It reports whether the
+// migration ended; false also when the record could not be saved.
+func (s *Server) applySend(id string, o outcome) bool {
 	unlock := s.lock(id)
 	defer unlock()
 	rec, err := s.store.Load(id)
-	if err != nil || rec.Migration == nil || rec.Migration.Phase != phaseRunning {
-		return
+	if errors.Is(err, vmstate.ErrNoRecord) {
+		return true
 	}
-	rec.Migration.Phase, rec.Migration.Message = phase, message
+	if err != nil {
+		return false
+	}
+	m := rec.Migration
+	if m == nil || m.Phase != phaseRunning {
+		return true
+	}
+	if o.phase == "" {
+		if o.message != "" && o.message != m.Message {
+			m.Message = o.message
+			if err := s.store.Save(rec); err != nil {
+				s.log.Error("saving a migration's message", "id", id, "error", err)
+			}
+			s.log.Error("a migration needs the operator", "id", id, "message", o.message)
+		}
+		return false
+	}
+	// CancelRequested is read here, under the lock: a cancel that came
+	// since the outcome was read counts.
+	m.Phase, m.Message = o.final(m.CancelRequested), o.message
+	if m.Phase == phaseCancelled {
+		m.Message = msgCancelled
+	}
 	if err := s.store.Save(rec); err != nil {
 		s.log.Error("saving a migration's outcome", "id", id, "error", err)
+		return false
 	}
+	return true
 }
 
-// CancelMigration asks the VMM to stop a running migration (best effort:
-// past the switchover it completes). The relay is never cut: the VMM
-// decides, and the outcome is read from it.
+// CancelMigration asks the VMM to stop a running migration, at every
+// call (best effort: past the switchover it completes). The relay is
+// never cut: the VMM decides, and the outcome is read from it.
 func (s *Server) CancelMigration(ctx context.Context, req *machinev1alpha1.CancelMigrationRequest) (*machinev1alpha1.CancelMigrationResponse, error) {
 	ref := req.GetRef()
 	if err := checkRef(ref); err != nil {
@@ -345,10 +442,12 @@ func (s *Server) CancelMigration(ctx context.Context, req *machinev1alpha1.Cance
 	if m == nil {
 		return &machinev1alpha1.CancelMigrationResponse{Migration: &machinev1alpha1.MigrationStatus{}}, nil
 	}
-	if m.Phase == phaseRunning && !m.CancelRequested {
-		m.CancelRequested = true
-		if err := s.store.Save(rec); err != nil {
-			return nil, unavailable("saving machine %s: %v", rec.Ref.ID, err)
+	if m.Phase == phaseRunning {
+		if !m.CancelRequested {
+			m.CancelRequested = true
+			if err := s.store.Save(rec); err != nil {
+				return nil, unavailable("saving machine %s: %v", rec.Ref.ID, err)
+			}
 		}
 		if err := s.client(rec.Ref.ID).CancelMigration(ctx); err != nil {
 			s.log.Info("cancel-migration", "id", rec.Ref.ID, "error", err)

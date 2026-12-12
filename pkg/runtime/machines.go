@@ -90,8 +90,9 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 	return &machinev1alpha1.CreateMachineResponse{Machine: s.observe(ctx, rec)}, nil
 }
 
-// DeleteMachine releases the holder, then kills the machine's VM and
-// removes its directory; the subject's tombstones stay. The release comes
+// DeleteMachine releases the holder, then kills the machine's VM and its
+// relay unit and removes its directory, also when its record does not
+// load; the subject's tombstones stay. The release comes
 // first, so a Delete that fails midway leaves nothing that acts under the
 // holder, and a repeated Delete finishes. Like every cleanup verb it
 // succeeds for unknown machines.
@@ -114,7 +115,10 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 	defer unlock()
 	rec, err := s.store.Load(ref.GetId())
 	if err != nil && !errors.Is(err, vmstate.ErrNoRecord) {
-		return nil, unavailable("reading machine %s: %v", ref.GetId(), err)
+		// A record that does not load is deleted all the same: its units
+		// and directory go, and the holder named by ref is released.
+		s.log.Error("deleting a machine whose record does not load", "id", ref.GetId(), "error", err)
+		rec = nil
 	}
 	subj := ref.GetMachineId()
 	if rec != nil {
@@ -131,8 +135,12 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 	if rec != nil {
 		s.withdrawReceive(rec)
 	}
-	if err := s.cfg.Launcher.Kill(ctx, ref.GetId()); err != nil {
-		return nil, unavailable("killing machine %s: %v", ref.GetId(), err)
+	// The VMM before its relay: a source relay that holds a paused VMM after
+	// Complete must not let it resume.
+	for _, unit := range []string{ref.GetId(), launcher.RelayID(ref.GetId())} {
+		if err := s.cfg.Launcher.Kill(ctx, unit); err != nil {
+			return nil, unavailable("killing machine %s: %v", ref.GetId(), err)
+		}
 	}
 	if err := s.store.Remove(ref.GetId()); err != nil {
 		return nil, unavailable("removing machine %s: %v", ref.GetId(), err)

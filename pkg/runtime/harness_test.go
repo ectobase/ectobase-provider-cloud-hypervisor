@@ -29,7 +29,31 @@ import (
 
 // TestMain runs the tests in a user and network namespace of their own, so
 // they can create the taps the machines' interfaces name.
-func TestMain(m *testing.M) { os.Exit(chtest.InUserNS(m)) }
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == relayArg {
+		// A relay unit (relayCommand): this binary is its ectobase-ch-relay.
+		os.Exit(migration.Main(os.Args[2:]))
+	}
+	os.Exit(chtest.InUserNS(m))
+}
+
+// relayArg makes the test binary the relay.
+const relayArg = "ectobase-ch-relay"
+
+// relayCommand is MigrationConfig.Relay for the tests: this binary, in
+// the tests' network namespace.
+func relayCommand(t *testing.T) []string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv, err := chtest.InOurNetwork([]string{exe, relayArg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return argv
+}
 
 func unique(prefix string) string {
 	b := make([]byte, 4)
@@ -82,20 +106,15 @@ func newHost(t *testing.T, ca *certtest.CA) *host {
 	if ca != nil {
 		name := unique("host")
 		hc := ca.Host(t, name)
-		sconf, err := migration.ServerConfig(hc.CA, hc.Cert, hc.Key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cconf, err := migration.ClientConfig(hc.CA, hc.Cert, hc.Key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ln, err := migration.Listen("127.0.0.1:0", sconf, nil)
+		ln, err := migration.Listen("127.0.0.1:0", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = ln.Close() })
-		h.cfg.Migration = &MigrationConfig{Listener: ln, Advertise: ln.Addr().String(), ClientTLS: cconf}
+		h.cfg.Migration = &MigrationConfig{
+			Listener: ln, Advertise: ln.Addr().String(),
+			CA: hc.CA, Cert: hc.Cert, Key: hc.Key, Relay: relayCommand(t),
+		}
 	}
 	h.start(t)
 	return h

@@ -69,8 +69,16 @@ VM unit. Install the relay next to the daemon, or name it with `--relay`.
   take effect. A user manager cannot lower a score below its own and leaves
   it as it is, so `--systemd-user` is for development and tests. As a
   privileged DaemonSet, mount the host's `/run/dbus/system_bus_socket`,
-  `/dev/kvm`, `/dev/net/tun` and the state directory, and use the host's
-  network namespace.
+  `/dev/kvm`, `/dev/net/tun`, the state directory and the scratch
+  directory, and use the host's network namespace. **The paths must be the
+  host's.** The units run on the host, under the host's systemd, in the
+  host's mount namespace, not the container's: the cloud-hypervisor binary
+  (`--cloud-hypervisor`, as resolved), the relay (`--relay`), the firmware
+  (`--firmware`, as resolved), `--state-dir`, `--scratch-dir` and the TLS
+  files must exist at the same paths on the host as in the container (for
+  example a hostPath mount of `/nix/store` or `/opt/ectobase` at the same
+  path). A path that exists only in the container makes every VM unit
+  fail to start.
 - **`/dev/kvm`**, readable and writable by root.
 - **cloud-hypervisor 55.** The daemon uses `vm.cancel-migration`, the serial
   socket's output buffer and `--guest-shutdown-action shutdown-vm`; v52 has
@@ -349,6 +357,16 @@ A token admits one source for one machine, once, within
 - a claim is recorded durably, so it is never admitted twice, not even
   across a restart.
 
+**Where the token is.** The endpoint carries the token
+(`ch-migrate://<host:port>/<token>`), and the endpoint is not secret to
+the control plane: it is in the target's PrepareMigration answer, the
+source's Migrate request, the source's `GetMachine` (the migration's
+`target_endpoint`), and core's MachineInstance and Machine status. Whoever
+reads those within the token's lifetime can claim it, but only with a
+certificate of the migration CA: the CA, not the token, keeps other
+parties out. Keep `--migration-token-ttl` short, and the CA's keys on the
+hosts.
+
 A repeated PrepareMigration returns the same endpoint while the receive is
 waiting or under way. It replaces a receiver only once its VMM is gone, its
 receive failed, its token expired unclaimed, or its relay is gone.
@@ -509,7 +527,9 @@ The guest restarts on a new placement from its volumes; anything only in
 memory is lost. If the source guest resumed after the send (the third
 message), both hosts may have written to the disks: check the guest's
 filesystems after the restart. The source's DeleteMachine kills the frozen
-VMM, then its relay, then thaws the unit. The target epoch is released.
+VMM (SIGKILL, then a thaw of its unit, so its processes die without running
+any more code of their own), and only then its relay. The target epoch is
+released.
 See core's recovery spec (the annotation, §3) and migration spec (§3.8).
 
 **Do not stop the hosts while a migration is stranded.** A host shutdown,

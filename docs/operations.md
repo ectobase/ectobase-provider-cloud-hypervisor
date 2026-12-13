@@ -111,8 +111,9 @@ would kill every VM on the host:
   to start.
 - **One daemon per endpoint.** It refuses to start when the `--endpoint`
   socket still answers (another daemon serves it). A socket that does not
-  answer is stale and replaced. It takes the socket before it touches a
-  unit.
+  answer is stale and replaced. It checks the socket before it touches
+  a unit, and takes it once it is up, so the socket answers as soon as it
+  exists.
 - **Units are stamped.** Every VM, relay and freezer-check unit carries
   the state directory that started it in its `Description`
   (`ectobase VM <id> @stamp=<state-dir>`). At startup the daemon kills a

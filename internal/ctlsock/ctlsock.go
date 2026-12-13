@@ -16,6 +16,24 @@ import (
 	"time"
 )
 
+// CheckFree refuses endpoint when its socket still answers: another
+// process serves it.
+func CheckFree(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "unix" || u.Host != "" || !filepath.IsAbs(u.Path) {
+		return fmt.Errorf("endpoint %q: want unix:///abs/path", endpoint)
+	}
+	return checkFree(u.Path)
+}
+
+func checkFree(path string) error {
+	if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
+		_ = c.Close()
+		return fmt.Errorf("%s is served by another process: refusing to replace it", path)
+	}
+	return nil
+}
+
 // Listen listens on the unix socket of endpoint (unix:///abs/path) with
 // mode 0600, whatever the process's umask: it binds the socket in a fresh
 // 0700 directory next to the path, sets its mode, and renames it into
@@ -27,9 +45,8 @@ func Listen(endpoint string) (net.Listener, error) {
 		return nil, fmt.Errorf("endpoint %q: want unix:///abs/path", endpoint)
 	}
 	path := u.Path
-	if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
-		_ = c.Close()
-		return nil, fmt.Errorf("%s is served by another process: refusing to replace it", path)
+	if err := checkFree(path); err != nil {
+		return nil, err
 	}
 	tmp, err := os.MkdirTemp(filepath.Dir(path), ".ctlsock-")
 	if err != nil {

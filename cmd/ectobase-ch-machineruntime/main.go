@@ -31,21 +31,17 @@ import (
 
 func main() { os.Exit(runMain(os.Args[1:])) }
 
-const usage = "usage: ectobase-ch-machineruntime --firmware=CLOUDHV.fd [--endpoint=unix:///...] [--state-dir=DIR] [--cloud-hypervisor=PATH] " +
-	"[--migration-listen=HOST:PORT --migration-advertise=HOST:PORT --migration-ca=FILE --migration-cert=FILE --migration-key=FILE [--relay=PATH] | --disable-live-migration] " +
-	"[--systemd-user] [--unit-prefix=PREFIX] [--slice=SLICE] [--log-level=info]"
-
 func runMain(args []string) int {
 	if len(args) > 0 && args[0] == "roll-forward" {
 		return rollForward(args[1:])
 	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, usage)
+		fmt.Fprint(os.Stderr, helpText())
 		return 0
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "%v\n(see --help)\n", err)
 		return 2
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: c.level}))

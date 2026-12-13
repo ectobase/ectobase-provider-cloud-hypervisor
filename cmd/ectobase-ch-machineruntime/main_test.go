@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"flag"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -187,5 +188,25 @@ func TestRollForwardCommand(t *testing.T) {
 	}
 	if code := runMain([]string{"roll-forward", "--state-dir=" + state}); code != 2 {
 		t.Fatalf("roll-forward without an id: exit %d, want 2", code)
+	}
+}
+
+// --help names every flag, with its help and default, and the
+// roll-forward subcommand.
+func TestHelp(t *testing.T) {
+	help := helpText()
+	fs, _ := newFlagSet()
+	n := 0
+	fs.VisitAll(func(f *flag.Flag) {
+		n++
+		if !strings.Contains(help, "-"+f.Name) || !strings.Contains(help, strings.SplitN(f.Usage, ".", 2)[0]) {
+			t.Errorf("--help lacks --%s (%q)", f.Name, f.Usage)
+		}
+	})
+	if n < 19 || !strings.Contains(help, "roll-forward") {
+		t.Fatalf("--help (%d flags):\n%s", n, help)
+	}
+	if code := runMain([]string{"--help"}); code != 0 {
+		t.Fatalf("--help: exit %d", code)
 	}
 }

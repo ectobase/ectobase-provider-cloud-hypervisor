@@ -43,7 +43,9 @@ type config struct {
 	cert        string
 	key         string
 	relay       []string
-	tokenTTL    time.Duration
+	// relayFlag is --relay as given.
+	relayFlag string
+	tokenTTL  time.Duration
 
 	level slog.Level
 }
@@ -58,30 +60,36 @@ func defaultRelay() string {
 	return filepath.Join(filepath.Dir(exe), relayName)
 }
 
-func parseFlags(args []string) (*config, error) {
+// newFlagSet is the daemon's flags, bound to a new config.
+func newFlagSet() (*flag.FlagSet, *config) {
 	fs := flag.NewFlagSet("ectobase-ch-machineruntime", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	c := &config{}
-	var relay string
-	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the MachineRuntime listens on; the poollet's --machine-runtime-endpoint.")
-	fs.StringVar(&c.runtime.StateDir, "state-dir", defaultStateDir, "Records and VM directories; keep it short: socket paths are limited to 107 bytes.")
+	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "The ERI socket (MachineRuntime and Identity), unix:///abs/path, mode 0600: the poollet's --machine-runtime-endpoint. A socket another daemon still serves is never replaced.")
+	fs.StringVar(&c.runtime.StateDir, "state-dir", defaultStateDir, "node.json, the records and the VM directories (vm/<id>/), locked while the daemon runs. At most 27 bytes: socket paths are limited to 107.")
 	fs.StringVar(&c.runtime.ScratchDir, "scratch-dir", "", "The machines' EmptyDisks, allocated in full. Default: <state-dir>/scratch. Best on a filesystem of its own.")
-	fs.StringVar(&c.runtime.Firmware, "firmware", "", "The VMs' firmware: OVMF-cloud-hypervisor's CLOUDHV.fd. Required.")
-	fs.StringVar(&c.runtime.CloudHypervisor, "cloud-hypervisor", "cloud-hypervisor", "The cloud-hypervisor binary (v55), looked up on PATH unless absolute.")
-	fs.DurationVar(&c.runtime.GracefulStopTimeout, "graceful-stop-timeout", runtime.DefaultGracefulStopTimeout, "How long POWER_OFF waits for the guest after the ACPI power button before it stops the VM.")
+	fs.StringVar(&c.runtime.Firmware, "firmware", "", "The VMs' firmware: OVMF-cloud-hypervisor's CLOUDHV.fd, resolved through symlinks at startup. Required.")
+	fs.StringVar(&c.runtime.CloudHypervisor, "cloud-hypervisor", "cloud-hypervisor", "The cloud-hypervisor binary (v55), looked up on PATH unless absolute, and resolved through symlinks at startup.")
+	fs.DurationVar(&c.runtime.GracefulStopTimeout, "graceful-stop-timeout", runtime.DefaultGracefulStopTimeout, "How long POWER_OFF waits for the guest after the ACPI power button before it stops the VM. Keep it below core's offline-migration stop timeout (2m).")
 	fs.Int64Var(&c.runtime.MemoryOverhead, "memory-overhead", runtime.DefaultMemoryOverhead, "Bytes added to a machine's memory for its unit's MemoryMax.")
-	fs.BoolVar(&c.systemd.User, "systemd-user", false, "Run the VMs under the calling user's systemd manager (development and tests).")
+	fs.BoolVar(&c.systemd.User, "systemd-user", false, "Run the VMs under the calling user's systemd manager instead of the system's (development and tests only).")
 	fs.StringVar(&c.systemd.Prefix, "unit-prefix", launcher.DefaultPrefix, "Prefix of the VM and relay units' names. Two providers on one manager need distinct prefixes and slices.")
-	fs.StringVar(&c.systemd.Slice, "slice", launcher.DefaultSlice, "Slice of the VM and relay units.")
+	fs.StringVar(&c.systemd.Slice, "slice", launcher.DefaultSlice, "Slice of the VM and relay units. Two providers on one manager need distinct slices.")
 	fs.BoolVar(&c.disableLive, "disable-live-migration", false, "Report no live migration, and refuse PrepareMigration and Migrate.")
-	fs.StringVar(&c.listen, "migration-listen", "", "host:port of the live-migration relay listener (the router of incoming streams).")
-	fs.StringVar(&c.advertise, "migration-advertise", "", "host:port other hosts dial for the relay: the host of PrepareMigration's endpoints. It must match this host's certificate.")
-	fs.StringVar(&c.ca, "migration-ca", "", "PEM CA of the hosts' migration certificates.")
-	fs.StringVar(&c.cert, "migration-cert", "", "PEM certificate of this host, for the relay's server and client side.")
-	fs.StringVar(&c.key, "migration-key", "", "PEM key of --migration-cert.")
-	fs.StringVar(&relay, "relay", defaultRelay(), "The ectobase-ch-relay binary, an absolute path, run in a unit of its own per migration. Default: next to this binary.")
+	fs.StringVar(&c.listen, "migration-listen", "", "host:port of the live-migration router: the one port incoming migrations use. Required unless --disable-live-migration.")
+	fs.StringVar(&c.advertise, "migration-advertise", "", "host:port other hosts dial for the router: the host of PrepareMigration's endpoints. It must be in this host's certificate. Required unless --disable-live-migration.")
+	fs.StringVar(&c.ca, "migration-ca", "", "PEM CA of the hosts' migration certificates. Required unless --disable-live-migration.")
+	fs.StringVar(&c.cert, "migration-cert", "", "PEM certificate of this host, for TLS server and client use. Required unless --disable-live-migration.")
+	fs.StringVar(&c.key, "migration-key", "", "PEM key of --migration-cert. Required unless --disable-live-migration.")
+	fs.StringVar(&c.relayFlag, "relay", defaultRelay(), "The ectobase-ch-relay binary, an absolute path, run in a unit of its own per migration. Default: next to this binary.")
 	fs.DurationVar(&c.tokenTTL, "migration-token-ttl", runtime.DefaultTokenTTL, "How long a prepared target admits its source.")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
+	return fs, c
+}
+
+func parseFlags(args []string) (*config, error) {
+	fs, c := newFlagSet()
+	relay := &c.relayFlag
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -115,12 +123,38 @@ func parseFlags(args []string) (*config, error) {
 			return nil, fmt.Errorf("%s is required unless --disable-live-migration", f.name)
 		}
 	}
-	if !filepath.IsAbs(relay) {
-		return nil, fmt.Errorf("--relay %q must be an absolute path", relay)
+	if !filepath.IsAbs(*relay) {
+		return nil, fmt.Errorf("--relay %q must be an absolute path", *relay)
 	}
-	if _, err := exec.LookPath(relay); err != nil {
+	if _, err := exec.LookPath(*relay); err != nil {
 		return nil, fmt.Errorf("--relay: %w", err)
 	}
-	c.relay = []string{relay}
+	c.relay = []string{*relay}
 	return c, nil
+}
+
+const helpHeader = `usage: ectobase-ch-machineruntime --firmware=CLOUDHV.fd [flags]
+       ectobase-ch-machineruntime roll-forward [--state-dir=DIR] ID
+
+The cloud-hypervisor MachineRuntime of one host: an ERI server on a unix
+socket for core's poollet. Each VM, and each live migration's relay half
+(ectobase-ch-relay), runs in a systemd unit of its own and outlives a
+restart of this daemon, which re-adopts them. Live migration needs
+--migration-listen, --migration-advertise, --migration-ca, --migration-cert
+and --migration-key, or is turned off with --disable-live-migration.
+
+roll-forward resolves a live migration stuck after Complete whose target
+received the guest; see "roll-forward --help" and docs/operations.md.
+
+Flags:
+`
+
+// helpText is --help: the usage, and every flag with its help and default.
+func helpText() string {
+	var b strings.Builder
+	b.WriteString(helpHeader)
+	fs, _ := newFlagSet()
+	fs.SetOutput(&b)
+	fs.PrintDefaults()
+	return b.String()
 }

@@ -18,7 +18,7 @@ Run one per host, next to core's poollet: the poollet's
 | `--scratch-dir` | `<state-dir>/scratch` | the machines' `EmptyDisk`s, allocated in full; best on a filesystem of its own (see *Scratch disks*) |
 | `--firmware` | (required) | OVMF-cloud-hypervisor's `CLOUDHV.fd`; resolved through symlinks at startup, and each VM's `firmware.fd` links to the result |
 | `--cloud-hypervisor` | `cloud-hypervisor` on `PATH` | the v55 binary; resolved through symlinks at startup, and the VM units run the result |
-| `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM (`vm.shutdown`) after this |
+| `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM (`vm.shutdown`) after this. Keep it well below core's offline-migration stop timeout (`--offline-stop-timeout` of the controller manager, 2 min by default): past that, core fences the source anyway, while its guest may still be shutting down |
 | `--memory-overhead` | `67108864` (64 MiB) | bytes added to a machine's memory for its unit's `MemoryMax` |
 | `--systemd-user` | false | use the calling user's manager (development and tests only) |
 | `--unit-prefix` | `ectobase-vm-` | the VM and relay units' names |
@@ -31,6 +31,9 @@ Run one per host, next to core's poollet: the poollet's
 | `--migration-token-ttl` | `10m` | how long a prepared target admits its source |
 | `--disable-live-migration` | false | report no live migration and refuse PrepareMigration and Migrate; the `--migration-*` flags and `--relay` are then not needed |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
+
+`--help` prints every flag with its help and default. The `roll-forward`
+subcommand is described in *A migration stuck RUNNING after Complete*.
 
 ## ectobase-ch-relay
 

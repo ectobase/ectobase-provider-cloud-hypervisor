@@ -43,7 +43,12 @@ const msgCancelled = "cancelled by CancelMigration"
 // forwarded and never answered.
 const msgUnanswered = "Complete was forwarded to the target and its answer never came back: " +
 	"the target may run the guest; the source VMM is frozen; " +
-	"resolve it with compute.ectobase.dev/recover"
+	"resolve it: " + resolveForwarded
+
+// resolveForwarded says how an operator resolves a migration whose Complete
+// was forwarded (docs/operations.md).
+const resolveForwarded = "if the target has migration-receive-finished, roll it forward (ectobase-ch-machineruntime roll-forward); " +
+	"otherwise kill the target VMM, then resolve it with compute.ectobase.dev/recover"
 
 // relayWait bounds the wait for a relay's socket.
 var relayWait = 10 * time.Second
@@ -452,7 +457,7 @@ func (s *Server) unanswered(ctx context.Context, id, dir string, relay, unit lau
 			"both hosts may have run it; the source VMM is frozen now; resolve it with compute.ectobase.dev/recover"}
 	case unit.State != launcher.Running:
 		return outcome{message: "Complete was forwarded to the target and its answer never came back; the source VMM is gone (" +
-			exitString(unit) + "): the target may run the guest; resolve it with compute.ectobase.dev/recover"}
+			exitString(unit) + "): the target may run the guest; resolve it: " + resolveForwarded}
 	}
 	return outcome{message: msgUnanswered}
 }

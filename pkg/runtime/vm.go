@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/ectobase/ectobase/eri/eristatus"
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 
@@ -62,8 +63,9 @@ func (s *Server) scratchDir(id string) string { return filepath.Join(s.cfg.Scrat
 // machine's directory. It is allocated under a temporary name and renamed
 // into place, so a crash leaves no short disk behind. A disk of another
 // size is CONFLICT before it gets here. A disk that does not fit is
-// RESOURCE_EXHAUSTED, and a scratch filesystem without fallocate
-// FAILED_PRECONDITION; both leave nothing behind.
+// INSUFFICIENT_CAPACITY, and a scratch filesystem without fallocate
+// FAILED_PRECONDITION; both leave nothing behind, not even an empty
+// scratch directory of the machine.
 //
 // An earlier version kept the disk as a sparse file in the machine's
 // directory: such a disk is kept where it is.
@@ -79,10 +81,36 @@ func (s *Server) prepareEmptyDisk(id string, v *machinev1alpha1.Volume) error {
 	path := filepath.Join(sdir, name)
 	if fi, err := os.Stat(path); err != nil || fi.Size() != size {
 		if err := allocate(path, size); err != nil {
+			_ = os.Remove(sdir) // only when empty
 			return err
 		}
 	}
 	return link(dir, name, path)
+}
+
+// scratchFits is INSUFFICIENT_CAPACITY when the scratch filesystem has
+// less room than spec's EmptyDisks take together. CreateMachine asks it
+// of a new machine before it acquires or writes anything, so the
+// poollet, finding no machine, rejects the copy to another host. It reads
+// the room now: Creates of two machines may both pass it, and the later
+// allocation of one then fail (allocate, which CreateMachine answers as a
+// plain RESOURCE_EXHAUSTED once the machine exists).
+func (s *Server) scratchFits(spec *machinev1alpha1.MachineSpec) error {
+	var need int64
+	for _, v := range spec.GetVolumes() {
+		need += v.GetDevice().GetEmptyDisk().GetSizeBytes()
+	}
+	if need == 0 {
+		return nil
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs(s.cfg.ScratchDir, &st); err != nil {
+		return unavailable("the scratch directory %s: %v", s.cfg.ScratchDir, err)
+	}
+	if free := int64(st.Bavail) * st.Bsize; need > free {
+		return eristatus.InsufficientCapacity("the machine's empty disks, %d bytes, do not fit in the scratch directory %s, which has %d bytes free", need, s.cfg.ScratchDir, free)
+	}
+	return nil
 }
 
 // allocate makes path a file of size bytes, all of them allocated.
@@ -100,7 +128,7 @@ func allocate(path string, size int64) error {
 		_ = os.Remove(tmp)
 		switch {
 		case errors.Is(err, unix.ENOSPC), errors.Is(err, unix.EDQUOT), errors.Is(err, unix.EFBIG):
-			return status.Errorf(codes.ResourceExhausted, "an empty disk of %d bytes does not fit in the scratch directory %s: %v", size, filepath.Dir(filepath.Dir(path)), err)
+			return eristatus.InsufficientCapacity("an empty disk of %d bytes does not fit in the scratch directory %s: %v", size, filepath.Dir(filepath.Dir(path)), err)
 		case errors.Is(err, unix.EOPNOTSUPP):
 			return status.Errorf(codes.FailedPrecondition, "the scratch directory %s is on a filesystem without fallocate: %v", filepath.Dir(filepath.Dir(path)), err)
 		}

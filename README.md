@@ -44,7 +44,14 @@ Operating it: [docs/operations.md](docs/operations.md).
   name. It never restarts a VM: a machine whose VMM is gone is reported
   `TERMINATED`, also after a host reboot, and `POWER_ON` answers
   `FAILED_PRECONDITION` for it ([operations](docs/operations.md#a-machine-whose-vmm-is-gone)).
-  What core does with a `TERMINATED` machine is being decided in core.
+  Core recovers a `TERMINATED` machine per its recovery policy, at a new
+  epoch (a Fence of reason `Terminated`); the poollet no longer asks to
+  power it on.
+- **Capacity.** A new machine whose `EmptyDisk`s do not fit the scratch
+  directory, or an `EmptyDisk` attached that does not, is
+  `RESOURCE_EXHAUSTED`/`INSUFFICIENT_CAPACITY`, and leaves nothing
+  behind, so the poollet places the machine elsewhere
+  ([operations](docs/operations.md#scratch-disks)).
 - **A directory per VM.** `<state-dir>/vm/<id>/` is the VMM's working
   directory. It holds:
   - `state.json`, the record;

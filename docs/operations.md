@@ -274,9 +274,22 @@ An `EmptyDisk` is a file in `<scratch-dir>/<id>/`, linked from the VM's
 directory. The daemon allocates all of its blocks when it creates it
 (`fallocate`), so a guest never finds the host's disk full halfway
 through a write:
-- A disk that does not fit is refused: CreateMachine or AttachVolume
-  answers `RESOURCE_EXHAUSTED`, and nothing is left behind. The poollet
-  retries it as transient.
+- A disk that does not fit is refused with `RESOURCE_EXHAUSTED` and the
+  ERI reason `INSUFFICIENT_CAPACITY`, and nothing is left behind:
+  - **CreateMachine** checks a new machine's `EmptyDisk`s, all together,
+    against the scratch filesystem's free space before it acquires or
+    writes anything: no record, no directory, no unit, no holder. The
+    poollet, finding no machine, rejects the copy, and the host scheduler
+    places it on another host.
+  - **AttachVolume** leaves no disk and no link, and the machine keeps
+    its volumes. The poollet reports it on the instance and retries.
+  - A **repeated CreateMachine** of a machine the host has never answers
+    `INSUFFICIENT_CAPACITY`. Its disk, when allocated (a Create that a
+    crash interrupted), or one that two Creates both counted on, is a
+    plain `RESOURCE_EXHAUSTED`, which the poollet retries as transient.
+- Memory is not checked: the guest's memory is a shared mapping the
+  kernel fills as the guest touches it, and the unit's `MemoryMax` is a
+  limit, not a reservation.
 - A scratch filesystem without `fallocate` (`EOPNOTSUPP`) is
   `FAILED_PRECONDITION`.
 
@@ -339,7 +352,8 @@ a kill, the OOM killer, or a host reboot, however quick. The provider
 never starts its VM again, not at startup and not on request:
 - `UpdatePower(POWER_ON)` answers `FAILED_PRECONDITION` ("machine <id> is
   TERMINATED: its VMM ended (…), and the provider never starts a VM again;
-  delete it and create it anew"). The poollet retries it as transient.
+  delete it and create it anew"). The poollet no longer asks for it: it
+  skips the power correction of a `TERMINATED` machine.
 - `POWER_OFF` and a repeated `CreateMachine` succeed and change nothing.
 - `DeleteMachine` removes it; a new holder (a new id, at a new epoch) gets
   a new VM.
@@ -347,12 +361,16 @@ never starts its VM again, not at startup and not on request:
 A source that migrated away is `TERMINATED` as well, and `POWER_ON` is
 `FAILED_PRECONDITION` for it too.
 
-**Core.** How core reacts to a `TERMINATED` machine (recreating it at a
-new epoch, or leaving it to the operator) is being decided in core, not
-here. Until then, a host that rebooted leaves its machines `TERMINATED`,
-and the poollet's power correction keeps failing for them: a transient
-error, which it retries with backoff and does not write to the instance's
-conditions.
+**Core.** Core recovers a `TERMINATED` machine per its recovery policy.
+The poollet reports a machine that stays `TERMINATED` past its grace
+(`--terminated-grace`, default 30 s), outside a migration, as a recovery
+request. Core treats it like a lost host, with the Fence reason
+`Terminated` and no host addresses: `FenceAndRecover` fences the epoch
+and advances the Machine to a new epoch, which gets a new VM (maybe on
+the same host), with a backoff for a VM that keeps crashing; `Wait`
+fences and holds; `Manual` waits for the operator. The poollet then
+deletes the old epoch's machine. See core's terminated-recovery spec
+(§1).
 
 ## Live migration
 
@@ -556,9 +574,12 @@ DeleteMachine of the source kills it. Writing `complete-acked` by hand
 **Otherwise: recover, after the target VMM is dead.** The target has
 `migration-receive-failed`, or nothing, or the source guest resumed (the
 third message), or the target host cannot be reached. Recovery does not
-stop the target's VMM: core fences the source's epoch at the storage, not
-the burned target's, and a target VMM that still runs keeps writing to
-the disks while the recovered machine writes to them too. So:
+stop the target's VMM. Core's recovery fences, with the source's epoch,
+every burned epoch above it whose grants are still there, the target's
+included, so the storage refuses a target VMM that still runs (core's
+terminated-recovery spec, §2). The steps below stay, as defence in depth:
+they do not depend on the storage provider's fence, nor on the target's
+grants still being listed. So:
 
 1. **Make sure the target VMM is dead first.** On the target host, kill
    its unit:
@@ -571,7 +592,8 @@ the disks while the recovered machine writes to them too. So:
    `<N>` is the Machine's `status.epoch` (the source's epoch). Core's
    recovery then:
    - ends the migration;
-   - fences epoch N, whose grants are the source's;
+   - fences epoch N, whose grants are the source's, and the burned
+     target epochs above it;
    - advances the Machine to a new epoch, skipping the burned target epoch.
 
 The guest restarts on a new placement from its volumes; anything only in

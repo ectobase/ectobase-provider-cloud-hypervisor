@@ -27,6 +27,10 @@
           name = "spike-krbd";
           testScript = builtins.readFile ./nix/vmtest/spike-krbd.py;
         };
+        checks.vm-e2e = vmtest.mkTest {
+          name = "e2e";
+          testScript = builtins.readFile ./nix/vmtest/e2e.py;
+        };
 
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [

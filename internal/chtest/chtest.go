@@ -10,6 +10,8 @@ package chtest
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	sd "github.com/coreos/go-systemd/v22/dbus"
 	"golang.org/x/sys/unix"
 )
 
@@ -101,6 +104,45 @@ func RequireSystemd(t testing.TB) {
 	if _, err := os.Stat(filepath.Join(dir, "bus")); err != nil {
 		missing(t, "no user bus: %v", err)
 	}
+}
+
+// UserSlice is a slice of the user's manager for the test's units, stopped
+// (with whatever still runs in it) when the test ends. systemd keeps a
+// slice active after its last unit, and every parent slice its name
+// implies ("a-b.slice" is in "a.slice"): the name has no "-", so the slice
+// is top-level and none is left over. Stopping a shared parent such as
+// ectobase.slice instead would stop the units of tests running at the same
+// time.
+func UserSlice(t testing.TB) string {
+	t.Helper()
+	RequireSystemd(t)
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	slice := "ectobasetest" + hex.EncodeToString(b) + ".slice"
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		conn, err := sd.NewUserConnectionContext(ctx)
+		if err != nil {
+			t.Logf("cleanup: connecting to systemd: %v", err)
+			return
+		}
+		defer conn.Close()
+		done := make(chan string, 1)
+		if _, err := conn.StopUnitContext(ctx, slice, "replace", done); err != nil {
+			t.Logf("cleanup: stopping %s: %v", slice, err)
+			return
+		}
+		select {
+		case r := <-done:
+			if r != "done" {
+				t.Logf("cleanup: stopping %s: %s", slice, r)
+			}
+		case <-ctx.Done():
+			t.Logf("cleanup: stopping %s: %v", slice, ctx.Err())
+		}
+	})
+	return slice
 }
 
 // ShortDir is a fresh directory under /tmp, short enough for unix socket

@@ -97,7 +97,7 @@ func TestRun(t *testing.T) {
 	c, err := parseFlags([]string{
 		"--endpoint=" + endpoint, "--state-dir=" + filepath.Join(dir, "state"),
 		"--firmware=" + env.Firmware, "--cloud-hypervisor=" + env.CloudHypervisor,
-		"--systemd-user", "--unit-prefix=ectobase-cmdtest-" + tag + "-", "--slice=ectobase-cmdtest-" + tag + ".slice",
+		"--systemd-user", "--unit-prefix=ectobase-cmdtest-" + tag + "-", "--slice=" + chtest.UserSlice(t),
 		"--migration-listen=127.0.0.1:0", "--migration-advertise=127.0.0.1:1",
 		"--migration-ca=" + h.CA, "--migration-cert=" + h.Cert, "--migration-key=" + h.Key,
 		"--relay=" + fakeRelay(t, dir),

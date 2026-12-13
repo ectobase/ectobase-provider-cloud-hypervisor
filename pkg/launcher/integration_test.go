@@ -23,7 +23,7 @@ func userSystemd(t *testing.T) *launcher.Systemd {
 	chtest.RequireSystemd(t)
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
-	s, err := launcher.NewSystemd(t.Context(), launcher.SystemdOptions{User: true, Prefix: "ectobase-test-" + hex.EncodeToString(b) + "-", StopTimeout: 2 * time.Second})
+	s, err := launcher.NewSystemd(t.Context(), launcher.SystemdOptions{User: true, Prefix: "ectobase-test-" + hex.EncodeToString(b) + "-", Slice: chtest.UserSlice(t), StopTimeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

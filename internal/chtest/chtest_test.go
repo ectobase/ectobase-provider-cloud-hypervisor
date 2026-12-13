@@ -4,11 +4,15 @@
 package chtest
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	sd "github.com/coreos/go-systemd/v22/dbus"
+	godbus "github.com/godbus/dbus/v5"
 )
 
 // fakeUnshare puts an unshare(1) that exits with code on a PATH of its own.
@@ -97,5 +101,44 @@ func TestRequireWithoutNamespace(t *testing.T) {
 	r = run(func(tb testing.TB) { Require(tb) })
 	if !strings.Contains(r.failed, "no user and network namespace") || r.skipped != "" {
 		t.Errorf("under %s: skipped %q, failed %q", EnvRequire, r.skipped, r.failed)
+	}
+}
+
+// A test's slice is a top-level one of its own (no ectobase.slice above
+// it, which tests running at the same time share), and it is stopped with
+// the test, together with whatever still runs in it.
+func TestUserSlice(t *testing.T) {
+	RequireSystemd(t)
+	ctx := context.Background()
+	conn, err := sd.NewUserConnectionContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var slice string
+	t.Run("in it", func(t *testing.T) {
+		slice = UserSlice(t)
+		if strings.Contains(strings.TrimSuffix(slice, ".slice"), "-") || !strings.HasPrefix(slice, "ectobase") {
+			t.Fatalf("UserSlice = %q, want a top-level ectobase… slice", slice)
+		}
+		done := make(chan string, 1)
+		props := []sd.Property{
+			sd.PropExecStart([]string{"/bin/sh", "-c", "exec sleep 600"}, false),
+			sd.PropSlice(slice),
+		}
+		if _, err := conn.StartTransientUnitContext(ctx, strings.TrimSuffix(slice, ".slice")+"-sleep.service", "fail", props, done); err != nil {
+			t.Fatal(err)
+		}
+		if r := <-done; r != "done" {
+			t.Fatalf("starting a unit in %s: %s", slice, r)
+		}
+		p, err := conn.GetUnitTypePropertyContext(ctx, slice, "Slice", "Slice")
+		if err != nil || p.Value != godbus.MakeVariant("-.slice") {
+			t.Fatalf("%s is in %v, %v; want -.slice", slice, p, err)
+		}
+	})
+	p, err := conn.GetUnitPropertyContext(ctx, slice, "ActiveState")
+	if err != nil || p.Value != godbus.MakeVariant("inactive") {
+		t.Fatalf("%s after the test: %v, %v; want inactive", slice, p, err)
 	}
 }

@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	sd "github.com/coreos/go-systemd/v22/dbus"
 	"google.golang.org/grpc"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -81,7 +80,7 @@ func newHost(t *testing.T, ca *certtest.CA) *host {
 	// Hosts on one manager are distinct: a prefix and a slice of their own
 	// (Decision 39), so none lists, stops or kills another's units.
 	prefix := unique("ectobase-test") + "-"
-	slice := unique("ectobase") + ".slice"
+	slice := chtest.UserSlice(t)
 	l, err := launcher.NewSystemd(t.Context(), launcher.SystemdOptions{User: true, Prefix: prefix, Slice: slice, StopTimeout: 3 * time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +98,6 @@ func newHost(t *testing.T, ca *certtest.CA) *host {
 			}
 		}
 		l.Close()
-		stopSlice(t, slice)
 	})
 	h := &host{env: env, cfg: Config{
 		StateDir:            chtest.ShortDir(t, "ch-"),
@@ -163,27 +161,6 @@ func spec(ignition string, vols ...*machinev1alpha1.Volume) *machinev1alpha1.Mac
 func blockVolume(name, path string) *machinev1alpha1.Volume {
 	return &machinev1alpha1.Volume{Name: name, Bus: "virtio", Device: &corev1alpha1.VolumeDevice{
 		Kind: &corev1alpha1.VolumeDevice_BlockPath{BlockPath: path}}}
-}
-
-// stopSlice stops a host's slice, which systemd made for its first unit
-// and keeps after the last one.
-func stopSlice(t *testing.T, slice string) {
-	t.Helper()
-	ctx := context.Background()
-	conn, err := sd.NewUserConnectionContext(ctx)
-	if err != nil {
-		t.Logf("cleanup: connecting to systemd: %v", err)
-		return
-	}
-	defer conn.Close()
-	done := make(chan string, 1)
-	if _, err := conn.StopUnitContext(ctx, slice, "replace", done); err != nil {
-		t.Logf("cleanup: stopping %s: %v", slice, err)
-		return
-	}
-	if r := <-done; r != "done" {
-		t.Logf("cleanup: stopping %s: %s", slice, r)
-	}
 }
 
 // tapInterface is an interface on a new tap.

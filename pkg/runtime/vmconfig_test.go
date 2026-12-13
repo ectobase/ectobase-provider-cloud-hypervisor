@@ -39,11 +39,11 @@ func TestVMConfig(t *testing.T) {
 			{Name: "scratch", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_EmptyDisk{EmptyDisk: &corev1alpha1.EmptyDisk{SizeBytes: 1 << 30}}}},
 		},
 	}
-	got, err := json.Marshal(vmConfig("/fw/CLOUDHV.fd", s))
+	got, err := json.Marshal(vmConfig(s))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"cpus":{"boot_vcpus":2,"max_vcpus":2},"memory":{"size":536870912,"shared":true},"payload":{"firmware":"/fw/CLOUDHV.fd"},` +
+	want := `{"cpus":{"boot_vcpus":2,"max_vcpus":2},"memory":{"size":536870912,"shared":true},"payload":{"firmware":"firmware.fd"},` +
 		`"disks":[{"id":"vol-root","vhost_user":true,"vhost_socket":"vol-root.sock"},` +
 		`{"id":"vol-data","path":"vol-data.blk","readonly":true,"direct":true,"image_type":"Raw"},` +
 		`{"id":"vol-scratch","path":"vol-scratch.img","image_type":"Raw"},` +

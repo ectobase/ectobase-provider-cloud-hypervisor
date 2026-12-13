@@ -62,12 +62,15 @@ func prepareVolume(dir string, v *machinev1alpha1.Volume) error {
 	}
 }
 
-// prepareDir makes the machine's directory: its config disk (once: the
-// build is deterministic) and its devices' files.
+// prepareDir makes the machine's directory: its firmware link, its config
+// disk (once: the build is deterministic) and its devices' files.
 func (s *Server) prepareDir(ctx context.Context, rec *vmstate.Record, spec *machinev1alpha1.MachineSpec) error {
 	dir := s.store.Dir(rec.Ref.ID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	if err := link(dir, firmwareFile, s.cfg.Firmware); err != nil {
+		return fmt.Errorf("the firmware: %w", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, configImage)); errors.Is(err, os.ErrNotExist) {
 		meta := configdisk.Meta{InstanceID: rec.Ref.MachineID, Hostname: rec.Ref.MachineID}
@@ -183,7 +186,7 @@ func (s *Server) realize(ctx context.Context, rec *vmstate.Record) error {
 	c := s.client(id)
 	info, err := c.Info(ctx)
 	if errors.Is(err, chapi.ErrNotCreated) {
-		if err := c.Create(ctx, vmConfig(s.cfg.Firmware, spec)); err != nil {
+		if err := c.Create(ctx, vmConfig(spec)); err != nil {
 			return unavailable("creating machine %s: %v", id, err)
 		}
 		info, err = c.Info(ctx)

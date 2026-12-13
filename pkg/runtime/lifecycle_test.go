@@ -284,7 +284,7 @@ func TestCreateResumesAfterACrash(t *testing.T) {
 			if err := h.srv.startUnit(t.Context(), rec.Ref.ID, s); err != nil {
 				t.Fatal(err)
 			}
-			if err := h.srv.client(rec.Ref.ID).Create(t.Context(), vmConfig(h.cfg.Firmware, s)); err != nil {
+			if err := h.srv.client(rec.Ref.ID).Create(t.Context(), vmConfig(s)); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -296,7 +296,7 @@ func TestCreateResumesAfterACrash(t *testing.T) {
 				t.Fatal(err)
 			}
 			c := h.srv.client(rec.Ref.ID)
-			if err := c.Create(t.Context(), vmConfig(h.cfg.Firmware, s)); err != nil {
+			if err := c.Create(t.Context(), vmConfig(s)); err != nil {
 				t.Fatal(err)
 			}
 			if err := h.srv.addNet(t.Context(), c, s.GetInterfaces()[0]); err != nil {
@@ -554,4 +554,52 @@ func TestRestartSkipsACorruptRecord(t *testing.T) {
 	if _, err := h.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: bad.Id}); status.Code(err) != codes.Unavailable {
 		t.Fatalf("GetMachine of the corrupt record: %v, want Unavailable", err)
 	}
+}
+
+// copyFile copies src to dst.
+func copyFile(t *testing.T, src, dst string) {
+	t.Helper()
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTheFirmwareMoves: the VM config names the firmware through the
+// machine's own link, which a restarted server points at its --firmware.
+// The firmware the VM booted from may go (a new store path, the old one
+// collected): the guest reboots from the new one.
+func TestTheFirmwareMoves(t *testing.T) {
+	h := newHost(t, nil)
+	old := filepath.Join(chtest.ShortDir(t, "fw-"), "CLOUDHV.fd")
+	copyFile(t, h.env.Firmware, old)
+	h.cfg.Firmware = old
+	h.restart(t)
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec("", guestVolume(t)))
+	con := h.serial(t, r.Id)
+	con.WaitFor(t, "ECTOBASE-GUEST-UP", 60*time.Second)
+	info, err := h.srv.client(r.Id).Info(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fw := info.Config.Payload.Firmware; filepath.IsAbs(fw) {
+		t.Fatalf("the VM config names the firmware %q, an absolute path", fw)
+	}
+
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.Firmware = filepath.Join(chtest.ShortDir(t, "fw-"), "CLOUDHV.fd")
+	copyFile(t, h.env.Firmware, h.cfg.Firmware)
+	h.restart(t)
+	guestHas(t, con, "echo up-$((1+1))", "up-2")
+	con.Send(t, "reboot -f")
+	con.WaitFor(t, "reboot: Restarting system", 30*time.Second)
+	// The VMM reboots the VM: the firmware again, a new serial buffer.
+	h.serial(t, r.Id).WaitFor(t, "ECTOBASE-GUEST-UP", 60*time.Second)
+	h.wait(t, r.Id, "RUNNING after the reboot", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 }

@@ -447,6 +447,11 @@ func (s *Server) adopt(ctx context.Context) error {
 			s.log.Error("skipping a machine whose spec does not load", "id", id, "error", err)
 			continue
 		}
+		// The VMM reads the firmware at every reboot: through the link, from
+		// this server's --firmware, which may have moved since.
+		if err := link(s.store.Dir(id), firmwareFile, s.cfg.Firmware); err != nil {
+			s.log.Error("linking the firmware", "id", id, "error", err)
+		}
 		if rec.Created && rec.Mode == subject.Active && spec.GetPower() == machinev1alpha1.Power_POWER_OFF {
 			// The stop goes on towards the deadline its first POWER_OFF set.
 			deadline := rec.StopDeadline

@@ -44,6 +44,9 @@ const (
 	migrateSocket = "migrate.sock"
 	relaySocket   = "relay.sock"
 	configDiskID  = "config"
+	// firmwareFile links to the host's firmware: the VMM reads it at every
+	// boot and reboot, and a migration target's points at its own.
+	firmwareFile = "firmware.fd"
 )
 
 // maxSocketPath is the longest unix socket path (sun_path).
@@ -226,15 +229,16 @@ func orderedVolumes(vols []*machinev1alpha1.Volume) []*machinev1alpha1.Volume {
 	return out
 }
 
-// vmConfig is the VM's vm.create config: firmware, vCPUs, shared memory,
-// the volumes and then the config disk, the serial port on a socket. Nets
-// are added after vm.create, with their tap descriptors.
-func vmConfig(firmware string, spec *machinev1alpha1.MachineSpec) *chapi.VmConfig {
+// vmConfig is the VM's vm.create config: the firmware (by its link in the
+// machine's directory), vCPUs, shared memory, the volumes and then the
+// config disk, the serial port on a socket. Nets are added after
+// vm.create, with their tap descriptors.
+func vmConfig(spec *machinev1alpha1.MachineSpec) *chapi.VmConfig {
 	cpus := int(max((spec.GetResources().GetCpuMillis()+999)/1000, 1))
 	cfg := &chapi.VmConfig{
 		Cpus:    &chapi.CpusConfig{BootVcpus: cpus, MaxVcpus: cpus},
 		Memory:  &chapi.MemoryConfig{Size: spec.GetResources().GetMemoryBytes(), Shared: true},
-		Payload: chapi.PayloadConfig{Firmware: firmware},
+		Payload: chapi.PayloadConfig{Firmware: firmwareFile},
 		Serial:  &chapi.ConsoleConfig{Mode: "Socket", Socket: serialSocket},
 		Console: &chapi.ConsoleConfig{Mode: "Off"},
 	}

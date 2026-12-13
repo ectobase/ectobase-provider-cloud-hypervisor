@@ -112,13 +112,20 @@ func RequireSystemd(t testing.TB) {
 // implies ("a-b.slice" is in "a.slice"): the name has no "-", so the slice
 // is top-level and none is left over. Stopping a shared parent such as
 // ectobase.slice instead would stop the units of tests running at the same
-// time.
+// time. The name carries the test process's pid: the first UserSlice of a
+// run stops the slices of runs whose process is gone (ReapStaleSlices),
+// which a timeout killed before their cleanups ran.
 func UserSlice(t testing.TB) string {
 	t.Helper()
 	RequireSystemd(t)
-	b := make([]byte, 4)
-	_, _ = rand.Read(b)
-	slice := "ectobasetest" + hex.EncodeToString(b) + ".slice"
+	reapOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := ReapStaleSlices(ctx); err != nil {
+			t.Logf("reaping the slices of earlier runs: %v", err)
+		}
+	})
+	slice := sliceName(os.Getpid())
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -346,4 +353,69 @@ func InOurNetwork(argv []string) ([]string, error) {
 		return nil, err
 	}
 	return append([]string{nsenter, "-t", strconv.Itoa(os.Getpid()), "-U", "-n", "--preserve-credentials"}, argv...), nil
+}
+
+// slicePrefix starts the name of every test slice (UserSlice).
+const slicePrefix = "ectobasetest"
+
+var reapOnce sync.Once
+
+// sliceName is a new test slice's name for the test process pid:
+// ectobasetest<pid>x<random hex>.slice.
+func sliceName(pid int) string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%s%dx%s.slice", slicePrefix, pid, hex.EncodeToString(b))
+}
+
+// slicePid is the test process pid a slice's name carries, or 0 (a name of
+// an earlier format).
+func slicePid(slice string) int {
+	rest, ok := strings.CutPrefix(strings.TrimSuffix(slice, ".slice"), slicePrefix)
+	if !ok {
+		return 0
+	}
+	digits, _, ok := strings.Cut(rest, "x")
+	if !ok {
+		return 0
+	}
+	pid, err := strconv.Atoi(digits)
+	if err != nil {
+		return 0
+	}
+	return pid
+}
+
+// ReapStaleSlices stops the test slices of the user's manager whose test
+// process is gone, with their units: what runs killed by their timeout
+// left. A slice of a run still going (its process lives) is left, and so
+// is one of an earlier name format, whose process is unknown.
+func ReapStaleSlices(ctx context.Context) error {
+	conn, err := sd.NewUserConnectionContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	units, err := conn.ListUnitsByPatternsContext(ctx, nil, []string{slicePrefix + "*.slice"})
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, u := range units {
+		pid := slicePid(u.Name)
+		if pid == 0 || unix.Kill(pid, 0) == nil || !errors.Is(unix.Kill(pid, 0), unix.ESRCH) {
+			continue
+		}
+		done := make(chan string, 1)
+		if _, err := conn.StopUnitContext(ctx, u.Name, "replace", done); err != nil {
+			errs = append(errs, fmt.Errorf("stopping %s: %w", u.Name, err))
+			continue
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return errors.Join(errs...)
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -140,5 +141,46 @@ func TestUserSlice(t *testing.T) {
 	p, err := conn.GetUnitPropertyContext(ctx, slice, "ActiveState")
 	if err != nil || p.Value != godbus.MakeVariant("inactive") {
 		t.Fatalf("%s after the test: %v, %v; want inactive", slice, p, err)
+	}
+}
+
+// A slice that a test run killed by its timeout left behind (its process
+// is gone) is stopped by the next run; a live run's is left.
+func TestReapStaleSlices(t *testing.T) {
+	RequireSystemd(t)
+	ctx := context.Background()
+	conn, err := sd.NewUserConnectionContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	gone := exec.Command("true")
+	if err := gone.Run(); err != nil {
+		t.Fatal(err)
+	}
+	stale := sliceName(gone.Process.Pid)
+	live := UserSlice(t)
+	for _, slice := range []string{stale, live} {
+		done := make(chan string, 1)
+		props := []sd.Property{sd.PropExecStart([]string{"/bin/sh", "-c", "exec sleep 600"}, false), sd.PropSlice(slice)}
+		if _, err := conn.StartTransientUnitContext(ctx, strings.TrimSuffix(slice, ".slice")+"-sleep.service", "fail", props, done); err != nil {
+			t.Fatal(err)
+		}
+		if r := <-done; r != "done" {
+			t.Fatalf("starting a unit in %s: %s", slice, r)
+		}
+	}
+	t.Cleanup(func() {
+		done := make(chan string, 1)
+		_, _ = conn.StopUnitContext(ctx, stale, "replace", done)
+	})
+	if err := ReapStaleSlices(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for slice, want := range map[string]string{stale: "inactive", live: "active"} {
+		p, err := conn.GetUnitPropertyContext(ctx, slice, "ActiveState")
+		if err != nil || p.Value != godbus.MakeVariant(want) {
+			t.Errorf("%s after the reap: %v, %v; want %s", slice, p, err, want)
+		}
 	}
 }

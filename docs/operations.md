@@ -262,7 +262,11 @@ VM config names relatively:
   (`lifecycle.LiveRefusal`), and the daemon refuses it too (`UNSUPPORTED`,
   "machine has an EmptyDisk").
 - **Refused** with `UNSUPPORTED`: VF, vDPA and macvtap interfaces, native
-  volume connections (`connection`) and encryption at rest.
+  volume connections (`connection`) and encryption at rest. Only a new
+  machine's devices are checked: a repeated CreateMachine, which the
+  poollet sends every resync, ignores its interfaces and volumes (ERI
+  §7.6). After a live migration SUCCEEDED the source's poollet no longer
+  stages its volumes and sends their native connections; they pass.
 
 ### Scratch disks
 
@@ -478,6 +482,12 @@ Past it, the VMM completes, and the source reports SUCCEEDED; core then
 rolls forward. **Promote** on the target needs the target's
 `migration-receive-finished`; until then it is `FAILED_PRECONDITION`, which
 core retries.
+
+**Migrate of a machine that does not run** (powered off, no VM, or its
+VMM ended) is `UNSUPPORTED`: it can move offline only. The poollet takes
+that as the attempt's definitive answer and reports the migration Failed.
+A machine still being created, or a paused guest, is a plain
+`FAILED_PRECONDITION`, which it retries.
 
 ### A migration stuck RUNNING after Complete
 

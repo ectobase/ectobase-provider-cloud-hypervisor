@@ -1,0 +1,420 @@
+# Operating ectobase-provider-cloud-hypervisor
+
+What a host needs, what the daemon does with machines, devices and live
+migration, and what an operator does when a migration gets stuck. The
+design is in `../docs/specs/2026-12-10-ectobase-provider-cloud-hypervisor-design.md`
+(§9 is normative).
+
+## ectobase-ch-machineruntime
+
+Run one per host, next to core's poollet: the poollet's
+`--machine-runtime-endpoint` is this `--endpoint`. The example unit is
+[deploy/systemd/ectobase-ch-machineruntime.service](../deploy/systemd/ectobase-ch-machineruntime.service).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--endpoint` | `unix:///run/ectobase/eri/machine.sock` | the ERI socket (MachineRuntime and Identity), mode 0600 |
+| `--state-dir` | `/var/lib/ectobase-ch` | `node.json`, and `vm/<id>/` per machine; at most 27 bytes (see *Short paths*) |
+| `--firmware` | (required) | OVMF-cloud-hypervisor's `CLOUDHV.fd` |
+| `--cloud-hypervisor` | `cloud-hypervisor` on `PATH` | the v55 binary; resolved to an absolute path |
+| `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM (`vm.shutdown`) after this |
+| `--memory-overhead` | `67108864` (64 MiB) | bytes added to a machine's memory for its unit's `MemoryMax` |
+| `--systemd-user` | false | use the calling user's manager (development and tests only) |
+| `--unit-prefix` | `ectobase-vm-` | the VM and relay units' names |
+| `--slice` | `ectobase-vms.slice` | the VM and relay units' slice |
+| `--relay` | `ectobase-ch-relay` next to this binary | the relay binary, an absolute path; checked only with live migration |
+| `--migration-listen` | (required) | `host:port` of the router, the one port incoming migrations use |
+| `--migration-advertise` | (required) | `host:port` other hosts dial; it must be in this host's certificate |
+| `--migration-ca` | (required) | PEM: the migration CA |
+| `--migration-cert`, `--migration-key` | (required) | PEM: this host's certificate and key, for both TLS server and client use |
+| `--migration-token-ttl` | `10m` | how long a prepared target admits its source |
+| `--disable-live-migration` | false | report no live migration and refuse PrepareMigration and Migrate; the `--migration-*` flags and `--relay` are then not needed |
+| `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
+
+## ectobase-ch-relay
+
+```
+ectobase-ch-relay <vm dir>/relay.json
+```
+
+It takes no flags. The daemon writes `relay.json` (mode 0600) into the VM's
+directory and starts the relay in a transient unit,
+`<prefix><id>:relay.service` (for example `ectobase-vm-m1:relay.service`),
+in the VMs' slice, with that directory as its working directory. The file
+names:
+- the role (source or target);
+- the paths of the host's migration CA, certificate and key, which the
+  relay reads itself;
+- the machine and its epoch;
+- for a source, the target's endpoint and the VMM's unit, which it freezes;
+- for a target, the token's hash and its expiry.
+
+`:` is in no machine id, so a relay unit's name is never another machine's
+VM unit. Install the relay next to the daemon, or name it with `--relay`.
+
+## Host requirements
+
+- **cgroup v2, and its freezer through systemd.** systemd must run on the
+  unified hierarchy (no hybrid or legacy v1 mode; Linux 5.2 or later). A
+  source relay freezes its VMM's unit (`FreezeUnit`) before the migration's
+  switchover. The example unit has `AssertControlGroupController=v2`. The
+  daemon checks the freezer at startup (see *The freezer check*).
+- **root, on the system manager.** The daemon starts units over D-Bus,
+  opens the host's taps (`CAP_NET_ADMIN`), and its VMMs use `/dev/kvm`.
+  Root's manager is also what lets the relay units' `OOMScoreAdjust=-1000`
+  take effect. A user manager cannot lower a score below its own and leaves
+  it as it is, so `--systemd-user` is for development and tests. As a
+  privileged DaemonSet, mount the host's `/run/dbus/system_bus_socket`,
+  `/dev/kvm`, `/dev/net/tun` and the state directory, and use the host's
+  network namespace.
+- **`/dev/kvm`**, readable and writable by root.
+- **cloud-hypervisor 55.** The daemon uses `vm.cancel-migration`, the serial
+  socket's output buffer and `--guest-shutdown-action shutdown-vm`; v52 has
+  none of them. cloud-hypervisor migrates from the two previous versions
+  ("n-2"), not backwards. The migration group includes the version, so core
+  pairs only hosts of one version.
+- **OVMF firmware**: `OVMF-cloud-hypervisor`'s `CLOUDHV.fd` (`--firmware`).
+  Its digest is part of the migration group.
+- **`dosfstools` and `mtools`** on the daemon's `PATH`. They build the
+  config disk (`mkfs.vfat`, `mmd`, `mcopy`).
+- **`KillMode=process`** on the daemon's own unit. A stop or restart of the
+  daemon then touches nothing but its own process. The VMs and relays live
+  in their own units anyway.
+- **Short paths.** Unix socket paths are limited to 107 bytes, and the
+  daemon dials `<state-dir>/vm/<id>/migrate.sock` with ids of up to 63
+  characters. So `--state-dir` can be at most 27 bytes; the daemon refuses
+  a longer one at startup.
+- **Two providers on one manager** need distinct `--unit-prefix`es *and*
+  distinct `--slice`s. A daemon kills the units with its prefix that it has
+  no record of, and prefixes can nest (`ectobase-vm-` and `ectobase-vm-x-`
+  both name `ectobase-vm-x-a.service`). A daemon only lists, stops or kills
+  units in its own slice.
+
+## User data: the config disk
+
+Every machine gets `config.img`, a deterministic 2 MiB vfat image, attached
+read-only as the last virtio-blk device. A migration target and a
+recreation build it again from the spec. Its format follows the user data
+(the spec's `ignition` bytes, at most 1 MiB):
+
+- **Ignition JSON** (an object whose `ignition` object has a `version`
+  string) goes on an **OpenStack config drive**:
+  - the label is `config-2`;
+  - `openstack/latest/user_data` holds the bytes, verbatim;
+  - `openstack/latest/meta_data.json` holds `uuid` and `hostname`.
+- **Anything else** (cloud-config, a script, nothing) goes on a **NoCloud
+  seed**:
+  - the label is `cidata`;
+  - `user-data` holds the bytes, verbatim;
+  - `meta-data` holds `instance-id` and `local-hostname`.
+
+The instance id and the hostname are the machine id, which stays the same
+across epochs.
+
+**Guest platform settings.** The guest must look for the matching source:
+- Ignition (Flatcar, Fedora CoreOS) with the platform `openstack`
+  (`ignition.platform.id=openstack` on the kernel command line, or the
+  image's OpenStack variant);
+- cloud-init with its `NoCloud` datasource, or `ConfigDrive` for an
+  Ignition-formatted config.
+
+There is no metadata service.
+
+## The guest
+
+- The VM boots `--firmware` (UEFI). The volumes are attached in
+  `boot_order` (those without one after the rest, in the spec's order),
+  which the firmware follows. The first volume CreateMachine named is the
+  boot volume, which cannot be detached; a hot-plugged volume never is.
+- The serial port is the console that `Exec` streams; the virtio console is
+  off. Guests should log to `ttyS0`. One `Exec` session per machine at a
+  time; a second gets `FAILED_PRECONDITION`.
+- POWER_OFF presses the ACPI power button. A guest without a handler for it
+  is stopped after `--graceful-stop-timeout`. A guest that powers itself
+  off leaves its VMM running and the machine `STOPPED`.
+- Guest memory is shared (vhost-user devices need it), and it is charged to
+  the VM's unit as shmem.
+
+## Devices
+
+Every device is a file in the VM's directory, named by its slot, which the
+VM config names relatively:
+
+| Spec | File | Device |
+|---|---|---|
+| tap interface | (none) | virtio-net on the tap's descriptors |
+| vhost-user interface | `if-<name>.sock`, a link to the NetworkNode's socket | vhost-user-net |
+| `block_path` volume | `vol-<name>.blk`, a link to the block device or file | virtio-blk, `O_DIRECT` for a block device |
+| `vhost_user_blk_socket` volume | `vol-<name>.sock`, a link to the VolumeNode's socket | vhost-user-blk |
+| `empty_disk` volume | `vol-<name>.img`, a sparse file | virtio-blk |
+
+- **Taps are passed by descriptor.** A tap interface's device names a tap
+  the NetworkNode created (multi-queue when `queues` > 1). The daemon opens
+  its queues (`IFF_TAP|IFF_NO_PI|IFF_VNET_HDR`, plus `IFF_MULTI_QUEUE`) and
+  passes the descriptors to the VMM with `SCM_RIGHTS`. It never passes the
+  name, so a migration target passes its own tap's descriptors. Opening a
+  tap that does not exist creates one that lives as long as the VM. With an
+  `mtu`, the VMM sets the tap's MTU, which needs `CAP_NET_ADMIN`.
+- **vhost-user-net** sockets are opened by the VMM, as root, through the
+  link.
+- **`block_path` volumes** are what provider-ceph's krbd VolumeNode stages:
+  the `/dev/rbdN` of the image, mapped on this host. A block device is
+  opened `O_DIRECT`. cloud-hypervisor flushes no raw disk before a
+  migration's switchover, so a write cached in the source's page cache
+  would reach Ceph after the target resumed, or never. These volumes
+  live-migrate.
+- **vhost-user-blk volumes** work for create, hot-plug, power and offline
+  migration. **They do not live-migrate**: PrepareMigration and Migrate
+  answer `UNSUPPORTED` ("vhost-user-blk live migration unsupported").
+  libvhost-user answers `GET_VRING_BASE` without completing in-flight
+  requests, so a request in flight at the switchover is lost and the
+  guest's I/O hangs (`make spike`). Core's `Auto` mode reaches Offline for
+  such a machine after its prepare timeout (5 min).
+- **`EmptyDisk` is ephemeral and offline-only.** It is created on first use
+  in the VM's directory and deleted with the machine. Offline migration and
+  recovery give a fresh one. Core never live-migrates a machine with one
+  (`lifecycle.LiveRefusal`), and the daemon refuses it too (`UNSUPPORTED`,
+  "machine has an EmptyDisk").
+- **Refused** with `UNSUPPORTED`: VF, vDPA and macvtap interfaces, native
+  volume connections (`connection`) and encryption at rest.
+
+## Hot-plug and detach
+
+Attach is ACPI PCI hot-plug (`vm.add-disk`, `vm.add-net`). The guest must
+handle it; Linux does. On a stopped machine the device is there at the next
+boot.
+
+**Detach answers `UNAVAILABLE` until the guest ejects the device.** On a
+running machine, `vm.remove-device` only asks the guest. The device stays
+in the VM, and in GetMachine, until the guest has ejected it, which takes
+about a second for Linux. Until then every Detach asks again and answers
+`UNAVAILABLE` ("… is being removed; the guest has not ejected it yet;
+retry"). An Attach of that name in the meantime is `UNAVAILABLE` too.
+
+The ERI contract allows this (ERI spec §7.6). Callers retry, and must not
+unstage a volume, or release what backs an interface, before Detach
+answered OK; the poollet does exactly that. A guest that never ejects
+(firmware only, no OS) keeps the device, and Detach keeps answering
+`UNAVAILABLE`. A Detach of a stopped machine succeeds at once. The boot
+volume cannot be detached (`FAILED_PRECONDITION`).
+
+## Restart behaviour
+
+VMs and relay units survive a stop, restart or upgrade of the daemon. A
+restarted daemon:
+- reads the records and re-adopts the units by name;
+- kills the units with its prefix, in its slice, that it has no record of
+  (relay units and a leftover freezer check included);
+- reports a machine whose VMM is gone as `TERMINATED`, and logs its exit
+  status. It never restarts a VM: core and the poollet decide;
+- starts again the stop of a machine whose desired power is off;
+- watches a source migration that was running again, and reads its outcome
+  from the markers and the VMM's events (see *Outcomes*);
+- routes a target's token again only while it is unclaimed and unexpired,
+  and its relay unit runs. A claimed token is never routed again, so it
+  stays single-use across restarts.
+
+A restart never cuts a migration's stream: the stream runs between the two
+relay units, not through the daemon.
+
+## Live migration
+
+### The relay units and the router port
+
+A migration's two halves each run in a relay unit
+(`<prefix><id>:relay.service`):
+
+1. **Target, PrepareMigration.** The daemon starts the target VMM receiving
+   on `migrate.sock`. It mints a one-time token, starts the target relay
+   unit listening on `handoff.sock`, and registers the token's SHA-256 with
+   its router. The endpoint is `ch-migrate://<--migration-advertise>/<token>`.
+2. **Source, Migrate.** The daemon starts the source relay unit listening
+   on `relay.sock` and calls the VMM's `vm.send-migration` to it. The relay
+   first accepts the VMM, then dials the target.
+3. **The router** is the daemon's listener on `--migration-listen`. The
+   source sends one line in the clear, `ECTOBASE-CH-MIGRATE/2 <sha256 of
+   the token>`. The router looks up the hash and passes the TCP
+   connection's descriptor to that machine's target relay; it keeps nothing.
+   It is the only port a host needs, and it must be reachable from the
+   other hosts of the migration group. The VMMs themselves listen only on
+   unix sockets.
+4. **The target relay** serves TLS 1.3 on the handed-over connection,
+   checks the token inside it, records the claim (`relay-claimed`), and
+   splices the stream to `migrate.sock`.
+
+### mTLS and the CA
+
+Use one CA dedicated to migration. Every host gets a certificate for both
+TLS server and client use, valid for the host of its
+`--migration-advertise` (an IP or DNS SAN). The source's relay verifies the
+target's certificate against the endpoint's host. The target's relay
+requires a client certificate of the CA. TLS 1.2 and older are refused.
+cloud-hypervisor 55 has its own migration TLS; the relay is kept anyway for
+the one-time tokens, the single port, and the switchover markers.
+
+### One-time tokens
+
+A token admits one source for one machine, once, within
+`--migration-token-ttl` (10 min by default):
+- only its hash travels in the clear, and it admits nobody without a CA
+  certificate and the token itself;
+- the token goes only inside TLS, as `TOKEN <token> <machine id>`, and is
+  compared in constant time;
+- a wrong token is refused and spends nothing; an expired one, or one for
+  another machine, burns it (the relay ends);
+- a claim is recorded durably, so it is never admitted twice, not even
+  across a restart.
+
+A repeated PrepareMigration returns the same endpoint while the receive is
+waiting or under way. It replaces a receiver only once its VMM is gone, its
+receive failed, its token expired unclaimed, or its relay is gone.
+
+### The switchover: markers and the freeze
+
+The source relay reads cloud-hypervisor's migration framing. Anything it
+cannot follow before `Complete` (MemoryFd, PageFault, an unknown command)
+ends both sides. That is safe, because the target resumes only on
+`Complete`. At `Complete` it does this, in order:
+
+1. **Freeze** the source VMM's unit (systemd `FreezeUnit`, within 10 s).
+   If that fails, it thaws the VMM and sends nothing more; the source runs
+   on and the migration is FAILED.
+2. Record **`complete-forwarded`** (written durably), then forward
+   `Complete`. From here on the target may run the guest.
+3. On the target's OK, record **`complete-acked`**, and write the OK into
+   the frozen VMM's connection.
+4. Record **`complete-delivered`**, and thaw the VMM. It reads the OK,
+   finishes and exits.
+
+An Error answer to `Complete` is not passed on: the target may have
+resumed in part.
+
+**The freeze past Complete** is what keeps a single guest. cloud-hypervisor
+resumes the source when its connection breaks after `Complete` (see
+*Known gaps* in the README). Holding the connection open is not enough,
+because a relay that dies (a kill, OOM, a crash) closes it. Frozen, the
+VMM cannot resume, whatever happens to the relay. Also:
+- A source relay ignores SIGTERM, SIGINT and SIGHUP, and its unit has
+  `OOMScoreAdjust=-1000`.
+- Once `Complete` has been forwarded, it never closes the VMM's side on its
+  own.
+- The target relay only half-closes its VMM's side when the source's side
+  ends. cloud-hypervisor writes its OK after resuming, and shuts the
+  received VM down if that write fails.
+
+The daemon thaws a frozen VMM in two cases:
+- on `complete-delivered` (a relay that died before its thaw);
+- when the relay ended without `complete-forwarded` (Complete never left).
+
+If it finds the VMM thawed past `complete-forwarded` without
+`complete-acked`, it freezes it again. A VMM frozen past an unanswered
+`Complete` stays frozen until DeleteMachine, which kills it and only then
+thaws its unit. Never thaw it by hand.
+
+### Outcomes
+
+The source's migration phase comes from positive evidence only. The VMM's
+exit status is never evidence, and neither is `vm.info` during a send:
+cloud-hypervisor answers it from a copy taken when the send started.
+
+| Evidence | Phase |
+|---|---|
+| `complete-acked`, or the VMM's `migration-finished` event | SUCCEEDED |
+| `complete-forwarded` without `complete-acked` | RUNNING; once the relay is stranded or gone, or after a minute without an answer, with a message naming `compute.ectobase.dev/recover` |
+| no `complete-forwarded`, relay unit running | RUNNING (Complete may still come) |
+| no `complete-forwarded`, relay ended, VMM gone | FAILED ("Complete never reached the target") |
+| no `complete-forwarded`, relay ended, VMM still sending | RUNNING |
+| no `complete-forwarded`, relay ended, VM `Running` | FAILED, or CANCELLED after a CancelMigration |
+| no `complete-forwarded`, relay ended, VM `Paused` | RUNNING (cloud-hypervisor resumes after a failed send) |
+| no `complete-forwarded`, relay ended, VM `Created` or none, after `migration-starting` | RUNNING with the operator's message (never FAILED: the VM may have been handed over) |
+| VM `Created` or none, with no `migration-starting` since the send | FAILED (the guest powered off first) |
+
+**CancelMigration** asks the VMM (`vm.cancel-migration`) and never cuts the
+relay. Before the switchover the source reports CANCELLED and runs on.
+Past it, the VMM completes, and the source reports SUCCEEDED; core then
+rolls forward. **Promote** on the target needs the target's
+`migration-receive-finished`; until then it is `FAILED_PRECONDITION`, which
+core retries.
+
+### A migration stuck RUNNING after Complete
+
+The source's MachineInstance shows `status.migration` with phase Running
+and one of these messages:
+- "Complete was forwarded to the target and its answer never came back:
+  the target may run the guest; the source VMM is frozen; resolve it with
+  compute.ectobase.dev/recover";
+- "… the source VMM is gone (…): the target may run the guest; …";
+- "… and the source resumed the guest: both hosts may have run it; the
+  source VMM is frozen now; …".
+
+Core keeps waiting: the source's word is definitive, and neither time nor
+silence is an answer. The guest's memory may now be on the target alone.
+The source cannot tell whether the target resumed.
+
+**What to check**, with `<id>` the machine's instance id:
+
+1. On the source host, in `<state-dir>/vm/<id>/`:
+   - `complete-forwarded` exists and `complete-acked` does not. With
+     `complete-acked`, the migration is SUCCEEDED and not stuck.
+   - `relay-status`: the relay's last word, if it wrote one.
+   - `events.json`: the last `paused`/`resumed` event says whether the
+     source guest ran after the send.
+2. On the source host, the units:
+   - `systemctl show -p ActiveState,FreezerState ectobase-vm-<id>.service`:
+     the VMM should be `active` and `frozen`.
+   - `systemctl status 'ectobase-vm-<id>:relay.service'`: running
+     (stranded: no answer came back) or gone (killed, OOM, crashed).
+3. On the target host, in the target machine's directory:
+   - `events.json`: `migration-receive-finished` means the target resumed
+     the guest and runs it. `migration-receive-failed` means its receive
+     failed, possibly after it resumed and wrote to the shared storage.
+   - `relay-claimed`: the source's stream did reach this relay.
+   - `systemctl status ectobase-vm-<target id>.service`.
+4. Make sure the network between the hosts is not just slow. While the
+   relay still runs, unstranded, an answer may yet come.
+
+**Do not** thaw the source VMM (`systemctl thaw`) or kill its relay to
+"unstick" it. A thawed source VMM whose connection is closed resumes the
+guest, and then both hosts run it on the same disks. Do not delete the
+target's VMM by hand either.
+
+**Resolve it** by annotating the Machine with
+`compute.ectobase.dev/recover: "<N>"`, where `<N>` is the Machine's
+`status.epoch` (the source's epoch). Core's recovery then:
+- ends the migration;
+- fences epoch N, whose grants are the source's;
+- advances the Machine to a new epoch, skipping the burned target epoch.
+
+The guest restarts on a new placement from its volumes; anything only in
+memory is lost. The source's DeleteMachine kills the frozen VMM, then its
+relay, then thaws the unit. The target epoch is released. See core's
+recovery spec (the annotation, §3) and migration spec (§3.8).
+
+### The freezer check
+
+With live migration enabled, the daemon checks the freezer at startup. It
+starts a VMM without a VM in a unit of its own,
+`<prefix>:freezer-check.service` in its slice, freezes it, checks that
+systemd reports it frozen, thaws it, and kills it, all within 30 s. If
+that fails, the daemon:
+- logs a warning;
+- advertises `eri.ectobase.dev/live-migration: "false"`, without a
+  migration group;
+- answers `UNSUPPORTED` to PrepareMigration and Migrate.
+
+Offline migration still works. Fix the host (cgroup v2, a systemd with
+`FreezeUnit`) and restart the daemon.
+
+### The migration group
+
+Identity advertises `eri.ectobase.dev/migration-group`. It is the SHA-256
+of:
+- the first processor's vendor, family, model, stepping and CPU flags
+  (sorted, deduplicated) from `/proc/cpuinfo`;
+- the `cloud-hypervisor --version`;
+- the firmware's SHA-256.
+
+Core live-migrates only between hosts of one group. It is strict: any
+difference in CPU flags, the cloud-hypervisor version or the firmware
+splits the group. Hosts of different groups still migrate offline.
+`eri.ectobase.dev/device-kinds` is `DEVICE_KIND_TAP,DEVICE_KIND_VHOST_USER`.

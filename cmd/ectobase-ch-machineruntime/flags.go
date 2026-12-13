@@ -72,6 +72,16 @@ func newFlagSet() (*flag.FlagSet, *config) {
 	fs.StringVar(&c.runtime.CloudHypervisor, "cloud-hypervisor", "cloud-hypervisor", "The cloud-hypervisor binary (v55), looked up on PATH unless absolute, and resolved through symlinks at startup.")
 	fs.DurationVar(&c.runtime.GracefulStopTimeout, "graceful-stop-timeout", runtime.DefaultGracefulStopTimeout, "How long POWER_OFF waits for the guest after the ACPI power button before it stops the VM. Keep it below core's offline-migration stop timeout (2m).")
 	fs.Int64Var(&c.runtime.MemoryOverhead, "memory-overhead", runtime.DefaultMemoryOverhead, "Bytes added to a machine's memory for its unit's MemoryMax.")
+	fs.Func("vm-writable-paths", "Comma-separated absolute paths the VMs may write besides --state-dir and --scratch-dir: where file-backed block_path volumes live. Block devices (krbd) need none.", func(v string) error {
+		for _, p := range strings.Split(v, ",") {
+			if !filepath.IsAbs(p) {
+				return fmt.Errorf("%q is not an absolute path", p)
+			}
+			c.runtime.WritablePaths = append(c.runtime.WritablePaths, p)
+		}
+		return nil
+	})
+	fs.BoolVar(&c.runtime.NoSandbox, "no-sandbox", false, "Run the VM and relay units without systemd's sandboxing (ProtectSystem=strict, NoNewPrivileges, DevicePolicy=closed, ...): for a host where it breaks something.")
 	fs.BoolVar(&c.systemd.User, "systemd-user", false, "Run the VMs under the calling user's systemd manager instead of the system's (development and tests only).")
 	fs.StringVar(&c.systemd.Prefix, "unit-prefix", launcher.DefaultPrefix, "Prefix of the VM and relay units' names. Two providers on one manager need distinct prefixes and slices.")
 	fs.StringVar(&c.systemd.Slice, "slice", launcher.DefaultSlice, "Slice of the VM and relay units. Two providers on one manager need distinct slices.")

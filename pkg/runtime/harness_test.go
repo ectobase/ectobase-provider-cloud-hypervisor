@@ -105,6 +105,8 @@ func newHost(t *testing.T, ca *certtest.CA) *host {
 		Firmware:            env.Firmware,
 		Launcher:            l,
 		GracefulStopTimeout: 3 * time.Second,
+		// The tests' block_paths are files in /tmp.
+		WritablePaths: []string{"/tmp"},
 	}}
 	if ca != nil {
 		name := unique("host")
@@ -130,6 +132,10 @@ func (h *host) start(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The relay enters the tests' network namespace (relayCommand), which a
+	// sandboxed unit of the user manager, in a user namespace of its own,
+	// cannot. The VMMs are sandboxed; make test-vm sandboxes both as root.
+	srv.relayUnsandboxed = true
 	h.srv = srv
 	var once sync.Once
 	t.Cleanup(func() { once.Do(srv.Close) })

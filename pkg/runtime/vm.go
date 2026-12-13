@@ -149,7 +149,7 @@ func (s *Server) startUnit(ctx context.Context, id string, spec *machinev1alpha1
 			Argv:   argv(s.cfg.CloudHypervisor),
 			Dir:    s.store.Dir(id),
 			Limits: limits(spec, s.cfg.MemoryOverhead),
-			Stamp:  s.cfg.StateDir,
+			Stamp:  s.cfg.StateDir, Sandbox: s.vmmSandbox(),
 		})
 	}
 	err := start()

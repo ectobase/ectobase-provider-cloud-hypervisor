@@ -52,6 +52,13 @@ type Config struct {
 	// absolute, and short enough for the sockets in a machine's directory
 	// (at most 107 bytes for StateDir/vm/<63-byte id>/migrate.sock).
 	StateDir string
+	// WritablePaths are paths the VMMs may write besides StateDir and
+	// ScratchDir: where file-backed block_paths live. Block devices need
+	// none.
+	WritablePaths []string
+	// NoSandbox runs the VMM and relay units without systemd's sandboxing
+	// (vmmSandbox, relaySandbox).
+	NoSandbox bool
 	// ScratchDir holds the machines' EmptyDisks, allocated in full, in
 	// <ScratchDir>/<id>/. Absolute; default <StateDir>/scratch. Best on a
 	// filesystem of its own, so scratch disks cannot fill the records'
@@ -163,6 +170,10 @@ type Server struct {
 	group string
 	// relayTest are the source relays' test hooks (tests).
 	relayTest migration.RelayTest
+	// relayUnsandboxed runs the relays without a sandbox (tests: a
+	// sandboxed unit of a user manager gets a user namespace of its own,
+	// from which the relay cannot enter the tests' network namespace).
+	relayUnsandboxed bool
 	// lock holds the state directory (lockStateDir) until Close.
 	stateLock *os.File
 }
@@ -257,7 +268,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	if cfg.Migration != nil {
 		// After adopt, which kills a check unit a crash left.
-		if err := checkFreezer(ctx, cfg.Launcher, cfg.CloudHypervisor, cfg.StateDir); err != nil {
+		if err := checkFreezer(ctx, cfg.Launcher, cfg.CloudHypervisor, cfg.StateDir, s.vmmSandbox()); err != nil {
 			s.setNoFreezer(err.Error())
 			s.log.Warn("live migration is unavailable: the cgroup freezer does not work for this host's units (live-migration is advertised \"false\"; PrepareMigration and Migrate are UNSUPPORTED); the check is retried", "error", err, "every", freezerRetry)
 			s.startBackground("freezer-check", s.retryFreezer)

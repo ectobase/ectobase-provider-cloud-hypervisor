@@ -123,7 +123,7 @@ func TestCheckFreezer(t *testing.T) {
 				tt.l.units, tt.l.specs = map[string]*launcher.Status{}, map[string]launcher.Spec{}
 			}
 			dir := t.TempDir()
-			err := checkFreezer(t.Context(), tt.l, ch, dir)
+			err := checkFreezer(t.Context(), tt.l, ch, dir, nil)
 			switch {
 			case tt.fails == "" && err != nil:
 				t.Fatalf("checkFreezer: %v", err)

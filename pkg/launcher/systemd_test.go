@@ -488,3 +488,48 @@ func TestTheStamp(t *testing.T) {
 		t.Fatalf("List = %v, %v", units, err)
 	}
 }
+
+// A sandboxed unit gets systemd's sandboxing: the file system read-only but
+// for its writable paths, no home, no new privileges, its devices only.
+func TestStartSandboxes(t *testing.T) {
+	f := newFakeConn()
+	s := newSystemd(f, SystemdOptions{})
+	err := s.Start(t.Context(), "m", Spec{Argv: []string{"/bin/true"}, Sandbox: &Sandbox{
+		WritablePaths: []string{"/var/lib/ectobase-ch", "/srv/scratch"},
+		Devices:       []string{"/dev/kvm", "/dev/net/tun", "block-*"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	props := f.started["ectobase-vm-m.service"]
+	for name, want := range map[string]any{
+		"NoNewPrivileges":       true,
+		"ProtectSystem":         "strict",
+		"ProtectHome":           "yes",
+		"ProtectKernelTunables": true,
+		"ProtectKernelModules":  true,
+		"ProtectControlGroups":  true,
+		"RestrictSUIDSGID":      true,
+		"LockPersonality":       true,
+		"RestrictRealtime":      true,
+		"DevicePolicy":          "closed",
+	} {
+		if got := prop(props, name); got != want {
+			t.Errorf("%s = %#v, want %#v", name, got, want)
+		}
+	}
+	if got, _ := prop(props, "ReadWritePaths").([]string); !slices.Equal(got, []string{"/var/lib/ectobase-ch", "/srv/scratch"}) {
+		t.Errorf("ReadWritePaths = %#v", prop(props, "ReadWritePaths"))
+	}
+	got, _ := prop(props, "DeviceAllow").([]deviceAllow)
+	if !slices.Equal(got, []deviceAllow{{"/dev/kvm", "rw"}, {"/dev/net/tun", "rw"}, {"block-*", "rw"}}) {
+		t.Errorf("DeviceAllow = %#v", prop(props, "DeviceAllow"))
+	}
+	// Without a sandbox, none of it.
+	if err := s.Start(t.Context(), "plain", Spec{Argv: []string{"/bin/true"}}); err != nil {
+		t.Fatal(err)
+	}
+	if p := prop(f.started["ectobase-vm-plain.service"], "ProtectSystem"); p != nil {
+		t.Errorf("an unsandboxed unit has ProtectSystem %v", p)
+	}
+}

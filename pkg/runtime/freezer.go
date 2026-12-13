@@ -22,12 +22,12 @@ const freezerCheckTimeout = 30 * time.Second
 // (Decision 37). It starts a VMM without a VM (cloud-hypervisor waiting on
 // an API socket in dir) in a unit of its own, freezes it, checks that it
 // is frozen, thaws it, and kills it, whatever the outcome.
-func checkFreezer(ctx context.Context, l launcher.Launcher, chBinary, dir string) (err error) {
+func checkFreezer(ctx context.Context, l launcher.Launcher, chBinary, dir string, sb *launcher.Sandbox) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, freezerCheckTimeout)
 	defer cancel()
 	sock := filepath.Join(dir, "freezer-check.sock")
 	_ = os.Remove(sock)
-	if err := l.Start(ctx, launcher.FreezerCheckID, launcher.Spec{Argv: []string{chBinary, "--api-socket", "path=" + sock}, Dir: dir, Stamp: dir}); err != nil {
+	if err := l.Start(ctx, launcher.FreezerCheckID, launcher.Spec{Argv: []string{chBinary, "--api-socket", "path=" + sock}, Dir: dir, Stamp: dir, Sandbox: sb}); err != nil {
 		return fmt.Errorf("starting a unit to freeze: %w", err)
 	}
 	defer func() {
@@ -93,7 +93,7 @@ func (s *Server) retryFreezer(ctx context.Context) {
 			return
 		case <-time.After(freezerRetry):
 		}
-		if err := checkFreezer(ctx, s.cfg.Launcher, s.cfg.CloudHypervisor, s.cfg.StateDir); err != nil {
+		if err := checkFreezer(ctx, s.cfg.Launcher, s.cfg.CloudHypervisor, s.cfg.StateDir, s.vmmSandbox()); err != nil {
 			if ctx.Err() == nil {
 				s.setNoFreezer(err.Error())
 				s.log.Debug("the freezer check failed again", "error", err)

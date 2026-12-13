@@ -20,6 +20,8 @@ Run one per host, next to core's poollet: the poollet's
 | `--cloud-hypervisor` | `cloud-hypervisor` on `PATH` | the v55 binary; resolved through symlinks at startup, and the VM units run the result |
 | `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM (`vm.shutdown`) after this. Keep it well below core's offline-migration stop timeout (`--offline-stop-timeout` of the controller manager, 2 min by default): past that, core fences the source anyway, while its guest may still be shutting down |
 | `--memory-overhead` | `67108864` (64 MiB) | bytes added to a machine's memory for its unit's `MemoryMax` |
+| `--vm-writable-paths` | (none) | comma-separated paths the VMMs may write besides the state and scratch directories: where file-backed `block_path` volumes live (see *Unit sandboxing*) |
+| `--no-sandbox` | false | run the VM and relay units without systemd's sandboxing |
 | `--systemd-user` | false | use the calling user's manager (development and tests only) |
 | `--unit-prefix` | `ectobase-vm-` | the VM and relay units' names |
 | `--slice` | `ectobase-vms.slice` | the VM and relay units' slice |
@@ -101,6 +103,44 @@ VM unit. Install the relay next to the daemon, or name it with `--relay`.
   no record of, and prefixes can nest (`ectobase-vm-` and `ectobase-vm-x-`
   both name `ectobase-vm-x-a.service`). A daemon only lists, stops or kills
   units in its own slice.
+
+## Unit sandboxing
+
+The VM and relay units run under systemd's sandboxing:
+- `NoNewPrivileges=yes`, `ProtectHome=yes`, `ProtectKernelTunables=yes`,
+  `ProtectKernelModules=yes`, `ProtectControlGroups=yes`,
+  `RestrictSUIDSGID=yes`, `LockPersonality=yes`, `RestrictRealtime=yes`;
+- `ProtectSystem=strict`: the file system is read-only, but for
+  `ReadWritePaths=`: for a VMM, `--state-dir`, `--scratch-dir` and
+  `--vm-writable-paths`; for a relay, `--state-dir` (its markers). `/dev`,
+  `/proc` and `/sys` keep their own rules. A VMM still connects to the
+  vhost-user sockets wherever they are, and reads the firmware and its
+  binary.
+- `DevicePolicy=closed`: a VMM opens `/dev/kvm`, `/dev/net/tun` and the
+  block devices (`DeviceAllow=block-* rw`: a krbd mapping, a disk), besides
+  the standard pseudo devices; a relay none.
+
+A **file-backed `block_path`** must be under one of the writable paths,
+or the guest cannot write it: name its directory in `--vm-writable-paths`.
+Block devices need nothing.
+
+Left out, and why:
+- `PrivateTmp`: it would hide a state directory, or a file-backed volume,
+  under `/tmp` (the integration tests keep theirs there).
+- `PrivateDevices`: it would hide `/dev/kvm` and the krbd mappings that
+  appear after the unit started (hot-plug); `DevicePolicy` confines the
+  devices instead.
+- `PrivateUsers`, `CapabilityBoundingSet`: the VMM opens root's devices and
+  sets a tap's MTU (`CAP_NET_ADMIN`).
+- `SystemCallFilter`, `MemoryDenyWriteExecute`, `RestrictAddressFamilies`,
+  `RestrictNamespaces`: cloud-hypervisor installs its own seccomp filters
+  per thread; these are untested with it.
+
+On a user manager (`--systemd-user`, the integration tests), sandboxing
+gives each unit a user namespace of its own. The tests run their relay
+units unsandboxed, because their relay enters the tests' network
+namespace (`nsenter`), which it cannot from there; `make test-vm` runs both
+sandboxed, as root. `--no-sandbox` turns it all off.
 
 ## The state directory
 

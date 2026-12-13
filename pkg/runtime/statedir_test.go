@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -138,5 +139,22 @@ func TestNodeJSONIsSavedOnlyOnAChange(t *testing.T) {
 	}
 	if after := inode(t, node); after == before {
 		t.Fatal("Delete, which tombstones the holder, did not write node.json")
+	}
+}
+
+// A VMM's unit is sandboxed: the file system read-only but for the state
+// and scratch directories (and the tests' /tmp), no new privileges.
+func TestVMMsAreSandboxed(t *testing.T) {
+	h := newHost(t, nil)
+	r := running(t, h)
+	unit := h.cfg.Launcher.(*launcher.Systemd).Unit(r.Id)
+	out, err := exec.Command("systemctl", "--user", "show", "-p", "ProtectSystem,ProtectHome,NoNewPrivileges,ReadWritePaths,DevicePolicy", unit).CombinedOutput()
+	if err != nil {
+		t.Fatalf("systemctl show: %v: %s", err, out)
+	}
+	for _, want := range []string{"ProtectSystem=strict", "ProtectHome=yes", "NoNewPrivileges=yes", "DevicePolicy=closed", h.cfg.StateDir, filepath.Join(h.cfg.StateDir, "scratch")} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the VMM's unit lacks %s:\n%s", want, out)
+		}
 	}
 }

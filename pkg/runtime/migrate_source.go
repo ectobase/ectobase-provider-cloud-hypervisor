@@ -206,7 +206,7 @@ func (s *Server) startRelay(ctx context.Context, id string, cfg migration.RelayC
 	spec := launcher.Spec{Argv: append(append([]string(nil), s.cfg.Migration.Relay...), migration.RelayConfigFile), Dir: dir,
 		// Its death, while it holds a source VMM, is not to come from the OOM
 		// killer. A user manager cannot lower it, and leaves it.
-		OOMScoreAdjust: -1000, Stamp: s.cfg.StateDir}
+		OOMScoreAdjust: -1000, Stamp: s.cfg.StateDir, Sandbox: s.relaySandbox()}
 	err := s.cfg.Launcher.Start(ctx, rid, spec)
 	if errors.Is(err, launcher.ErrExists) {
 		if err := s.replaceable(ctx, rid); err != nil {

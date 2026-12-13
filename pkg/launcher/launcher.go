@@ -78,11 +78,23 @@ type Spec struct {
 	// OOMScoreAdjust, when not 0, is the process's oom_score_adj. A user
 	// manager cannot lower it below its own and leaves it.
 	OOMScoreAdjust int
+	// Sandbox, when set, confines the unit (systemd's sandboxing).
+	Sandbox *Sandbox
 	// Stamp marks the unit as its starter's: the daemon's state
 	// directory, which owns it. Status and List read it back. A daemon
 	// kills a unit it has no record of only when the unit carries its own
 	// stamp.
 	Stamp string
+}
+
+// Sandbox confines a unit: the file system read-only but for
+// WritablePaths (ProtectSystem=strict), no home directories, no new
+// privileges, no kernel tunables, modules or cgroups, no SUID, no
+// realtime; and only the Devices (paths, or systemd device groups such as
+// "block-*"), read and write, besides the standard pseudo devices.
+type Sandbox struct {
+	WritablePaths []string
+	Devices       []string
 }
 
 // Launcher starts, stops and observes the VMM units.

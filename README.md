@@ -34,7 +34,11 @@ Operating it: [docs/operations.md](docs/operations.md).
   started over D-Bus with these settings:
   - `MemoryMax`: memory plus `--memory-overhead`;
   - `CPUQuota` and `CPUWeight` from `cpu_millis`;
-  - `KillMode=mixed`, `RemainAfterExit=yes` and no restart.
+  - `KillMode=mixed`, `RemainAfterExit=yes` and no restart;
+  - systemd's sandboxing: `ProtectSystem=strict` but for the state and
+    scratch directories, `NoNewPrivileges`, `DevicePolicy=closed` with
+    `/dev/kvm`, `/dev/net/tun` and block devices
+    ([operations](docs/operations.md#unit-sandboxing)).
 
   VMs outlive the daemon, and a restarted daemon re-adopts them by unit
   name. It never restarts a VM: a machine whose VMM is gone is reported

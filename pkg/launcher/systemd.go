@@ -290,6 +290,9 @@ func (s *Systemd) Start(ctx context.Context, id string, spec Spec) error {
 	if l := spec.Limits; l.CPUWeight > 0 {
 		props = append(props, sd.Property{Name: "CPUWeight", Value: godbus.MakeVariant(l.CPUWeight)})
 	}
+	if sb := spec.Sandbox; sb != nil {
+		props = append(props, sandbox(sb)...)
+	}
 	if spec.OOMScoreAdjust != 0 {
 		props = append(props, sd.Property{Name: "OOMScoreAdjust", Value: godbus.MakeVariant(int32(spec.OOMScoreAdjust))})
 	}
@@ -560,3 +563,33 @@ func (c *Control) Thaw(ctx context.Context) error {
 
 // Close closes the connection.
 func (c *Control) Close() { c.conn.Close() }
+
+// deviceAllow is a DeviceAllow entry: a device path or group, and its
+// access.
+type deviceAllow struct{ Path, Access string }
+
+// sandbox is the properties of sb.
+func sandbox(sb *Sandbox) []sd.Property {
+	b := func(name string) sd.Property { return sd.Property{Name: name, Value: godbus.MakeVariant(true)} }
+	props := []sd.Property{
+		b("NoNewPrivileges"),
+		{Name: "ProtectSystem", Value: godbus.MakeVariant("strict")},
+		{Name: "ProtectHome", Value: godbus.MakeVariant("yes")},
+		b("ProtectKernelTunables"),
+		b("ProtectKernelModules"),
+		b("ProtectControlGroups"),
+		b("RestrictSUIDSGID"),
+		b("LockPersonality"),
+		b("RestrictRealtime"),
+		{Name: "DevicePolicy", Value: godbus.MakeVariant("closed")},
+	}
+	if len(sb.WritablePaths) > 0 {
+		props = append(props, sd.Property{Name: "ReadWritePaths", Value: godbus.MakeVariant(sb.WritablePaths)})
+	}
+	devs := make([]deviceAllow, 0, len(sb.Devices))
+	for _, d := range sb.Devices {
+		devs = append(devs, deviceAllow{Path: d, Access: "rw"})
+	}
+	props = append(props, sd.Property{Name: "DeviceAllow", Value: godbus.MakeVariant(devs)})
+	return props
+}

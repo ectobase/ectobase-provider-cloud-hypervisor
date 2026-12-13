@@ -145,3 +145,23 @@ func TestUserManager(t *testing.T) {
 		waitState(t, s, id, launcher.Unknown)
 	}
 }
+
+// A sandboxed unit on a real manager: it writes its writable path, not the
+// rest of the file system, and reaches its devices.
+func TestSandboxOnTheUserManager(t *testing.T) {
+	s := userSystemd(t)
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rw, ro := chtest.ShortDir(t, "rw-"), chtest.ShortDir(t, "ro-")
+	t.Cleanup(func() { _ = s.Kill(context.Background(), "sandboxed") })
+	script := "touch " + rw + "/ok || exit 1; touch " + ro + "/no 2>/dev/null && exit 2; test -r /dev/kvm -a -w /dev/kvm || exit 3; exit 0"
+	if err := s.Start(t.Context(), "sandboxed", launcher.Spec{Argv: []string{sh, "-c", script}, Dir: rw,
+		Sandbox: &launcher.Sandbox{WritablePaths: []string{rw}, Devices: []string{"/dev/kvm"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if st := waitState(t, s, "sandboxed", launcher.Exited); st.ExitCode != 0 || st.Signal != 0 {
+		t.Fatalf("the sandboxed unit: %+v (1: its writable path is not; 2: the rest is writable; 3: no /dev/kvm)", st)
+	}
+}

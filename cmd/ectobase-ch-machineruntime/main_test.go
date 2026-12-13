@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,6 +60,12 @@ func TestParseFlags(t *testing.T) {
 	if c, err := parseFlags([]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration", "--scratch-dir=/srv/scratch"}); err != nil || c.runtime.ScratchDir != "/srv/scratch" {
 		t.Fatalf("--scratch-dir: %+v, %v", c, err)
 	}
+	if c.runtime.NoSandbox || len(c.runtime.WritablePaths) != 0 {
+		t.Fatalf("sandbox defaults: %+v", c.runtime)
+	}
+	if c, err := parseFlags([]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration", "--vm-writable-paths=/srv/disks,/data", "--no-sandbox"}); err != nil || !slices.Equal(c.runtime.WritablePaths, []string{"/srv/disks", "/data"}) || !c.runtime.NoSandbox {
+		t.Fatalf("--vm-writable-paths, --no-sandbox: %+v, %v", c, err)
+	}
 
 	// The relay defaults to ectobase-ch-relay next to the daemon.
 	bin := t.TempDir()
@@ -86,6 +93,7 @@ func TestParseFlags(t *testing.T) {
 		{[]string{"--firmware=/fw", "--endpoint=tcp://x", "--disable-live-migration"}, "must be a unix socket"},
 		{[]string{"--firmware=/fw", "--state-dir=rel", "--disable-live-migration"}, "must be absolute"},
 		{[]string{"--firmware=/fw", "--scratch-dir=rel", "--disable-live-migration"}, "--scratch-dir"},
+		{[]string{"--firmware=/fw", "--vm-writable-paths=/a,rel", "--disable-live-migration"}, "vm-writable-paths"},
 		{append(live, "--relay=rel/ectobase-ch-relay"), "--relay"},
 		{append(live, "--relay=/nonexistent/ectobase-ch-relay"), "--relay"},
 		{append(live, "--log-level=loud"), "log-level"},

@@ -49,6 +49,12 @@ func TestParseFlags(t *testing.T) {
 		c.systemd.Prefix != "ectobase-vm-" || c.systemd.Slice != "ectobase-vms.slice" || c.systemd.User {
 		t.Fatalf("defaults: %+v", c)
 	}
+	if c.runtime.ScratchDir != "" {
+		t.Fatalf("--scratch-dir defaults to %q, want the runtime's default (<state-dir>/scratch)", c.runtime.ScratchDir)
+	}
+	if c, err := parseFlags([]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration", "--scratch-dir=/srv/scratch"}); err != nil || c.runtime.ScratchDir != "/srv/scratch" {
+		t.Fatalf("--scratch-dir: %+v, %v", c, err)
+	}
 
 	// The relay defaults to ectobase-ch-relay next to the daemon.
 	bin := t.TempDir()
@@ -75,6 +81,7 @@ func TestParseFlags(t *testing.T) {
 		{[]string{"--firmware=/fw", "--cloud-hypervisor=/nonexistent/ch", "--disable-live-migration"}, "--cloud-hypervisor"},
 		{[]string{"--firmware=/fw", "--endpoint=tcp://x", "--disable-live-migration"}, "must be a unix socket"},
 		{[]string{"--firmware=/fw", "--state-dir=rel", "--disable-live-migration"}, "must be absolute"},
+		{[]string{"--firmware=/fw", "--scratch-dir=rel", "--disable-live-migration"}, "--scratch-dir"},
 		{append(live, "--relay=rel/ectobase-ch-relay"), "--relay"},
 		{append(live, "--relay=/nonexistent/ectobase-ch-relay"), "--relay"},
 		{append(live, "--log-level=loud"), "log-level"},

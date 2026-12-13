@@ -205,10 +205,10 @@ func TestAttachAfterACrashBeforeTheRecord(t *testing.T) {
 	r := ref(unique("m"), unique("machine"), 1)
 	h.create(t, r, active, spec(""))
 	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-	dir, c := h.srv.store.Dir(r.Id), h.srv.client(r.Id)
+	c := h.srv.client(r.Id)
 
 	data, nic := emptyDisk("data", 16<<20), tapInterface("eth0")
-	if err := prepareVolume(dir, data); err != nil {
+	if err := h.srv.prepareVolume(r.Id, data); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.AddDisk(ctx, diskConfig(data)); err != nil {
@@ -231,7 +231,7 @@ func TestAttachAfterACrashBeforeTheRecord(t *testing.T) {
 	}
 
 	ro := emptyDisk("ro", 8<<20)
-	if err := prepareVolume(dir, ro); err != nil {
+	if err := h.srv.prepareVolume(r.Id, ro); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.AddDisk(ctx, diskConfig(ro)); err != nil {

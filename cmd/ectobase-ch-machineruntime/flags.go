@@ -65,6 +65,7 @@ func parseFlags(args []string) (*config, error) {
 	var relay string
 	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the MachineRuntime listens on; the poollet's --machine-runtime-endpoint.")
 	fs.StringVar(&c.runtime.StateDir, "state-dir", defaultStateDir, "Records and VM directories; keep it short: socket paths are limited to 107 bytes.")
+	fs.StringVar(&c.runtime.ScratchDir, "scratch-dir", "", "The machines' EmptyDisks, allocated in full. Default: <state-dir>/scratch. Best on a filesystem of its own.")
 	fs.StringVar(&c.runtime.Firmware, "firmware", "", "The VMs' firmware: OVMF-cloud-hypervisor's CLOUDHV.fd. Required.")
 	fs.StringVar(&c.runtime.CloudHypervisor, "cloud-hypervisor", "cloud-hypervisor", "The cloud-hypervisor binary (v55), looked up on PATH unless absolute.")
 	fs.DurationVar(&c.runtime.GracefulStopTimeout, "graceful-stop-timeout", runtime.DefaultGracefulStopTimeout, "How long POWER_OFF waits for the guest after the ACPI power button before it stops the VM.")
@@ -92,6 +93,9 @@ func parseFlags(args []string) (*config, error) {
 	}
 	if !filepath.IsAbs(c.runtime.StateDir) {
 		return nil, fmt.Errorf("--state-dir %q must be absolute", c.runtime.StateDir)
+	}
+	if c.runtime.ScratchDir != "" && !filepath.IsAbs(c.runtime.ScratchDir) {
+		return nil, fmt.Errorf("--scratch-dir %q must be absolute", c.runtime.ScratchDir)
 	}
 	bin, err := exec.LookPath(c.runtime.CloudHypervisor)
 	if err != nil {

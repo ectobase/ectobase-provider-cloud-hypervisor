@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -150,6 +151,11 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 		if err := s.cfg.Launcher.Kill(ctx, unit); err != nil {
 			return nil, unavailable("killing machine %s: %v", ref.GetId(), err)
 		}
+	}
+	// Its scratch first: a Delete that fails midway is repeated while the
+	// directory, which lists the machine, is there.
+	if err := os.RemoveAll(s.scratchDir(ref.GetId())); err != nil {
+		return nil, unavailable("removing machine %s's scratch: %v", ref.GetId(), err)
 	}
 	if err := s.store.Remove(ref.GetId()); err != nil {
 		return nil, unavailable("removing machine %s: %v", ref.GetId(), err)

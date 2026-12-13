@@ -11,6 +11,10 @@ import (
 	"path/filepath"
 	"time"
 
+	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 
@@ -33,9 +37,11 @@ func link(dir, name, target string) error {
 	return os.Symlink(target, path)
 }
 
-// prepareVolume gives a volume its file in dir: a link to its socket or
-// block device, or a sparse empty disk of its size.
-func prepareVolume(dir string, v *machinev1alpha1.Volume) error {
+// prepareVolume gives machine id's volume its file in the machine's
+// directory: a link to its socket or block device, or to its empty disk in
+// the scratch directory (prepareEmptyDisk).
+func (s *Server) prepareVolume(id string, v *machinev1alpha1.Volume) error {
+	dir := s.store.Dir(id)
 	d := v.GetDevice()
 	switch {
 	case d.GetVhostUserBlkSocket() != "":
@@ -43,23 +49,64 @@ func prepareVolume(dir string, v *machinev1alpha1.Volume) error {
 	case d.GetBlockPath() != "":
 		return link(dir, volumeFile(v), d.GetBlockPath())
 	default:
-		// Truncated whenever its size differs, so a crash between the
-		// create and the truncate leaves no short disk behind. A disk of
-		// another size is CONFLICT before it gets here.
-		f, err := os.OpenFile(filepath.Join(dir, volumeFile(v)), os.O_RDWR|os.O_CREATE, 0o600)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = f.Close() }()
-		fi, err := f.Stat()
-		if err != nil {
-			return err
-		}
-		if size := d.GetEmptyDisk().GetSizeBytes(); fi.Size() != size {
-			return f.Truncate(size)
-		}
+		return s.prepareEmptyDisk(id, v)
+	}
+}
+
+// scratchDir is machine id's directory of empty disks.
+func (s *Server) scratchDir(id string) string { return filepath.Join(s.cfg.ScratchDir, id) }
+
+// prepareEmptyDisk makes machine id's empty disk v: a file in its scratch
+// directory with all its blocks allocated (fallocate), so a guest never
+// finds the host's disk full halfway through, and a link to it in the
+// machine's directory. It is allocated under a temporary name and renamed
+// into place, so a crash leaves no short disk behind. A disk of another
+// size is CONFLICT before it gets here. A disk that does not fit is
+// RESOURCE_EXHAUSTED, and a scratch filesystem without fallocate
+// FAILED_PRECONDITION; both leave nothing behind.
+//
+// An earlier version kept the disk as a sparse file in the machine's
+// directory: such a disk is kept where it is.
+func (s *Server) prepareEmptyDisk(id string, v *machinev1alpha1.Volume) error {
+	dir, name, size := s.store.Dir(id), volumeFile(v), v.GetDevice().GetEmptyDisk().GetSizeBytes()
+	if fi, err := os.Lstat(filepath.Join(dir, name)); err == nil && fi.Mode().IsRegular() {
 		return nil
 	}
+	sdir := s.scratchDir(id)
+	if err := os.MkdirAll(sdir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(sdir, name)
+	if fi, err := os.Stat(path); err != nil || fi.Size() != size {
+		if err := allocate(path, size); err != nil {
+			return err
+		}
+	}
+	return link(dir, name, path)
+}
+
+// allocate makes path a file of size bytes, all of them allocated.
+func allocate(path string, size int64) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	err = unix.Fallocate(int(f.Fd()), 0, 0, size)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		switch {
+		case errors.Is(err, unix.ENOSPC), errors.Is(err, unix.EDQUOT), errors.Is(err, unix.EFBIG):
+			return status.Errorf(codes.ResourceExhausted, "an empty disk of %d bytes does not fit in the scratch directory %s: %v", size, filepath.Dir(filepath.Dir(path)), err)
+		case errors.Is(err, unix.EOPNOTSUPP):
+			return status.Errorf(codes.FailedPrecondition, "the scratch directory %s is on a filesystem without fallocate: %v", filepath.Dir(filepath.Dir(path)), err)
+		}
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // prepareDir makes the machine's directory: its firmware link, its config
@@ -79,7 +126,7 @@ func (s *Server) prepareDir(ctx context.Context, rec *vmstate.Record, spec *mach
 		}
 	}
 	for _, v := range spec.GetVolumes() {
-		if err := prepareVolume(dir, v); err != nil {
+		if err := s.prepareVolume(rec.Ref.ID, v); err != nil {
 			return fmt.Errorf("volume %s: %w", v.GetName(), err)
 		}
 	}
@@ -165,7 +212,7 @@ func (s *Server) realize(ctx context.Context, rec *vmstate.Record) error {
 		return unavailable("%v", err)
 	}
 	if err := s.prepareDir(ctx, rec, spec); err != nil {
-		return unavailable("preparing machine %s: %v", id, err)
+		return statusOr(err, "preparing machine %s: %v", id, err)
 	}
 	st, err := s.cfg.Launcher.Status(ctx, id)
 	if err != nil {

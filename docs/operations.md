@@ -15,6 +15,7 @@ Run one per host, next to core's poollet: the poollet's
 |---|---|---|
 | `--endpoint` | `unix:///run/ectobase/eri/machine.sock` | the ERI socket (MachineRuntime and Identity), mode 0600 |
 | `--state-dir` | `/var/lib/ectobase-ch` | `node.json`, and `vm/<id>/` per machine; at most 27 bytes (see *Short paths*) |
+| `--scratch-dir` | `<state-dir>/scratch` | the machines' `EmptyDisk`s, allocated in full; best on a filesystem of its own (see *Scratch disks*) |
 | `--firmware` | (required) | OVMF-cloud-hypervisor's `CLOUDHV.fd` |
 | `--cloud-hypervisor` | `cloud-hypervisor` on `PATH` | the v55 binary; resolved to an absolute path |
 | `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM (`vm.shutdown`) after this |
@@ -146,7 +147,7 @@ VM config names relatively:
 | vhost-user interface | `if-<name>.sock`, a link to the NetworkNode's socket | vhost-user-net |
 | `block_path` volume | `vol-<name>.blk`, a link to the block device or file | virtio-blk, `O_DIRECT` for a block device |
 | `vhost_user_blk_socket` volume | `vol-<name>.sock`, a link to the VolumeNode's socket | vhost-user-blk |
-| `empty_disk` volume | `vol-<name>.img`, a sparse file | virtio-blk |
+| `empty_disk` volume | `vol-<name>.img`, a link to `<scratch-dir>/<id>/vol-<name>.img` | virtio-blk |
 
 - **Taps are passed by descriptor.** A tap interface's device names a tap
   the NetworkNode created (multi-queue when `queues` > 1). The daemon opens
@@ -171,12 +172,36 @@ VM config names relatively:
   guest's I/O hangs (`make spike`). Core's `Auto` mode reaches Offline for
   such a machine after its prepare timeout (5 min).
 - **`EmptyDisk` is ephemeral and offline-only.** It is created on first use
-  in the VM's directory and deleted with the machine. Offline migration and
+  in `--scratch-dir`, allocated in full, and deleted with the machine (or
+  its detach). See *Scratch disks*. Offline migration and
   recovery give a fresh one. Core never live-migrates a machine with one
   (`lifecycle.LiveRefusal`), and the daemon refuses it too (`UNSUPPORTED`,
   "machine has an EmptyDisk").
 - **Refused** with `UNSUPPORTED`: VF, vDPA and macvtap interfaces, native
   volume connections (`connection`) and encryption at rest.
+
+### Scratch disks
+
+An `EmptyDisk` is a file in `<scratch-dir>/<id>/`, linked from the VM's
+directory. The daemon allocates all of its blocks when it creates it
+(`fallocate`), so a guest never finds the host's disk full halfway
+through a write:
+- A disk that does not fit is refused: CreateMachine or AttachVolume
+  answers `RESOURCE_EXHAUSTED`, and nothing is left behind. The poollet
+  retries it as transient.
+- A scratch filesystem without `fallocate` (`EOPNOTSUPP`) is
+  `FAILED_PRECONDITION`.
+
+**Capacity.** The scratch filesystem needs the sum of the `EmptyDisk`
+sizes of every machine on the host, plus those of the machines being
+created. Scratch disks are not thin: a disk of 100 GiB takes 100 GiB at
+once. Give `--scratch-dir` a filesystem of its own, so scratch disks
+cannot fill the filesystem of `--state-dir` (`node.json`, the records, the
+config disks, the event monitors), which the daemon needs to write. The
+state directory itself needs a few MiB per machine.
+
+A machine created by an earlier version keeps its `EmptyDisk` as a sparse
+file in its own directory.
 
 ## Hot-plug and detach
 

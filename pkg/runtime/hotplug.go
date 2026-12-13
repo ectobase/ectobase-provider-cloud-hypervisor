@@ -95,7 +95,10 @@ func (s *Server) detach(ctx context.Context, rec *vmstate.Record, spec *machinev
 		if volumeID(v.GetName()) != devID {
 			return false
 		}
-		files = append(files, volumeFile(v))
+		files = append(files, filepath.Join(dir, volumeFile(v)))
+		if v.GetDevice().GetEmptyDisk() != nil {
+			files = append(files, filepath.Join(s.scratchDir(rec.Ref.ID), volumeFile(v)))
+		}
 		return true
 	})
 	spec.Interfaces = slices.DeleteFunc(spec.Interfaces, func(i *machinev1alpha1.Interface) bool {
@@ -103,7 +106,7 @@ func (s *Server) detach(ctx context.Context, rec *vmstate.Record, spec *machinev
 			return false
 		}
 		if i.GetDevice().GetVhostUser() != nil {
-			files = append(files, interfaceFile(i))
+			files = append(files, filepath.Join(dir, interfaceFile(i)))
 		}
 		return true
 	})
@@ -112,7 +115,7 @@ func (s *Server) detach(ctx context.Context, rec *vmstate.Record, spec *machinev
 		return false, err
 	}
 	for _, f := range files {
-		_ = os.Remove(filepath.Join(dir, f))
+		_ = os.Remove(f)
 	}
 	return true, nil
 }
@@ -151,9 +154,11 @@ func linked(dir, name, target string) bool {
 	return err == nil && cur == target
 }
 
-// volumeFileIs reports whether v's file in dir is v's: a link to its
-// device, or an empty disk of its size.
-func volumeFileIs(dir string, v *machinev1alpha1.Volume) bool {
+// volumeFileIs reports whether v's file in machine id's directory is v's:
+// a link to its device, or to an empty disk of its size (or such a disk
+// itself, from an earlier version).
+func (s *Server) volumeFileIs(id string, v *machinev1alpha1.Volume) bool {
+	dir := s.store.Dir(id)
 	d := v.GetDevice()
 	switch {
 	case d.GetVhostUserBlkSocket() != "":
@@ -161,8 +166,13 @@ func volumeFileIs(dir string, v *machinev1alpha1.Volume) bool {
 	case d.GetBlockPath() != "":
 		return linked(dir, volumeFile(v), d.GetBlockPath())
 	default:
-		fi, err := os.Lstat(filepath.Join(dir, volumeFile(v)))
-		return err == nil && fi.Mode().IsRegular() && fi.Size() == d.GetEmptyDisk().GetSizeBytes()
+		path := filepath.Join(dir, volumeFile(v))
+		if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
+			return fi.Size() == d.GetEmptyDisk().GetSizeBytes()
+		}
+		scratch := filepath.Join(s.scratchDir(id), volumeFile(v))
+		fi, err := os.Stat(path)
+		return linked(dir, volumeFile(v), scratch) && err == nil && fi.Size() == d.GetEmptyDisk().GetSizeBytes()
 	}
 }
 
@@ -184,7 +194,7 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 	if err != nil {
 		return nil, err
 	}
-	id, dir := volumeID(vol.GetName()), s.store.Dir(rec.Ref.ID)
+	id := volumeID(vol.GetName())
 	if err := s.settle(ctx, rec, spec, id, "volume "+vol.GetName(), live); err != nil {
 		return nil, err
 	}
@@ -203,21 +213,21 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 		case d != nil:
 			// Plugged before a crash, never recorded; its file is checked
 			// before it would be replaced.
-			if !sameDisk(*d, diskConfig(vol)) || !volumeFileIs(dir, vol) {
+			if !sameDisk(*d, diskConfig(vol)) || !s.volumeFileIs(rec.Ref.ID, vol) {
 				return nil, eristatus.Conflict("machine %s already has a different volume %s", rec.Ref.ID, vol.GetName())
 			}
 		case info.Has(id):
 			return nil, unavailable("volume %s is still being removed; retry", vol.GetName())
 		default:
-			if err := prepareVolume(dir, vol); err != nil {
-				return nil, unavailable("volume %s: %v", vol.GetName(), err)
+			if err := s.prepareVolume(rec.Ref.ID, vol); err != nil {
+				return nil, statusOr(err, "volume %s: %v", vol.GetName(), err)
 			}
 			if err := c.AddDisk(ctx, diskConfig(vol)); err != nil {
 				return nil, unavailable("adding volume %s: %v", vol.GetName(), err)
 			}
 		}
-	} else if err := prepareVolume(dir, vol); err != nil {
-		return nil, unavailable("volume %s: %v", vol.GetName(), err)
+	} else if err := s.prepareVolume(rec.Ref.ID, vol); err != nil {
+		return nil, statusOr(err, "volume %s: %v", vol.GetName(), err)
 	}
 	if i < 0 {
 		spec.Volumes = append(spec.Volumes, proto.CloneOf(vol))

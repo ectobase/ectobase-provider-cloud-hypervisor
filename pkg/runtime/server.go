@@ -51,6 +51,11 @@ type Config struct {
 	// absolute, and short enough for the sockets in a machine's directory
 	// (at most 107 bytes for StateDir/vm/<63-byte id>/migrate.sock).
 	StateDir string
+	// ScratchDir holds the machines' EmptyDisks, allocated in full, in
+	// <ScratchDir>/<id>/. Absolute; default <StateDir>/scratch. Best on a
+	// filesystem of its own, so scratch disks cannot fill the records'
+	// filesystem.
+	ScratchDir string
 	// CloudHypervisor is the VMM binary, an absolute path. Required.
 	CloudHypervisor string
 	// Firmware is the VMs' firmware (OVMF-cloud-hypervisor's CLOUDHV.fd).
@@ -93,6 +98,9 @@ type MigrationConfig struct {
 }
 
 func (c Config) withDefaults() Config {
+	if c.ScratchDir == "" && c.StateDir != "" {
+		c.ScratchDir = filepath.Join(c.StateDir, "scratch")
+	}
 	if c.GracefulStopTimeout == 0 {
 		c.GracefulStopTimeout = DefaultGracefulStopTimeout
 	}
@@ -172,6 +180,12 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	if err := checkStateDir(cfg.StateDir); err != nil {
 		return nil, fmt.Errorf("runtime: Config.StateDir: %w", err)
+	}
+	if !filepath.IsAbs(cfg.ScratchDir) {
+		return nil, fmt.Errorf("runtime: Config.ScratchDir %q must be an absolute path", cfg.ScratchDir)
+	}
+	if err := os.MkdirAll(cfg.ScratchDir, 0o700); err != nil {
+		return nil, fmt.Errorf("runtime: Config.ScratchDir: %w", err)
 	}
 	if _, err := os.Stat(cfg.Firmware); err != nil {
 		return nil, fmt.Errorf("runtime: firmware: %w", err)
@@ -432,6 +446,7 @@ func (s *Server) adopt(ctx context.Context) error {
 			// A directory without a record: a Create that crashed before
 			// its first save, or a Delete that crashed midway.
 			_ = s.cfg.Launcher.Kill(ctx, id)
+			_ = os.RemoveAll(s.scratchDir(id))
 			_ = s.store.Remove(id)
 			continue
 		}
@@ -490,4 +505,13 @@ func (s *Server) adopt(ctx context.Context) error {
 // failedPrecondition refuses a call the machine's state does not allow.
 func failedPrecondition(format string, args ...any) error {
 	return status.Errorf(codes.FailedPrecondition, format, args...)
+}
+
+// statusOr is err when it carries a gRPC status (a RESOURCE_EXHAUSTED
+// scratch disk, say), and UNAVAILABLE otherwise.
+func statusOr(err error, format string, args ...any) error {
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	return unavailable(format, args...)
 }

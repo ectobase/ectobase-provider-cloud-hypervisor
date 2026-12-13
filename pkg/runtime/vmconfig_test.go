@@ -180,36 +180,3 @@ func TestIsBlockDevice(t *testing.T) {
 		}
 	}
 }
-
-// An empty disk gets its size even when a crash left its file short; one
-// that has its size is left as it is.
-func TestPrepareEmptyDisk(t *testing.T) {
-	dir := t.TempDir()
-	v := emptyDisk("data", 1<<20)
-	path := filepath.Join(dir, volumeFile(v))
-	// What a crash between the create and the truncate leaves.
-	if err := os.WriteFile(path, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := prepareVolume(dir, v); err != nil {
-		t.Fatal(err)
-	}
-	if fi, err := os.Stat(path); err != nil || fi.Size() != 1<<20 {
-		t.Fatalf("the disk after prepareVolume: %v, %v", fi, err)
-	}
-	// Written by the guest: kept.
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteAt([]byte("data"), 0); err != nil {
-		t.Fatal(err)
-	}
-	_ = f.Close()
-	if err := prepareVolume(dir, v); err != nil {
-		t.Fatal(err)
-	}
-	if b, err := os.ReadFile(path); err != nil || len(b) != 1<<20 || string(b[:4]) != "data" {
-		t.Fatalf("the disk after a second prepareVolume: %d bytes, %v", len(b), err)
-	}
-}

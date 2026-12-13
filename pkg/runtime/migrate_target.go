@@ -120,7 +120,7 @@ func (s *Server) PrepareMigration(ctx context.Context, req *machinev1alpha1.Prep
 		return nil, unavailable("machine %s: %v", id, err)
 	}
 	if err := s.prepareDir(ctx, rec, spec); err != nil {
-		return nil, unavailable("preparing machine %s: %v", id, err)
+		return nil, statusOr(err, "preparing machine %s: %v", id, err)
 	}
 	if err := s.startUnit(ctx, id, spec); err != nil {
 		return nil, unavailable("starting machine %s: %v", id, err)

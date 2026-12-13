@@ -98,14 +98,8 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
 	}
 	id := rec.Ref.ID
-	if !rec.Created {
-		return nil, failedPrecondition("machine %s is not running", id)
-	}
-	if st, err := s.cfg.Launcher.Status(ctx, id); err != nil || st.State != launcher.Running {
-		return nil, failedPrecondition("machine %s is not running", id)
-	}
-	if info, err := s.client(id).Info(ctx); err != nil || info.State != chapi.StateRunning {
-		return nil, failedPrecondition("machine %s is not running", id)
+	if err := s.checkRunning(ctx, rec); err != nil {
+		return nil, err
 	}
 	// No migration runs: a leftover relay unit and the files of an earlier
 	// (ended) migration go.
@@ -141,6 +135,39 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	}
 	s.goBackground("send/"+id, func(ctx context.Context) { s.send(ctx, id) })
 	return &machinev1alpha1.MigrateResponse{Migration: migrationStatus(rec.Migration)}, nil
+}
+
+// checkRunning checks that rec's guest runs, for Migrate. A machine that
+// is powered off, or whose VMM ended, moves offline only: UNSUPPORTED,
+// which core's poollet takes as this attempt's definitive answer and
+// reports Failed (poollet.Classify). A plain FAILED_PRECONDITION, or
+// UNAVAILABLE, it would retry as transient: those are for a machine still
+// being created, a paused guest (a failed send resumes it), and a VMM or
+// manager that does not answer.
+func (s *Server) checkRunning(ctx context.Context, rec *vmstate.Record) error {
+	id := rec.Ref.ID
+	if !rec.Created {
+		return failedPrecondition("machine %s is still being created", id)
+	}
+	st, err := s.cfg.Launcher.Status(ctx, id)
+	if err != nil {
+		return unavailable("%v", err)
+	}
+	if st.State != launcher.Running {
+		return eristatus.Unsupported("machine %s is not running: its VMM ended (%s); it can move offline only", id, exitString(st))
+	}
+	info, err := s.client(id).Info(ctx)
+	switch {
+	case errors.Is(err, chapi.ErrNotCreated):
+		return eristatus.Unsupported("machine %s is not running: its VMM has no VM; it can move offline only", id)
+	case err != nil:
+		return unavailable("machine %s: %v", id, err)
+	case info.State == chapi.StateCreated, info.State == chapi.StateShutdown:
+		return eristatus.Unsupported("machine %s is not running: it is powered off; it can move offline only", id)
+	case info.State != chapi.StateRunning:
+		return failedPrecondition("machine %s is %s, not running", id, info.State)
+	}
+	return nil
 }
 
 // removeFiles removes names from dir, durably.

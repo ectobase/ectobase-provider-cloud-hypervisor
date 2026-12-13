@@ -204,6 +204,28 @@ func TestMigrateRefusals(t *testing.T) {
 	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: tgt, TargetEndpoint: "ch-migrate://127.0.0.1:1/x"}); eristatus.Reason(err) != eristatus.ReasonModeConflict {
 		t.Errorf("Migrate of a target: %v, want MODE_CONFLICT", err)
 	}
+	// A machine that is powered off, or whose VMM ended, moves offline only:
+	// UNSUPPORTED, which the poollet takes as this attempt's definitive
+	// answer (poollet.Classify), not as a transient one to retry.
+	off := ref(unique("m"), unique("machine"), 1)
+	offSpec := spec("")
+	offSpec.Power = machinev1alpha1.Power_POWER_OFF
+	h.create(t, off, active, offSpec)
+	h.wait(t, off.Id, "STOPPED", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: off, TargetEndpoint: "ch-migrate://127.0.0.1:1/x"}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "not running") {
+		t.Errorf("Migrate of a stopped machine: %v, want UNSUPPORTED", err)
+	}
+	dead := ref(unique("m"), unique("machine"), 1)
+	h.create(t, dead, active, spec(""))
+	h.wait(t, dead.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	if err := h.cfg.Launcher.Kill(ctx, dead.Id); err != nil {
+		t.Fatal(err)
+	}
+	h.wait(t, dead.Id, "TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: dead, TargetEndpoint: "ch-migrate://127.0.0.1:1/x"}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "not running") {
+		t.Errorf("Migrate of a machine whose VMM is gone: %v, want UNSUPPORTED", err)
+	}
+
 	// A target that refuses the token: the migration FAILED, the source
 	// runs on.
 	h.wait(t, plain.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))

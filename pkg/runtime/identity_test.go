@@ -4,12 +4,15 @@
 package runtime
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/version"
 )
 
@@ -87,5 +90,32 @@ func TestMigrationGroup(t *testing.T) {
 	}
 	if _, err := cpuIdentity(strings.NewReader("")); err == nil {
 		t.Fatal("an empty cpuinfo was accepted")
+	}
+}
+
+// The binary and the firmware are resolved through symlinks at startup:
+// the migration group describes what the VMs run, though a link (a
+// profile, a current-system path) moves on later.
+func TestSymlinksAreResolvedAtStartup(t *testing.T) {
+	h := newHost(t, nil)
+	links := chtest.ShortDir(t, "links-")
+	ch, fw := filepath.Join(links, "cloud-hypervisor"), filepath.Join(links, "CLOUDHV.fd")
+	if err := os.Symlink(h.env.CloudHypervisor, ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(h.env.Firmware, fw); err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.CloudHypervisor, h.cfg.Firmware = ch, fw
+	h.restart(t)
+	wantCH, _ := filepath.EvalSymlinks(h.env.CloudHypervisor)
+	wantFW, _ := filepath.EvalSymlinks(h.env.Firmware)
+	if h.srv.cfg.CloudHypervisor != wantCH || h.srv.cfg.Firmware != wantFW {
+		t.Fatalf("the server runs %s with %s; want %s with %s", h.srv.cfg.CloudHypervisor, h.srv.cfg.Firmware, wantCH, wantFW)
+	}
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec(""))
+	if got, err := os.Readlink(filepath.Join(h.srv.store.Dir(r.Id), firmwareFile)); err != nil || got != wantFW {
+		t.Fatalf("the machine's firmware link: %q, %v; want %s", got, err, wantFW)
 	}
 }

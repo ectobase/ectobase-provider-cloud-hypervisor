@@ -192,8 +192,18 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err := os.MkdirAll(cfg.ScratchDir, 0o700); err != nil {
 		return nil, fmt.Errorf("runtime: Config.ScratchDir: %w", err)
 	}
-	if _, err := os.Stat(cfg.Firmware); err != nil {
+	// What the VMs run, resolved now: the migration group describes it, and
+	// a link that moves on later (a profile, a current-system path) changes
+	// neither the units' binary nor the machines' firmware link.
+	var err error
+	if cfg.Firmware, err = filepath.EvalSymlinks(cfg.Firmware); err != nil {
 		return nil, fmt.Errorf("runtime: firmware: %w", err)
+	}
+	if cfg.Firmware, err = filepath.Abs(cfg.Firmware); err != nil {
+		return nil, fmt.Errorf("runtime: firmware: %w", err)
+	}
+	if cfg.CloudHypervisor, err = filepath.EvalSymlinks(cfg.CloudHypervisor); err != nil {
+		return nil, fmt.Errorf("runtime: cloud-hypervisor: %w", err)
 	}
 	out, err := exec.CommandContext(ctx, cfg.CloudHypervisor, "--version").Output()
 	if err != nil {

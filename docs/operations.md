@@ -16,8 +16,8 @@ Run one per host, next to core's poollet: the poollet's
 | `--endpoint` | `unix:///run/ectobase/eri/machine.sock` | the ERI socket (MachineRuntime and Identity), mode 0600 |
 | `--state-dir` | `/var/lib/ectobase-ch` | `node.json`, and `vm/<id>/` per machine; at most 27 bytes (see *Short paths*) |
 | `--scratch-dir` | `<state-dir>/scratch` | the machines' `EmptyDisk`s, allocated in full; best on a filesystem of its own (see *Scratch disks*) |
-| `--firmware` | (required) | OVMF-cloud-hypervisor's `CLOUDHV.fd` |
-| `--cloud-hypervisor` | `cloud-hypervisor` on `PATH` | the v55 binary; resolved to an absolute path |
+| `--firmware` | (required) | OVMF-cloud-hypervisor's `CLOUDHV.fd`; resolved through symlinks at startup, and each VM's `firmware.fd` links to the result |
+| `--cloud-hypervisor` | `cloud-hypervisor` on `PATH` | the v55 binary; resolved through symlinks at startup, and the VM units run the result |
 | `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM (`vm.shutdown`) after this |
 | `--memory-overhead` | `67108864` (64 MiB) | bytes added to a machine's memory for its unit's `MemoryMax` |
 | `--systemd-user` | false | use the calling user's manager (development and tests only) |
@@ -150,7 +150,11 @@ There is no metadata service.
 
 ## The guest
 
-- The VM boots `--firmware` (UEFI). The volumes are attached in
+- The VM boots `--firmware` (UEFI), through `firmware.fd` in its
+  directory: cloud-hypervisor reads the firmware again at every reboot,
+  and a restarted daemon points the link at its own `--firmware`, so an
+  upgrade that moves the firmware (a new store path, the old one
+  collected) does not break a guest's reboot. The volumes are attached in
   `boot_order` (those without one after the rest, in the spec's order),
   which the firmware follows. The first volume CreateMachine named is the
   boot volume, which cannot be detached; a hot-plugged volume never is.
@@ -170,6 +174,7 @@ VM config names relatively:
 
 | Spec | File | Device |
 |---|---|---|
+| firmware | `firmware.fd`, a link to `--firmware` (as resolved at startup) | the UEFI payload; read at every boot and reboot |
 | tap interface | (none) | virtio-net on the tap's descriptors |
 | vhost-user interface | `if-<name>.sock`, a link to the NetworkNode's socket | vhost-user-net |
 | `block_path` volume | `vol-<name>.blk`, a link to the block device or file | virtio-blk, `O_DIRECT` for a block device |

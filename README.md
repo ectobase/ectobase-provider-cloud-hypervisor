@@ -50,7 +50,8 @@ Operating it: [docs/operations.md](docs/operations.md).
   - `state.json`, the record;
   - `api.sock`, `serial.sock` and `events.json` (the VMM's event monitor);
   - `config.img`;
-  - one file per device.
+  - `firmware.fd`, a link to `--firmware`;
+  - one file per device (an `EmptyDisk`'s is a link into `--scratch-dir`).
 
   The VM config names every file relatively. A migration target's VMM
   receives the source's config unchanged and finds its own devices in its

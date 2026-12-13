@@ -5,9 +5,12 @@
 // directory:
 //
 //	<root>/node.json              the epoch tracker: every subject's state
+//	<root>/lock                   the daemon's lock (runtime)
 //	<root>/vm/<id>/state.json     a machine's record
 //	<root>/vm/<id>/...            its VMM's working directory: sockets,
-//	                              config disk, device links, empty disks
+//	                              config disk, the firmware link, device
+//	                              links (an empty disk's to the scratch
+//	                              directory)
 //
 // Every file is written atomically (a temporary file, fsync, rename, fsync
 // of the directory) with mode 0600; directories are 0700.

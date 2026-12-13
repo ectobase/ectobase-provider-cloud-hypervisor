@@ -60,6 +60,12 @@ func TestParseFlags(t *testing.T) {
 	if c, err := parseFlags([]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration", "--scratch-dir=/srv/scratch"}); err != nil || c.runtime.ScratchDir != "/srv/scratch" {
 		t.Fatalf("--scratch-dir: %+v, %v", c, err)
 	}
+	if c.runtime.ScratchReserve != 0 {
+		t.Fatalf("--scratch-reserve defaults to %d, want 0 (the runtime's default)", c.runtime.ScratchReserve)
+	}
+	if c, err := parseFlags([]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration", "--scratch-reserve=1073741824"}); err != nil || c.runtime.ScratchReserve != 1<<30 {
+		t.Fatalf("--scratch-reserve: %+v, %v", c, err)
+	}
 	if c.runtime.NoSandbox || len(c.runtime.WritablePaths) != 0 {
 		t.Fatalf("sandbox defaults: %+v", c.runtime)
 	}

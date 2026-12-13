@@ -62,7 +62,8 @@ func (s *Server) scratchDir(id string) string { return filepath.Join(s.cfg.Scrat
 // finds the host's disk full halfway through, and a link to it in the
 // machine's directory. It is allocated under a temporary name and renamed
 // into place, so a crash leaves no short disk behind. A disk of another
-// size is CONFLICT before it gets here. A disk that does not fit is
+// size is CONFLICT before it gets here. A disk that does not fit, or
+// would reach into the reserve (allocateScratch), is
 // INSUFFICIENT_CAPACITY, and a scratch filesystem without fallocate
 // FAILED_PRECONDITION; both leave nothing behind, not even an empty
 // scratch directory of the machine.
@@ -80,7 +81,7 @@ func (s *Server) prepareEmptyDisk(id string, v *machinev1alpha1.Volume) error {
 	}
 	path := filepath.Join(sdir, name)
 	if fi, err := os.Stat(path); err != nil || fi.Size() != size {
-		if err := allocate(path, size); err != nil {
+		if err := s.allocateScratch(path, size); err != nil {
 			_ = os.Remove(sdir) // only when empty
 			return err
 		}
@@ -89,12 +90,13 @@ func (s *Server) prepareEmptyDisk(id string, v *machinev1alpha1.Volume) error {
 }
 
 // scratchFits is INSUFFICIENT_CAPACITY when the scratch filesystem has
-// less room than spec's EmptyDisks take together. CreateMachine asks it
-// of a new machine before it acquires or writes anything, so the
-// poollet, finding no machine, rejects the copy to another host. It reads
-// the room now: Creates of two machines may both pass it, and the later
-// allocation of one then fail (allocate: INSUFFICIENT_CAPACITY for a
-// machine that exists, which the poollet reports and retries).
+// less room than spec's EmptyDisks take together (scratchRoom: less the
+// reserve when it is the state directory's). CreateMachine asks it of a
+// new machine before it acquires or writes anything, so the poollet,
+// finding no machine, rejects the copy to another host. It reads the
+// room now: Creates of two machines may both pass it, and the later
+// allocation of one then fail (prepareEmptyDisk: INSUFFICIENT_CAPACITY
+// for a machine that exists, which the poollet reports and retries).
 func (s *Server) scratchFits(spec *machinev1alpha1.MachineSpec) error {
 	var need int64
 	for _, v := range spec.GetVolumes() {
@@ -103,14 +105,81 @@ func (s *Server) scratchFits(spec *machinev1alpha1.MachineSpec) error {
 	if need == 0 {
 		return nil
 	}
-	var st unix.Statfs_t
-	if err := unix.Statfs(s.cfg.ScratchDir, &st); err != nil {
-		return unavailable("the scratch directory %s: %v", s.cfg.ScratchDir, err)
+	free, reserve, err := s.scratchRoom()
+	if err != nil {
+		return err
 	}
-	if free := int64(st.Bavail) * st.Bsize; need > free {
-		return eristatus.InsufficientCapacity("the machine's empty disks, %d bytes, do not fit in the scratch directory %s, which has %d bytes free", need, s.cfg.ScratchDir, free)
+	if need > free-reserve {
+		return eristatus.InsufficientCapacity("the machine's empty disks, %d bytes, do not fit in the scratch directory %s, which has %d bytes free%s", need, s.cfg.ScratchDir, free, reserved(reserve))
 	}
 	return nil
+}
+
+// scratchRoom is the scratch filesystem's free bytes, and the reserve
+// that EmptyDisks leave free of them: none unless the filesystem is the
+// state directory's (scratchShared, scratchReserve).
+func (s *Server) scratchRoom() (free, reserve int64, err error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(s.cfg.ScratchDir, &st); err != nil {
+		return 0, 0, unavailable("the scratch directory %s: %v", s.cfg.ScratchDir, err)
+	}
+	free = int64(st.Bavail) * st.Bsize
+	if s.scratchShared {
+		reserve = scratchReserve(s.cfg.ScratchReserve, &st)
+	}
+	return free, reserve, nil
+}
+
+// scratchReserve is the reserve configured, of the filesystem st: none
+// when negative, and when 0 the larger of DefaultScratchReserve and 1 %
+// of the filesystem.
+func scratchReserve(configured int64, st *unix.Statfs_t) int64 {
+	switch {
+	case configured < 0:
+		return 0
+	case configured > 0:
+		return configured
+	}
+	return max(int64(DefaultScratchReserve), int64(st.Blocks)*st.Bsize/100)
+}
+
+// reserved says, for an error message, how much of the free space is
+// reserved.
+func reserved(reserve int64) string {
+	if reserve == 0 {
+		return ""
+	}
+	return fmt.Sprintf(", %d of them reserved for the state directory on the same filesystem", reserve)
+}
+
+// sameFilesystem reports whether a and b are on one filesystem: the same
+// device id.
+func sameFilesystem(a, b string) (bool, error) {
+	var sa, sb unix.Stat_t
+	if err := unix.Stat(a, &sa); err != nil {
+		return false, fmt.Errorf("%s: %w", a, err)
+	}
+	if err := unix.Stat(b, &sb); err != nil {
+		return false, fmt.Errorf("%s: %w", b, err)
+	}
+	return sa.Dev == sb.Dev, nil
+}
+
+// allocateScratch allocates the empty disk path of size bytes in the
+// scratch directory, short of the reserve (scratchRoom), which a
+// filesystem of its own does not keep: there the filesystem's ENOSPC
+// decides.
+func (s *Server) allocateScratch(path string, size int64) error {
+	if s.scratchShared {
+		free, reserve, err := s.scratchRoom()
+		if err != nil {
+			return err
+		}
+		if size > free-reserve {
+			return eristatus.InsufficientCapacity("an empty disk of %d bytes does not fit in the scratch directory %s, which has %d bytes free%s", size, s.cfg.ScratchDir, free, reserved(reserve))
+		}
+	}
+	return allocate(path, size)
 }
 
 // allocate makes path a file of size bytes, all of them allocated.

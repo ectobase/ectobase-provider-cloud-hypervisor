@@ -6,8 +6,10 @@ package runtime
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -304,5 +306,111 @@ func TestAttachEmptyDiskThatDoesNotFit(t *testing.T) {
 	}
 	if got := names(resp.GetMachine().GetVolumes()); len(got) != 0 {
 		t.Fatalf("volumes after the refused Attach: %v", got)
+	}
+}
+
+// sameFilesystem compares the device ids of two paths.
+func TestSameFilesystem(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	if same, err := sameFilesystem(a, b); err != nil || !same {
+		t.Fatalf("two directories of one filesystem: %v, %v", same, err)
+	}
+	if same, err := sameFilesystem(a, "/proc"); err != nil || same {
+		t.Fatalf("a directory and /proc: %v, %v", same, err)
+	}
+	if _, err := sameFilesystem(a, filepath.Join(a, "missing")); err == nil {
+		t.Fatal("a missing path: no error")
+	}
+}
+
+// The reserve: as configured, none when negative, and by default the
+// larger of DefaultScratchReserve and 1 % of the filesystem.
+func TestScratchReserve(t *testing.T) {
+	fs := func(size int64) *unix.Statfs_t { return &unix.Statfs_t{Bsize: 4096, Blocks: uint64(size / 4096)} }
+	for _, c := range []struct {
+		what       string
+		configured int64
+		st         *unix.Statfs_t
+		want       int64
+	}{
+		{"default, a small filesystem", 0, fs(1 << 30), DefaultScratchReserve},
+		{"default, a large filesystem", 0, fs(100 << 30), (100 << 30) / 100},
+		{"configured", 1 << 20, fs(100 << 30), 1 << 20},
+		{"none", -1, fs(100 << 30), 0},
+	} {
+		if got := scratchReserve(c.configured, c.st); got != c.want {
+			t.Errorf("%s: %d, want %d", c.what, got, c.want)
+		}
+	}
+}
+
+// A scratch directory on the state directory's filesystem keeps the
+// reserve free: scratchFits counts it, and so does prepareEmptyDisk
+// (an Attach, a Create resumed), which then leaves nothing behind. On a
+// filesystem of its own the scratch directory keeps none.
+func TestScratchKeepsTheReserve(t *testing.T) {
+	s := scratchServer(t)
+	if err := os.MkdirAll(s.cfg.ScratchDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	free := avail(t, s.cfg.ScratchDir)
+	s.cfg.ScratchReserve = free / 2
+	big := spec("", emptyDisk("big", free/4*3))
+	s.scratchShared = false
+	if err := s.scratchFits(big); err != nil {
+		t.Fatalf("a scratch directory of its own, a disk of 3/4 of the free space: %v", err)
+	}
+	s.scratchShared = true
+	if err := s.scratchFits(big); !isInsufficientCapacity(err) {
+		t.Fatalf("a shared scratch directory, a disk of 3/4 of the free space and half reserved: %v, want RESOURCE_EXHAUSTED/INSUFFICIENT_CAPACITY", err)
+	}
+	if err := s.scratchFits(spec("", emptyDisk("small", 1<<20))); err != nil {
+		t.Fatalf("a shared scratch directory, a small disk: %v", err)
+	}
+	id := "m1"
+	if err := os.MkdirAll(s.store.Dir(id), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	v := big.GetVolumes()[0]
+	if err := s.prepareVolume(id, v); !isInsufficientCapacity(err) {
+		t.Fatalf("prepareVolume of a disk into the reserve: %v, want RESOURCE_EXHAUSTED/INSUFFICIENT_CAPACITY", err)
+	}
+	for _, p := range []string{s.scratchDir(id), filepath.Join(s.store.Dir(id), volumeFile(v))} {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s after the refused disk: %v", p, err)
+		}
+	}
+}
+
+// The daemon warns at startup when the scratch directory shares the state
+// directory's filesystem, and keeps quiet when it has one of its own.
+func TestSharedScratchWarns(t *testing.T) {
+	h := newHost(t, nil)
+	logs := &logBuffer{}
+	h.cfg.Log = slog.New(slog.NewTextHandler(logs, nil))
+	h.restart(t)
+	if !h.srv.scratchShared {
+		t.Fatal("the default scratch directory does not share the state directory's filesystem")
+	}
+	if !strings.Contains(logs.String(), "shares a filesystem with the state directory") {
+		t.Fatalf("no warning for a shared scratch directory; the log:\n%s", logs)
+	}
+
+	own, err := os.MkdirTemp("/dev/shm", "ectobase-scratch-")
+	if err != nil {
+		t.Skipf("no /dev/shm for a scratch directory of its own: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(own) })
+	if same, err := sameFilesystem(own, h.cfg.StateDir); err != nil || same {
+		t.Skipf("/dev/shm is the state directory's filesystem (%v)", err)
+	}
+	logs = &logBuffer{}
+	h.cfg.Log, h.cfg.ScratchDir = slog.New(slog.NewTextHandler(logs, nil)), own
+	h.restart(t)
+	if h.srv.scratchShared {
+		t.Fatalf("a scratch directory in %s shares the state directory's filesystem", own)
+	}
+	if strings.Contains(logs.String(), "shares a filesystem") {
+		t.Fatalf("a warning for a scratch directory of its own; the log:\n%s", logs)
 	}
 }

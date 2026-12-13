@@ -44,6 +44,8 @@ const (
 	DefaultMemoryOverhead      = 64 << 20
 	DefaultCallTimeout         = 10 * time.Second
 	DefaultTokenTTL            = 10 * time.Minute
+	// DefaultScratchReserve is the least ScratchReserve keeps by default.
+	DefaultScratchReserve = 64 << 20
 )
 
 // Config configures a Server.
@@ -64,6 +66,12 @@ type Config struct {
 	// filesystem of its own, so scratch disks cannot fill the records'
 	// filesystem.
 	ScratchDir string
+	// ScratchReserve is how many bytes EmptyDisks leave free on the
+	// scratch filesystem when it is also StateDir's, so that the records
+	// can still be written: 0 is the larger of DefaultScratchReserve and
+	// 1 % of the filesystem, a negative value none. A ScratchDir on a
+	// filesystem of its own keeps none.
+	ScratchReserve int64
 	// CloudHypervisor is the VMM binary, an absolute path. Required.
 	CloudHypervisor string
 	// Firmware is the VMs' firmware (OVMF-cloud-hypervisor's CLOUDHV.fd).
@@ -176,6 +184,9 @@ type Server struct {
 	relayUnsandboxed bool
 	// lock holds the state directory (lockStateDir) until Close.
 	stateLock *os.File
+	// scratchShared: the scratch directory is on the state directory's
+	// filesystem, and EmptyDisks keep the reserve free (scratchRoom).
+	scratchShared bool
 }
 
 // New opens the state directory, restores the epoch tracker, and
@@ -243,6 +254,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err := checkStateOwned(ctx, store, cfg.Launcher); err != nil {
 		return nil, fmt.Errorf("runtime: %w", err)
 	}
+	shared, err := sameFilesystem(cfg.StateDir, cfg.ScratchDir)
+	if err != nil {
+		return nil, fmt.Errorf("runtime: Config.ScratchDir: %w", err)
+	}
 	subjects, err := store.LoadSubjects()
 	if err != nil {
 		return nil, err
@@ -257,11 +272,20 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	s := &Server{
 		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
 		tracker: tracker, locks: map[string]*machineLock{}, bg: map[string]*task{}, exited: map[string]bool{},
-		execs:     map[string]context.CancelCauseFunc{},
-		stateLock: lock,
-		group:     group,
+		execs:         map[string]context.CancelCauseFunc{},
+		stateLock:     lock,
+		group:         group,
+		scratchShared: shared,
 	}
 	ok = true // s.Close lets go of the lock from here on
+	if shared {
+		_, reserve, err := s.scratchRoom()
+		if err != nil {
+			s.Close()
+			return nil, err
+		}
+		s.log.Warn("the scratch directory shares a filesystem with the state directory: scratch disks could fill the filesystem the records are written to, and keep a reserve free; give the scratch directory a filesystem of its own", "scratch-dir", cfg.ScratchDir, "state-dir", cfg.StateDir, "reserve-bytes", reserve)
+	}
 	if err := s.adopt(ctx); err != nil {
 		s.Close()
 		return nil, err

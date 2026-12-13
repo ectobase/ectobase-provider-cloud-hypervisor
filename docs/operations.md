@@ -16,6 +16,7 @@ Run one per host, next to core's poollet: the poollet's
 | `--endpoint` | `unix:///run/ectobase/eri/machine.sock` | the ERI socket (MachineRuntime and Identity), mode 0600 |
 | `--state-dir` | `/var/lib/ectobase-ch` | `node.json`, and `vm/<id>/` per machine; at most 27 bytes (see *Short paths*) |
 | `--scratch-dir` | `<state-dir>/scratch` | the machines' `EmptyDisk`s, allocated in full; best on a filesystem of its own (see *Scratch disks*) |
+| `--scratch-reserve` | `0` (the larger of 64 MiB and 1 % of the filesystem) | bytes the `EmptyDisk`s leave free when `--scratch-dir` is on `--state-dir`'s filesystem; negative: none (see *Scratch disks*) |
 | `--firmware` | (required) | OVMF-cloud-hypervisor's `CLOUDHV.fd`; resolved through symlinks at startup, and each VM's `firmware.fd` links to the result |
 | `--cloud-hypervisor` | `cloud-hypervisor` on `PATH` | the v55 binary; resolved through symlinks at startup, and the VM units run the result |
 | `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM (`vm.shutdown`) after this. Keep it well below core's offline-migration stop timeout (`--offline-stop-timeout` of the controller manager, 2 min by default): past that, core fences the source anyway, while its guest may still be shutting down |
@@ -305,6 +306,18 @@ once. Give `--scratch-dir` a filesystem of its own, so scratch disks
 cannot fill the filesystem of `--state-dir` (`node.json`, the records, the
 config disks, the event monitors), which the daemon needs to write. The
 state directory itself needs a few MiB per machine.
+
+The default `--scratch-dir`, `<state-dir>/scratch`, does share it. When
+the two directories have the same device id (`stat`), the daemon logs a
+warning at startup ("the scratch directory shares a filesystem with the
+state directory"), and `EmptyDisk`s leave `--scratch-reserve` bytes free:
+by default the larger of 64 MiB and 1 % of the filesystem; a negative
+value keeps none. A disk that would reach into the reserve is
+`INSUFFICIENT_CAPACITY`, in CreateMachine's check as well as at
+allocation (a Create resumed, AttachVolume, PrepareMigration). It
+bounds what scratch disks take, not what other writers put on that
+filesystem. A scratch directory on a filesystem of its own keeps no
+reserve: its disks may fill it.
 
 A machine created by an earlier version keeps its `EmptyDisk` as a sparse
 file in its own directory.

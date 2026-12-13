@@ -21,6 +21,7 @@ import (
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/version"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 )
 
 // The Identity capabilities (identity.proto).
@@ -94,15 +95,15 @@ func migrationGroup(chVersion, firmware string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return MigrationGroup(cpu, chVersion, fw), nil
+	return MigrationGroup(cpu, chVersion, migration.ProtocolVersion, fw), nil
 }
 
 // MigrationGroup is the migration-group capability: the SHA-256 of the
-// CPU identity (cpuIdentity), the VMM's version line and the firmware's
-// digest.
-func MigrationGroup(cpu, chVersion string, firmware []byte) string {
+// CPU identity (cpuIdentity), the VMM's version line, the relays'
+// protocol version (migration.ProtocolVersion) and the firmware's digest.
+func MigrationGroup(cpu, chVersion, relayProtocol string, firmware []byte) string {
 	fw := sha256.Sum256(firmware)
-	sum := sha256.Sum256([]byte(cpu + "ch=" + chVersion + "\nfirmware=" + hex.EncodeToString(fw[:]) + "\n"))
+	sum := sha256.Sum256([]byte(cpu + "ch=" + chVersion + "\nrelay=" + relayProtocol + "\nfirmware=" + hex.EncodeToString(fw[:]) + "\n"))
 	return hex.EncodeToString(sum[:])
 }
 

@@ -70,14 +70,16 @@ func TestMigrationGroup(t *testing.T) {
 	if want := "vendor=AuthenticAMD\nfamily=25\nmodel=97\nstepping=2\nflags=avx2,fpu,sse2,vme\n"; cpu != want {
 		t.Fatalf("cpuIdentity = %q, want %q", cpu, want)
 	}
-	g := MigrationGroup(cpu, "cloud-hypervisor v55.0.0", []byte("fw"))
+	g := MigrationGroup(cpu, "cloud-hypervisor v55.0.0", "2", []byte("fw"))
 	if len(g) != 64 {
 		t.Fatalf("group %q", g)
 	}
 	for _, other := range []string{
-		MigrationGroup(cpu, "cloud-hypervisor v56.0.0", []byte("fw")),
-		MigrationGroup(cpu, "cloud-hypervisor v55.0.0", []byte("fw2")),
-		MigrationGroup(strings.Replace(cpu, "avx2,", "", 1), "cloud-hypervisor v55.0.0", []byte("fw")),
+		MigrationGroup(cpu, "cloud-hypervisor v56.0.0", "2", []byte("fw")),
+		MigrationGroup(cpu, "cloud-hypervisor v55.0.0", "2", []byte("fw2")),
+		MigrationGroup(strings.Replace(cpu, "avx2,", "", 1), "cloud-hypervisor v55.0.0", "2", []byte("fw")),
+		// Another relay protocol: the relays could not speak to each other.
+		MigrationGroup(cpu, "cloud-hypervisor v55.0.0", "3", []byte("fw")),
 	} {
 		if other == g {
 			t.Fatal("a difference did not split the group")

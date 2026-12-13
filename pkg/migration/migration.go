@@ -53,10 +53,16 @@ import (
 // Scheme is the endpoints' URL scheme.
 const Scheme = "ch-migrate"
 
+// ProtocolVersion is the relays' protocol: the route line, the token
+// handshake and the markers. Two hosts whose relays speak different
+// versions cannot migrate between them, so it is part of the migration
+// group.
+const ProtocolVersion = "2"
+
 // routePrefix starts the line that routes a connection; handshake starts
 // the token line inside TLS.
 const (
-	routePrefix = "ECTOBASE-CH-MIGRATE/2 "
+	routePrefix = "ECTOBASE-CH-MIGRATE/" + ProtocolVersion + " "
 	handshake   = "TOKEN "
 )
 

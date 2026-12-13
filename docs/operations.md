@@ -535,10 +535,13 @@ Identity advertises `eri.ectobase.dev/migration-group`. It is the SHA-256
 of:
 - the first processor's vendor, family, model, stepping and CPU flags
   (sorted, deduplicated) from `/proc/cpuinfo`;
-- the `cloud-hypervisor --version`;
-- the firmware's SHA-256.
+- the `cloud-hypervisor --version` of the binary `--cloud-hypervisor`
+  resolves to;
+- the relays' protocol version (`2`, as in `ECTOBASE-CH-MIGRATE/2`): hosts
+  whose relays cannot speak to each other never pair;
+- the SHA-256 of the firmware `--firmware` resolves to.
 
 Core live-migrates only between hosts of one group. It is strict: any
-difference in CPU flags, the cloud-hypervisor version or the firmware
-splits the group. Hosts of different groups still migrate offline.
+difference in CPU flags, the cloud-hypervisor version, the relay protocol
+or the firmware splits the group. Hosts of different groups still migrate offline.
 `eri.ectobase.dev/device-kinds` is `DEVICE_KIND_TAP,DEVICE_KIND_VHOST_USER`.

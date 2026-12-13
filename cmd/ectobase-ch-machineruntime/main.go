@@ -36,6 +36,9 @@ const usage = "usage: ectobase-ch-machineruntime --firmware=CLOUDHV.fd [--endpoi
 	"[--systemd-user] [--unit-prefix=PREFIX] [--slice=SLICE] [--log-level=info]"
 
 func runMain(args []string) int {
+	if len(args) > 0 && args[0] == "roll-forward" {
+		return rollForward(args[1:])
+	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, usage)

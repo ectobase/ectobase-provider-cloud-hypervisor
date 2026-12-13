@@ -16,9 +16,12 @@ import (
 
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
+	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
 
 // fakeRelay writes an executable named ectobase-ch-relay into dir.
@@ -151,5 +154,38 @@ func TestRun(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("run did not return")
+	}
+}
+
+// roll-forward records complete-acked for a migration stuck after
+// Complete, in the state directory it names.
+func TestRollForwardCommand(t *testing.T) {
+	state := t.TempDir()
+	store, err := vmstate.Open(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveSubjects(map[string]subject.SubjectState{}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &vmstate.Record{Ref: vmstate.Ref{ID: "m1", MachineID: "machine", Epoch: 1}, Mode: subject.Active,
+		Migration: &vmstate.Migration{Phase: "MIGRATION_PHASE_RUNNING", TargetEndpoint: "ch-migrate://h:1/t"}}
+	if err := store.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	if code := runMain([]string{"roll-forward", "--state-dir=" + state, "m1"}); code == 0 {
+		t.Fatal("roll-forward without complete-forwarded succeeded")
+	}
+	if err := os.WriteFile(filepath.Join(store.Dir("m1"), migration.ForwardedFile), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := runMain([]string{"roll-forward", "--state-dir=" + state, "m1"}); code != 0 {
+		t.Fatalf("roll-forward: exit %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(store.Dir("m1"), migration.AckedFile)); err != nil {
+		t.Fatalf("complete-acked: %v", err)
+	}
+	if code := runMain([]string{"roll-forward", "--state-dir=" + state}); code != 2 {
+		t.Fatalf("roll-forward without an id: exit %d, want 2", code)
 	}
 }

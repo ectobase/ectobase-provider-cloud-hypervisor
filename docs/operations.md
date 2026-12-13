@@ -451,20 +451,63 @@ The source cannot tell whether the target resumed.
 
 **Do not** thaw the source VMM (`systemctl thaw`) or kill its relay to
 "unstick" it. A thawed source VMM whose connection is closed resumes the
-guest, and then both hosts run it on the same disks. Do not delete the
-target's VMM by hand either.
+guest, and then both hosts run it on the same disks.
 
-**Resolve it** by annotating the Machine with
-`compute.ectobase.dev/recover: "<N>"`, where `<N>` is the Machine's
-`status.epoch` (the source's epoch). Core's recovery then:
-- ends the migration;
-- fences epoch N, whose grants are the source's;
-- advances the Machine to a new epoch, skipping the burned target epoch.
+There are two resolutions. Which one depends on the target (step 3).
+
+**The target has `migration-receive-finished`: roll forward.** The target
+runs the guest, with its memory and its disks: the migration did succeed,
+only its answer was lost. This loses nothing. Applies when the source
+VMM is frozen or gone and its guest never resumed (the first two
+messages). On the source host, run:
+
+```
+ectobase-ch-machineruntime roll-forward --state-dir=<state-dir> <id>
+```
+
+It records `complete-acked` in `<state-dir>/vm/<id>/`, as the source relay
+would have on the target's OK, and refuses a migration whose Complete was
+never forwarded. The daemon (running, or when it starts) then reports the
+migration SUCCEEDED, and core rolls forward and promotes the target as
+after any migration. The source VMM stays frozen until core's
+DeleteMachine of the source kills it. Writing `complete-acked` by hand
+(any content) does the same. Never roll forward without
+`migration-receive-finished` on the target.
+
+**Otherwise: recover, after the target VMM is dead.** The target has
+`migration-receive-failed`, or nothing, or the source guest resumed (the
+third message), or the target host cannot be reached. Recovery does not
+stop the target's VMM: core fences the source's epoch at the storage, not
+the burned target's, and a target VMM that still runs keeps writing to
+the disks while the recovered machine writes to them too. So:
+
+1. **Make sure the target VMM is dead first.** On the target host, kill
+   its unit:
+   `systemctl kill --signal=SIGKILL ectobase-vm-<target id>.service`,
+   and check that `systemctl show -p ActiveState ectobase-vm-<target id>.service`
+   is no longer `active`. If the target host cannot be reached, fence it
+   or power it off (out of band: IPMI, the hypervisor, the switch port)
+   before going on.
+2. Annotate the Machine with `compute.ectobase.dev/recover: "<N>"`, where
+   `<N>` is the Machine's `status.epoch` (the source's epoch). Core's
+   recovery then:
+   - ends the migration;
+   - fences epoch N, whose grants are the source's;
+   - advances the Machine to a new epoch, skipping the burned target epoch.
 
 The guest restarts on a new placement from its volumes; anything only in
-memory is lost. The source's DeleteMachine kills the frozen VMM, then its
-relay, then thaws the unit. The target epoch is released. See core's
-recovery spec (the annotation, §3) and migration spec (§3.8).
+memory is lost. If the source guest resumed after the send (the third
+message), both hosts may have written to the disks: check the guest's
+filesystems after the restart. The source's DeleteMachine kills the frozen
+VMM, then its relay, then thaws the unit. The target epoch is released.
+See core's recovery spec (the annotation, §3) and migration spec (§3.8).
+
+**Do not stop the hosts while a migration is stranded.** A host shutdown,
+a reboot, or `systemctl stop ectobase-vms.slice` kills every VM and relay
+unit. On the target, that ends the guest that may be the only copy with
+its memory: a roll forward is then no longer possible, only a recovery
+from the volumes. On the source it ends the frozen VMM and its relay; the
+markers stay, and the migration stays stuck. Resolve the migration first.
 
 ### The freezer check
 

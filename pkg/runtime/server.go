@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -374,14 +375,19 @@ func (s *Server) saveSubjects() error {
 	return s.store.SaveSubjects(all)
 }
 
-// withSubject runs fn on the tracker and persists subj's new state; if
-// that fails, subj's state is rolled back and the call is Unavailable.
+// withSubject runs fn on the tracker and persists subj's new state, when
+// it changed; if that fails, subj's state is rolled back and the call is
+// Unavailable. A call that changed nothing (a repeated Create, which the
+// poollet sends every resync) writes nothing.
 func (s *Server) withSubject(subj string, fn func(*subject.Tracker) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	before, had := s.tracker.Snapshot(subj)
 	if err := fn(s.tracker); err != nil {
 		return err
+	}
+	if after, has := s.tracker.Snapshot(subj); has == had && reflect.DeepEqual(after, before) {
+		return nil
 	}
 	if err := s.saveSubjects(); err != nil {
 		if had {

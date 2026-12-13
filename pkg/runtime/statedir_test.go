@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
@@ -104,4 +105,38 @@ func TestTheStateDirIsLocked(t *testing.T) {
 	}
 	// Closed, the server lets go of it.
 	h.restart(t)
+}
+
+// inode is path's inode: node.json is replaced (renamed over) at each save.
+func inode(t *testing.T, path string) uint64 {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Sys().(*syscall.Stat_t).Ino
+}
+
+// node.json is written only when a subject's state changed: a repeated
+// Create, which the poollet sends every resync, writes nothing.
+func TestNodeJSONIsSavedOnlyOnAChange(t *testing.T) {
+	h := newHost(t, nil)
+	node := filepath.Join(h.cfg.StateDir, "node.json")
+	r := ref(unique("m"), unique("machine"), 2)
+	h.create(t, r, target, spec(""))
+	before := inode(t, node)
+	for range 3 {
+		if _, err := h.client.CreateMachine(t.Context(), &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: target, Spec: spec("")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if after := inode(t, node); after != before {
+		t.Fatal("a repeated Create rewrote node.json")
+	}
+	if _, err := h.client.DeleteMachine(t.Context(), &machinev1alpha1.DeleteMachineRequest{Ref: r}); err != nil {
+		t.Fatal(err)
+	}
+	if after := inode(t, node); after == before {
+		t.Fatal("Delete, which tombstones the holder, did not write node.json")
+	}
 }

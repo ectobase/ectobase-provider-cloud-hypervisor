@@ -143,6 +143,11 @@ requirements and the operator procedures.
   systemd manager need distinct prefixes and distinct slices. With prefixes
   that nest (`ectobase-vm-` and `ectobase-vm-x-`), the slice is what keeps
   one from stopping the other's units.
+- **`node.json` grows with every machine ever deleted.** Its tombstones
+  (released holder ids and target epochs) are never pruned: core's
+  `eri/subject` tracker has no prune for the node tier yet. The daemon
+  writes the file only when a subject changed, but each write rewrites it
+  whole.
 - **Scratch disks are ephemeral.** `EmptyDisk` contents are lost on offline
   migration and on recovery, and such machines never live-migrate.
 - **vhost-user-blk volumes do not live-migrate**, until qemu-storage-daemon

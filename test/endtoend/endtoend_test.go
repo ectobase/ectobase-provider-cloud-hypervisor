@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -38,12 +39,15 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/eritest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/runtime"
 )
 
 const (
 	active = corev1alpha1.GrantMode_GRANT_MODE_ACTIVE
 	target = corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET
+	// stateDir is hostA's MachineRuntime's --state-dir (the default; e2e.py).
+	stateDir = "/var/lib/ectobase-ch"
 )
 
 func unique(prefix string) string {
@@ -279,6 +283,22 @@ func (c *console) waitFor(t *testing.T, re *regexp.Regexp, from int) ([]string, 
 	}
 }
 
+// advances waits until the guest's counter is past n, and returns it: the
+// guest writes on.
+func (c *console) advances(t *testing.T, n int) int {
+	t.Helper()
+	deadline := time.Now().Add(time.Minute)
+	for {
+		if got := c.counter(t); got > n {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the guest's counter stays at or below %d", n)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // counter asks the guest for the counter's next block, through the
 // console.
 func (c *console) counter(t *testing.T) int {
@@ -433,7 +453,8 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	// on both hosts.
 	running(t, a, m1.Id, a, b)
 	neverTwo(t, a, b)
-	time.Sleep(3 * time.Second)
+	// The counter writes on before the move.
+	conA.advances(t, conA.counter(t)+10)
 
 	// Live to hostB at epoch 2: dual hold, migrate, promote, retire.
 	m2 := ref(2)
@@ -474,12 +495,11 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	running(t, b, m2.Id, a, b)
 	conB := b.exec(t, m2)
 	after := conB.counter(t)
-	time.Sleep(3 * time.Second)
-	later := conB.counter(t)
-	if after < before || later <= after {
-		t.Fatalf("the counter on hostB: %d before the move, %d after, %d 3 s later", before, after, later)
+	if after < before {
+		t.Fatalf("the counter on hostB: %d before the move, %d after", before, after)
 	}
-	t.Logf("counter: %d on hostA before the move, %d on hostB after it, %d 3 s later", before, after, later)
+	later := conB.advances(t, after)
+	t.Logf("counter: %d on hostA before the move, %d on hostB after it, then %d", before, after, later)
 
 	// Live back to hostA at epoch 3, cancelled before the hand-off: the
 	// migration stream is slowed by policing hostA's ingress to 40 Mbit/s.
@@ -498,9 +518,20 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	if _, err := b.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m2, TargetEndpoint: prep.GetEndpoint()}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(3 * time.Second)
+	// The stream is under way: it reached the target relay on hostA, where
+	// this test runs, and the migration still runs.
+	claimed := filepath.Join(stateDir, "vm", m3.Id, migration.ClaimedFile)
+	for deadline := time.Now().Add(time.Minute); ; {
+		if _, err := os.Stat(claimed); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the migration back never reached hostA's relay (%s)", claimed)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if m := b.wait(t, m2.Id, "the migration", func(*machinev1alpha1.Machine) bool { return true }); m.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_RUNNING {
-		t.Fatalf("the migration back, 3 s in: %v, want RUNNING", m.GetMigration())
+		t.Fatalf("the migration back, under way: %v, want RUNNING", m.GetMigration())
 	}
 	if _, err := b.mr.CancelMigration(ctx, &machinev1alpha1.CancelMigrationRequest{Ref: m2}); err != nil {
 		t.Fatal(err)
@@ -518,12 +549,8 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	b.wait(t, m2.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	running(t, b, m2.Id, a, b)
 	n1 := conB.counter(t)
-	time.Sleep(3 * time.Second)
-	n2 := conB.counter(t)
-	if n2 <= n1 {
-		t.Fatalf("the counter stopped on hostB after the rollback: %d, %d", n1, n2)
-	}
-	t.Logf("counter on hostB after the rollback: %d, 3 s later %d", n1, n2)
+	n2 := conB.advances(t, n1)
+	t.Logf("counter on hostB after the rollback: %d, then %d", n1, n2)
 
 	// Offline to hostA at epoch 4: stop, Fence, a new epoch.
 	from := len(conB.output())

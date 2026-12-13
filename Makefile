@@ -59,8 +59,13 @@ test-vm: ## Run the two-host end-to-end test with provider-ceph's krbd VolumeNod
 	$(GO) test -c -tags $(E2E_TAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
 	$(GO) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime ./cmd/ectobase-ch-relay
 	$(GO) build -tags tentacle -o $(VMTEST_BIN)/ github.com/ectobase/ectobase-provider-ceph/cmd/ectobase-ceph-volumenode
-	cd $(VMTEST_BIN) && ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" \
-		"$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-e2e.driver)/bin/nixos-test-driver"
+	# A private, short XDG_RUNTIME_DIR per run: the driver puts its VDE switch
+	# (vde1.ctl) there, and concurrent runs sharing one hang at "start all
+	# VLans".
+	rt="$$(mktemp -d /tmp/vmt.XXXX)" && trap 'rm -rf "$$rt"' EXIT && \
+		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-e2e.driver)" && \
+		cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" \
+		"$$driver/bin/nixos-test-driver"
 
 .PHONY: spike
 spike: ## The vhost-user-blk live-migration spike (plan Task 2, recorded: it fails)

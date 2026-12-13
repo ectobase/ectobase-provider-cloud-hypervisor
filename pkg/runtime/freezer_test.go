@@ -94,15 +94,15 @@ func (f *fakeLauncher) Status(_ context.Context, id string) (launcher.Status, er
 	return launcher.Status{}, nil
 }
 
-func (f *fakeLauncher) List(context.Context) ([]string, error) {
+func (f *fakeLauncher) List(context.Context) ([]launcher.Unit, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var ids []string
+	var units []launcher.Unit
 	for id := range f.units {
-		ids = append(ids, id)
+		units = append(units, launcher.Unit{ID: id, Stamp: f.specs[id].Stamp})
 	}
-	slices.Sort(ids)
-	return ids, nil
+	slices.SortFunc(units, func(a, b launcher.Unit) int { return strings.Compare(a.ID, b.ID) })
+	return units, nil
 }
 
 func TestCheckFreezer(t *testing.T) {
@@ -196,7 +196,7 @@ func TestLiveMigrationNeedsTheFreezer(t *testing.T) {
 	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: src, TargetEndpoint: "ch-relay://127.0.0.1:1/x"}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "freez") {
 		t.Fatalf("Migrate without a freezer: %v, want UNSUPPORTED naming the freezer", err)
 	}
-	if ids, err := real.List(ctx); err != nil || slices.Contains(ids, launcher.FreezerCheckID) {
+	if ids, err := real.List(ctx); err != nil || slices.Contains(launcher.IDs(ids), launcher.FreezerCheckID) {
 		t.Fatalf("the units after a failed freezer check: %v, %v", ids, err)
 	}
 }

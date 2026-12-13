@@ -91,6 +91,33 @@ VM unit. Install the relay next to the daemon, or name it with `--relay`.
   both name `ectobase-vm-x-a.service`). A daemon only lists, stops or kills
   units in its own slice.
 
+## The state directory
+
+The daemon guards the state directory, because adopting the wrong one
+would kill every VM on the host:
+- **One daemon per state directory.** It holds `<state-dir>/lock`
+  (`flock`) while it runs; a second daemon on the same directory refuses
+  to start.
+- **One daemon per endpoint.** It refuses to start when the `--endpoint`
+  socket still answers (another daemon serves it). A socket that does not
+  answer is stale and replaced. It takes the socket before it touches a
+  unit.
+- **Units are stamped.** Every VM, relay and freezer-check unit carries
+  the state directory that started it in its `Description`
+  (`ectobase VM <id> @stamp=<state-dir>`). At startup the daemon kills a
+  unit it has no record of only when the unit carries its own stamp; it
+  logs and leaves the others, and never replaces a unit stamped with
+  another state directory. Units of an earlier version carry no stamp and
+  are left too; stop one by hand when nothing needs it.
+- **A state directory without `node.json` while units run is refused.**
+  With units of its prefix in its slice and no `node.json`, the state
+  directory is not theirs: `--state-dir` changed, was emptied, or its
+  filesystem is not mounted. The daemon refuses to start and names the
+  units. A new state directory without units gets an empty `node.json` at
+  the first start. Fix the mount or the flag; never delete `node.json` to
+  get past the refusal, as it holds the epochs (tombstones included) that
+  keep stale callers stale.
+
 ## User data: the config disk
 
 Every machine gets `config.img`, a deterministic 2 MiB vfat image, attached
@@ -229,7 +256,9 @@ VMs and relay units survive a stop, restart or upgrade of the daemon. A
 restarted daemon:
 - reads the records and re-adopts the units by name;
 - kills the units with its prefix, in its slice, that it has no record of
-  (relay units and a leftover freezer check included);
+  (relay units and a leftover freezer check included), but only those
+  stamped with its own state directory (see *The state directory*); it
+  logs and leaves the others;
 - reports a machine whose VMM is gone as `TERMINATED`, and logs its exit
   status (see *A machine whose VMM is gone*);
 - starts again the stop of a machine whose desired power is off;

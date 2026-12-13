@@ -149,10 +149,14 @@ func (s *Server) startUnit(ctx context.Context, id string, spec *machinev1alpha1
 			Argv:   argv(s.cfg.CloudHypervisor),
 			Dir:    s.store.Dir(id),
 			Limits: limits(spec, s.cfg.MemoryOverhead),
+			Stamp:  s.cfg.StateDir,
 		})
 	}
 	err := start()
 	if errors.Is(err, launcher.ErrExists) {
+		if err := s.replaceable(ctx, id); err != nil {
+			return err
+		}
 		if err := s.cfg.Launcher.Kill(ctx, id); err != nil {
 			return err
 		}
@@ -387,4 +391,18 @@ func (s *Server) noteExit(id string, st launcher.Status) {
 	}
 	s.exited[id] = true
 	s.log.Warn("the VM's VMM ended", "id", id, "exit_code", st.ExitCode, "signal", st.Signal)
+}
+
+// replaceable refuses to replace unit id when another state directory
+// started it (another daemon's); an unstamped one, an earlier version's,
+// is this host's.
+func (s *Server) replaceable(ctx context.Context, id string) error {
+	st, err := s.cfg.Launcher.Status(ctx, id)
+	if err != nil {
+		return err
+	}
+	if st.Stamp != "" && st.Stamp != s.cfg.StateDir {
+		return fmt.Errorf("unit %s was started for the state directory %s, not %s: never replaced", id, st.Stamp, s.cfg.StateDir)
+	}
+	return nil
 }

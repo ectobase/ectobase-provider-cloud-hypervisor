@@ -245,6 +245,23 @@ func wait(ctx context.Context, what string, ch <-chan string) error {
 	}
 }
 
+// stampMark separates a unit's description from its stamp.
+const stampMark = " @stamp="
+
+// description is the Description of unit id stamped with stamp.
+func description(id, stamp string) string {
+	if stamp == "" {
+		return "ectobase VM " + id
+	}
+	return "ectobase VM " + id + stampMark + stamp
+}
+
+// stampOf is the stamp a Description carries, or "".
+func stampOf(desc string) string {
+	_, stamp, _ := strings.Cut(desc, stampMark)
+	return stamp
+}
+
 func (s *Systemd) Start(ctx context.Context, id string, spec Spec) error {
 	if err := checkID(id); err != nil {
 		return err
@@ -254,7 +271,7 @@ func (s *Systemd) Start(ctx context.Context, id string, spec Spec) error {
 	}
 	unit := s.Unit(id)
 	props := []sd.Property{
-		sd.PropDescription("ectobase VM " + id),
+		sd.PropDescription(description(id, spec.Stamp)),
 		sd.PropExecStart(spec.Argv, false),
 		sd.PropSlice(s.o.Slice),
 		sd.PropRemainAfterExit(true),
@@ -371,17 +388,19 @@ func (s *Systemd) Status(ctx context.Context, id string) (Status, error) {
 	if u["LoadState"] != "loaded" {
 		return Status{State: Unknown}, nil
 	}
+	desc, _ := u["Description"].(string)
+	stamp := stampOf(desc)
 	switch u["ActiveState"] {
 	case "active", "activating", "reloading", "deactivating":
 		if u["SubState"] != "exited" {
-			return Status{State: Running, Frozen: u["FreezerState"] == "frozen"}, nil
+			return Status{State: Running, Frozen: u["FreezerState"] == "frozen", Stamp: stamp}, nil
 		}
 	}
 	p, err := s.serviceProperties(ctx, unit)
 	if err != nil {
 		return Status{}, fmt.Errorf("reading %s: %w", unit, err)
 	}
-	st := Status{State: Exited}
+	st := Status{State: Exited, Stamp: stamp}
 	switch asInt(p["ExecMainCode"]) {
 	case cldKilled, cldDumped:
 		st.Signal = int(asInt(p["ExecMainStatus"]))
@@ -399,12 +418,13 @@ func (s *Systemd) serviceProperties(ctx context.Context, unit string) (p map[str
 	return p, err
 }
 
-// List returns the ids of the loaded units that are this launcher's: their
-// name is <Prefix><id>.service with a valid id, and they are in Slice.
+// List returns the loaded units that are this launcher's, with their
+// stamps: their name is <Prefix><id>.service with a valid id, and they are
+// in Slice.
 // The slice tells them apart from another launcher's whose prefix extends
 // this one's (ectobase-vm- and ectobase-vm-x-): two launchers on one
 // manager whose prefixes nest need distinct slices.
-func (s *Systemd) List(ctx context.Context) ([]string, error) {
+func (s *Systemd) List(ctx context.Context) ([]Unit, error) {
 	var units []sd.UnitStatus
 	err := s.call(ctx, func(c dbusConn) (err error) {
 		units, err = c.ListUnitsByPatternsContext(ctx, nil, []string{s.o.Prefix + "*.service"})
@@ -413,7 +433,7 @@ func (s *Systemd) List(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing units: %w", err)
 	}
-	var ids []string
+	var ours []Unit
 	for _, u := range units {
 		if u.LoadState != "loaded" {
 			continue
@@ -436,9 +456,9 @@ func (s *Systemd) List(ctx context.Context) ([]string, error) {
 		if p["Slice"] != s.o.Slice {
 			continue
 		}
-		ids = append(ids, id)
+		ours = append(ours, Unit{ID: id, Stamp: stampOf(u.Description)})
 	}
-	return ids, nil
+	return ours, nil
 }
 
 // ours refuses a loaded unit of id that is in another slice: another

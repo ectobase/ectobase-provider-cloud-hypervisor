@@ -88,11 +88,11 @@ func newHost(t *testing.T, ca *certtest.CA) *host {
 	t.Cleanup(func() {
 		// Whatever the test left running.
 		ctx := context.Background()
-		ids, err := l.List(ctx)
+		units, err := l.List(ctx)
 		if err != nil {
 			t.Logf("cleanup: listing the units: %v", err)
 		}
-		for _, id := range ids {
+		for _, id := range launcher.IDs(units) {
 			if err := l.Kill(ctx, id); err != nil {
 				t.Logf("cleanup: killing %s: %v", id, err)
 			}

@@ -229,7 +229,7 @@ func TestList(t *testing.T) {
 	}
 	f.service["ectobase-vm-x-c.service"] = map[string]any{"Slice": "other.slice"}
 	ids, err := newSystemd(f, SystemdOptions{}).List(t.Context())
-	if err != nil || !slices.Equal(ids, []string{"a", "b"}) {
+	if err != nil || !slices.Equal(ids, []Unit{{ID: "a"}, {ID: "b"}}) {
 		t.Fatalf("List = %v, %v", ids, err)
 	}
 }
@@ -368,7 +368,8 @@ func TestRelayUnits(t *testing.T) {
 	for _, u := range []string{"a", "a:relay", "b:other"} {
 		f.service["ectobase-vm-"+u+".service"] = map[string]any{"Slice": "ectobase-vms.slice"}
 	}
-	ids, err := s.List(t.Context())
+	units, err := s.List(t.Context())
+	ids := IDs(units)
 	if err != nil || !slices.Equal(ids, []string{"a", "a:relay"}) {
 		t.Fatalf("List = %v, %v", ids, err)
 	}
@@ -453,8 +454,37 @@ func TestTheFreezerCheckIsAUnitOfItsOwn(t *testing.T) {
 	unit := "ectobase-vm-" + FreezerCheckID + ".service"
 	f.units = []sd.UnitStatus{{Name: unit, LoadState: "loaded"}}
 	f.service[unit] = map[string]any{"Slice": "ectobase-vms.slice"}
-	ids, err := s.List(t.Context())
-	if err != nil || !slices.Equal(ids, []string{FreezerCheckID}) {
-		t.Fatalf("List = %v, %v", ids, err)
+	units, err := s.List(t.Context())
+	if err != nil || !slices.Equal(IDs(units), []string{FreezerCheckID}) {
+		t.Fatalf("List = %v, %v", units, err)
+	}
+}
+
+// A unit carries its stamp (the daemon's state directory) in its
+// description; Status and List read it back.
+func TestTheStamp(t *testing.T) {
+	f := newFakeConn()
+	s := newSystemd(f, SystemdOptions{})
+	if err := s.Start(t.Context(), "m", Spec{Argv: []string{"/bin/true"}, Stamp: "/var/lib/ectobase-ch"}); err != nil {
+		t.Fatal(err)
+	}
+	desc, _ := prop(f.started["ectobase-vm-m.service"], "Description").(string)
+	if got := stampOf(desc); got != "/var/lib/ectobase-ch" {
+		t.Fatalf("Description %q has the stamp %q", desc, got)
+	}
+	f.unit["ectobase-vm-m.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "active", "SubState": "running", "Description": desc}
+	if st, err := s.Status(t.Context(), "m"); err != nil || st.Stamp != "/var/lib/ectobase-ch" {
+		t.Fatalf("Status = %+v, %v", st, err)
+	}
+	f.units = []sd.UnitStatus{
+		{Name: "ectobase-vm-m.service", LoadState: "loaded", Description: desc},
+		{Name: "ectobase-vm-old.service", LoadState: "loaded", Description: "ectobase VM old"},
+	}
+	for _, u := range []string{"m", "old"} {
+		f.service["ectobase-vm-"+u+".service"] = map[string]any{"Slice": "ectobase-vms.slice"}
+	}
+	units, err := s.List(t.Context())
+	if err != nil || !slices.Equal(units, []Unit{{ID: "m", Stamp: "/var/lib/ectobase-ch"}, {ID: "old"}}) {
+		t.Fatalf("List = %v, %v", units, err)
 	}
 }

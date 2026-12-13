@@ -58,7 +58,7 @@ func TestUserManager(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	spec := func(script string) launcher.Spec {
-		return launcher.Spec{Argv: []string{sh, "-c", script}, Dir: dir, Limits: launcher.Limits{MemoryMax: 64 << 20, CPUQuota: time.Second, CPUWeight: 100}}
+		return launcher.Spec{Argv: []string{sh, "-c", script}, Dir: dir, Stamp: dir, Limits: launcher.Limits{MemoryMax: 64 << 20, CPUQuota: time.Second, CPUWeight: 100}}
 	}
 	t.Cleanup(func() {
 		for _, id := range []string{"run", "exit3", "exit0"} {
@@ -79,7 +79,7 @@ func TestUserManager(t *testing.T) {
 	if err := s.Start(ctx, "exit0", spec("exit 0")); err != nil {
 		t.Fatal(err)
 	}
-	if st := waitState(t, s, "exit3", launcher.Exited); st.ExitCode != 3 {
+	if st := waitState(t, s, "exit3", launcher.Exited); st.ExitCode != 3 || st.Stamp != dir {
 		t.Fatalf("exit3: %+v", st)
 	}
 	if st := waitState(t, s, "exit0", launcher.Exited); st.ExitCode != 0 || st.Signal != 0 {
@@ -88,10 +88,16 @@ func TestUserManager(t *testing.T) {
 	if data, err := os.ReadFile(dir + "/pwd"); err != nil || string(data) != dir+"\n" {
 		t.Fatalf("the working directory: %q, %v", data, err)
 	}
-	ids, err := s.List(ctx)
+	units, err := s.List(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, u := range units {
+		if u.Stamp != dir {
+			t.Fatalf("List: %+v, want the stamp %s", u, dir)
+		}
+	}
+	ids := launcher.IDs(units)
 	slices.Sort(ids)
 	if !slices.Equal(ids, []string{"exit0", "exit3", "run"}) {
 		t.Fatalf("List = %v", ids)

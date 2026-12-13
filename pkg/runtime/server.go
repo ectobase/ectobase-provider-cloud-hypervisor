@@ -160,6 +160,8 @@ type Server struct {
 	group string
 	// relayTest are the source relays' test hooks (tests).
 	relayTest migration.RelayTest
+	// lock holds the state directory (lockStateDir) until Close.
+	stateLock *os.File
 }
 
 // New opens the state directory, restores the epoch tracker, and
@@ -200,9 +202,22 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 			return nil, fmt.Errorf("runtime: the migration group: %w", err)
 		}
 	}
+	lock, err := lockStateDir(cfg.StateDir)
+	if err != nil {
+		return nil, fmt.Errorf("runtime: %w", err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = lock.Close()
+		}
+	}()
 	store, err := vmstate.Open(cfg.StateDir)
 	if err != nil {
 		return nil, err
+	}
+	if err := checkStateOwned(ctx, store, cfg.Launcher); err != nil {
+		return nil, fmt.Errorf("runtime: %w", err)
 	}
 	subjects, err := store.LoadSubjects()
 	if err != nil {
@@ -218,9 +233,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	s := &Server{
 		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
 		tracker: tracker, locks: map[string]*machineLock{}, bg: map[string]*task{}, exited: map[string]bool{},
-		execs: map[string]context.CancelCauseFunc{},
-		group: group,
+		execs:     map[string]context.CancelCauseFunc{},
+		stateLock: lock,
+		group:     group,
 	}
+	ok = true // s.Close lets go of the lock from here on
 	if err := s.adopt(ctx); err != nil {
 		s.Close()
 		return nil, err
@@ -246,6 +263,7 @@ func (s *Server) Register(g *grpc.Server) {
 func (s *Server) Close() {
 	s.cancel()
 	s.wg.Wait()
+	_ = s.stateLock.Close()
 }
 
 // machineLock is a machine's lock; refs counts its holders and waiters.
@@ -486,13 +504,19 @@ func (s *Server) adopt(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, id := range units {
+	for _, u := range units {
 		// A relay unit is its machine's.
-		m := id
+		id, m := u.ID, u.ID
 		if r, ok := launcher.RelayOf(id); ok {
 			m = r
 		}
-		if !known[m] {
+		switch {
+		case known[m]:
+		case u.Stamp != s.cfg.StateDir:
+			// Not this state directory's: another daemon's, or an earlier
+			// version's (no stamp). Never killed.
+			s.log.Warn("leaving a unit without a record that another state directory started", "unit", id, "stamp", u.Stamp)
+		default:
 			s.log.Warn("killing a unit without a record", "unit", id)
 			if err := s.cfg.Launcher.Kill(ctx, id); err != nil {
 				return err

@@ -133,6 +133,12 @@ func TestRun(t *testing.T) {
 	if info.GetCapabilities()["eri.ectobase.dev/live-migration"] != "true" {
 		t.Fatalf("GetInfo = %v", info)
 	}
+	// A second daemon on the endpoint is refused, the first serves on.
+	second := *c
+	second.runtime.StateDir = filepath.Join(dir, "other")
+	if err := run(ctx, &second, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "served by another process") {
+		t.Fatalf("a second daemon on the endpoint: %v, want a refusal", err)
+	}
 	fi, err := os.Stat(strings.TrimPrefix(endpoint, "unix://"))
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("the ERI socket: %v, %v; want mode 0600", fi, err)

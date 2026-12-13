@@ -27,7 +27,7 @@ func checkFreezer(ctx context.Context, l launcher.Launcher, chBinary, dir string
 	defer cancel()
 	sock := filepath.Join(dir, "freezer-check.sock")
 	_ = os.Remove(sock)
-	if err := l.Start(ctx, launcher.FreezerCheckID, launcher.Spec{Argv: []string{chBinary, "--api-socket", "path=" + sock}, Dir: dir}); err != nil {
+	if err := l.Start(ctx, launcher.FreezerCheckID, launcher.Spec{Argv: []string{chBinary, "--api-socket", "path=" + sock}, Dir: dir, Stamp: dir}); err != nil {
 		return fmt.Errorf("starting a unit to freeze: %w", err)
 	}
 	defer func() {

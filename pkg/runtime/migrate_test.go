@@ -262,7 +262,7 @@ func (f *fakeUnits) Status(_ context.Context, id string) (launcher.Status, error
 	defer f.mu.Unlock()
 	return f.st[id], nil
 }
-func (f *fakeUnits) List(context.Context) ([]string, error) { return nil, nil }
+func (f *fakeUnits) List(context.Context) ([]launcher.Unit, error) { return nil, nil }
 func (f *fakeUnits) Freeze(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

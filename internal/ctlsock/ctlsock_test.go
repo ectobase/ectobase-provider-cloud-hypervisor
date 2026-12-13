@@ -50,3 +50,30 @@ func TestListenIsPrivate(t *testing.T) {
 		t.Fatal("a TCP endpoint was taken")
 	}
 }
+
+// A socket another process still serves is never replaced: a second
+// daemon on the same endpoint is refused. Once it no longer answers, it
+// is stale and replaced.
+func TestListenRefusesASocketThatAnswers(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "ctl.sock")
+	first, err := ctlsock.Listen("unix://" + sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lis, err := ctlsock.Listen("unix://" + sock); err == nil {
+		_ = lis.Close()
+		t.Fatal("a second Listen replaced a socket that answers")
+	}
+	if c, err := net.Dial("unix", sock); err != nil {
+		t.Fatalf("the first listener's socket after the refusal: %v", err)
+	} else {
+		_ = c.Close()
+	}
+	// The listener does not unlink its socket on Close: it is stale now.
+	_ = first.Close()
+	second, err := ctlsock.Listen("unix://" + sock)
+	if err != nil {
+		t.Fatalf("Listen over a stale socket: %v", err)
+	}
+	_ = second.Close()
+}

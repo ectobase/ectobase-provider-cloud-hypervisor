@@ -79,11 +79,8 @@ func run(ctx context.Context, c *config, log *slog.Logger) error {
 		}
 		log.Info("migration router listening", "address", ln.Addr().String(), "advertise", c.advertise, "relay", c.relay[0])
 	}
-	srv, err := runtime.New(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	defer srv.Close()
+	// The socket first: a second daemon on this endpoint stops here, before
+	// it touches a unit.
 	if err := os.MkdirAll(filepath.Dir(strings.TrimPrefix(c.endpoint, "unix://")), 0o755); err != nil {
 		return err
 	}
@@ -91,6 +88,12 @@ func run(ctx context.Context, c *config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = lis.Close() }()
+	srv, err := runtime.New(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer srv.Close()
 	g := grpc.NewServer()
 	srv.Register(g)
 	errc := make(chan error, 1)

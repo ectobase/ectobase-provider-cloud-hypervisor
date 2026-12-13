@@ -272,6 +272,17 @@ func (s *Store) LoadSubjects() (map[string]subject.SubjectState, error) {
 	return n.Subjects, nil
 }
 
+// HasSubjects reports whether node.json exists.
+func (s *Store) HasSubjects() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := os.Stat(filepath.Join(s.root, "node.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // SaveSubjects writes every subject's tracker state.
 func (s *Store) SaveSubjects(subjects map[string]subject.SubjectState) error {
 	s.mu.Lock()

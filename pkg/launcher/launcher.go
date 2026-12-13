@@ -54,6 +54,8 @@ type Status struct {
 	Signal   int
 	// Frozen: the unit's processes are frozen (Freeze).
 	Frozen bool
+	// Stamp is the stamp the unit was started with (Spec.Stamp), or "".
+	Stamp string
 }
 
 // Limits are a unit's resource limits; zero leaves one unset.
@@ -76,6 +78,11 @@ type Spec struct {
 	// OOMScoreAdjust, when not 0, is the process's oom_score_adj. A user
 	// manager cannot lower it below its own and leaves it.
 	OOMScoreAdjust int
+	// Stamp marks the unit as its starter's: the daemon's state
+	// directory, which owns it. Status and List read it back. A daemon
+	// kills a unit it has no record of only when the unit carries its own
+	// stamp.
+	Stamp string
 }
 
 // Launcher starts, stops and observes the VMM units.
@@ -99,8 +106,23 @@ type Launcher interface {
 	Ref(id string) UnitRef
 	// Status is the unit of id's state.
 	Status(ctx context.Context, id string) (Status, error)
-	// List returns the ids of the loaded units.
-	List(ctx context.Context) ([]string, error)
+	// List returns the loaded units, with their stamps.
+	List(ctx context.Context) ([]Unit, error)
+}
+
+// Unit is a loaded unit: its id, and the stamp it was started with.
+type Unit struct {
+	ID    string
+	Stamp string
+}
+
+// IDs is the ids of units.
+func IDs(units []Unit) []string {
+	ids := make([]string, 0, len(units))
+	for _, u := range units {
+		ids = append(ids, u.ID)
+	}
+	return ids
 }
 
 // RelaySuffix ends the id of a machine's relay unit: RelayID(id) is the

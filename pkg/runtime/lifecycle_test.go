@@ -150,15 +150,23 @@ func TestRestartReadoptsTheVMs(t *testing.T) {
 	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	h.serial(t, r.Id).WaitFor(t, "ECTOBASE-PWRBTN", 60*time.Second)
 
-	// A unit without a record (a VM this provider forgot) is killed.
-	stray := unique("stray")
-	if err := h.cfg.Launcher.Start(ctx, stray, launcher.Spec{Argv: argv(h.env.CloudHypervisor), Dir: chtest.ShortDir(t, "stray-")}); err != nil {
+	// A unit without a record (a VM this provider forgot) is killed. One
+	// without this state directory's stamp (another daemon's, or an earlier
+	// version's) is left.
+	stray, foreign := unique("stray"), unique("foreign")
+	if err := h.cfg.Launcher.Start(ctx, stray, launcher.Spec{Argv: argv(h.env.CloudHypervisor), Dir: chtest.ShortDir(t, "stray-"), Stamp: h.cfg.StateDir}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.cfg.Launcher.Start(ctx, foreign, launcher.Spec{Argv: argv(h.env.CloudHypervisor), Dir: chtest.ShortDir(t, "stray-")}); err != nil {
 		t.Fatal(err)
 	}
 	h.restart(t)
 	h.wait(t, r.Id, "RUNNING after the restart", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	if st, _ := h.cfg.Launcher.Status(ctx, stray); st.State != launcher.Unknown {
 		t.Fatalf("the stray unit is %v", st.State)
+	}
+	if st, _ := h.cfg.Launcher.Status(ctx, foreign); st.State != launcher.Running {
+		t.Fatalf("the unstamped unit is %v", st.State)
 	}
 	// The same VM: still running the guest that booted before.
 	guestHas(t, h.serial(t, r.Id), "echo READOPTED-$((40+2))", "READOPTED-42")

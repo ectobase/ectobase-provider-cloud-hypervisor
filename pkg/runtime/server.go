@@ -552,6 +552,9 @@ func (s *Server) adopt(ctx context.Context) error {
 		if rec.Created {
 			if st, err := s.cfg.Launcher.Status(ctx, id); err == nil {
 				s.noteExit(id, st)
+				if st.State == launcher.Running {
+					s.startBackground("firmware/"+id, func(ctx context.Context) { s.checkFirmware(ctx, id) })
+				}
 			}
 		}
 	}
@@ -579,6 +582,26 @@ func (s *Server) adopt(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// checkFirmware warns when machine id's VM boots its firmware from an
+// absolute path rather than firmware.fd: a VM created by an earlier
+// version, whose config the link does not change. It reboots only while
+// that path exists. The VMM's own config is the only record of it, so
+// this asks the VMM (vm.info), in the background, once per adopt; a VMM
+// that does not answer is left alone.
+func (s *Server) checkFirmware(ctx context.Context, id string) {
+	info, err := s.client(id).Info(ctx)
+	if err != nil {
+		s.log.Debug("reading the VM config for its firmware", "id", id, "error", err)
+		return
+	}
+	fw := info.Config.Payload.Firmware
+	if fw == "" || fw == firmwareFile {
+		return
+	}
+	_, serr := os.Stat(fw)
+	s.log.Warn("the machine's VM boots its firmware from an absolute path, as an earlier version configured it, not from firmware.fd: it reboots only while that path exists; recreate the machine, or migrate it offline, to boot from the link (a live migration keeps the VM config)", "id", id, "firmware", fw, "exists", serr == nil)
 }
 
 // failedPrecondition refuses a call the machine's state does not allow.

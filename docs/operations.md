@@ -223,7 +223,9 @@ There is no metadata service.
   directory: cloud-hypervisor reads the firmware again at every reboot,
   and a restarted daemon points the link at its own `--firmware`, so an
   upgrade that moves the firmware (a new store path, the old one
-  collected) does not break a guest's reboot. The volumes are attached in
+  collected) does not break a guest's reboot. A VM created by a version
+  before the link boots the absolute path instead (see *Upgrading from a
+  version without `firmware.fd`*). The volumes are attached in
   `boot_order` (those without one after the rest, in the spec's order),
   which the firmware follows. The first volume CreateMachine named is the
   boot volume, which cannot be detached; a hot-plugged volume never is.
@@ -378,6 +380,24 @@ restarted daemon:
 
 A restart never cuts a migration's stream: the stream runs between the two
 relay units, not through the daemon.
+
+### Upgrading from a version without `firmware.fd`
+
+A VM created by a version before the firmware link keeps the absolute
+firmware path in its VM config: cloud-hypervisor reads that path at every
+reboot, and the `firmware.fd` link that the restarted daemon writes into
+its directory does not change it. Such a VM reboots fine only while the
+old path exists; once it is gone (a store path collected, a package
+removed), a guest reboot fails and leaves the VM gone. To refresh
+it, recreate the machine, or migrate it offline:
+the new VM boots `firmware.fd`. A live migration does not help, as it
+carries the VM config, the old path included. Keep the old firmware
+until then.
+
+At startup the daemon asks each running VMM for its config (`vm.info`, in
+the background) and logs a warning per affected machine ("the machine's
+VM boots its firmware from an absolute path"), with the path and whether
+it still `exists`.
 
 ### A machine whose VMM is gone
 

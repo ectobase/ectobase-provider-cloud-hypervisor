@@ -280,9 +280,10 @@ func (f *fakeUnits) Thaw(_ context.Context, id string) error {
 // fakeVMM answers vm.info and vm.cancel-migration on a machine's API
 // socket, and counts the cancels.
 type fakeVMM struct {
-	cancel  int    // vm.cancel-migration's status: 204, or 409 without a migration
-	state   string // vm.info's state; "" answers 404
-	cancels *atomic.Int32
+	cancel   int    // vm.cancel-migration's status: 204, or 409 without a migration
+	state    string // vm.info's state; "" answers 404
+	cancels  *atomic.Int32
+	firmware string // vm.info's payload firmware, when not ""
 }
 
 func (f *fakeVMM) serve(t *testing.T, dir string) {
@@ -306,7 +307,11 @@ func (f *fakeVMM) serve(t *testing.T, dir string) {
 			http.Error(w, `["VM is not created"]`, http.StatusNotFound)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"config":{},"state":%q}`, f.state)
+		payload := "{}"
+		if f.firmware != "" {
+			payload = fmt.Sprintf(`{"payload":{"firmware":%q}}`, f.firmware)
+		}
+		_, _ = fmt.Fprintf(w, `{"config":%s,"state":%q}`, payload, f.state)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: time.Second}
 	go func() { _ = srv.Serve(ln) }()

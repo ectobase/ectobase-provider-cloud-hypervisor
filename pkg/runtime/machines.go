@@ -30,8 +30,11 @@ import (
 // interfaces and volumes are not compared and their devices not checked
 // (ERI spec §7.6). A new machine whose EmptyDisks do not fit the scratch
 // directory is INSUFFICIENT_CAPACITY, before anything is acquired or
-// written (scratchFits); a machine the host has never answers it
-// (exists).
+// written (scratchFits), so the poollet, finding no machine, rejects the
+// copy. A machine the host has answers it too when its disk does not fit
+// (a Create that a crash interrupted, two Creates that both passed
+// scratchFits): GetMachine finds that machine, and the poollet reports
+// Ready=False/InsufficientCapacity and retries rather than rejecting.
 func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateMachineRequest) (*machinev1alpha1.CreateMachineResponse, error) {
 	ref := req.GetRef()
 	if err := checkRef(ref); err != nil {
@@ -61,8 +64,8 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 		if err := validateDevices(spec); err != nil {
 			return nil, err
 		}
-		// Before anything is acquired or written: the only
-		// INSUFFICIENT_CAPACITY a Create answers.
+		// Before anything is acquired or written: GetMachine then finds
+		// no machine, and the poollet rejects the copy.
 		if err := s.scratchFits(spec); err != nil {
 			return nil, err
 		}
@@ -84,7 +87,7 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 		// machine booted once.
 		if rec.Mode == subject.Active && (!rec.Created || !rec.Booted) {
 			if err := s.realize(ctx, rec); err != nil {
-				return nil, exists(err)
+				return nil, err
 			}
 		}
 		return &machinev1alpha1.CreateMachineResponse{Machine: s.observe(ctx, rec)}, nil
@@ -102,7 +105,7 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 	}
 	if mode == subject.Active {
 		if err := s.realize(ctx, rec); err != nil {
-			return nil, exists(err)
+			return nil, err
 		}
 	}
 	return &machinev1alpha1.CreateMachineResponse{Machine: s.observe(ctx, rec)}, nil
@@ -298,14 +301,4 @@ func (s *Server) refuseOn(rec *vmstate.Record, st launcher.Status) error {
 		return failedPrecondition("machine %s is TERMINATED: its VMM ended (%s), and the provider never starts a VM again; delete it and create it anew", id, exitString(st))
 	}
 	return nil
-}
-
-// exists is err of a machine the host has: INSUFFICIENT_CAPACITY, which
-// would have the poollet reject a copy the host keeps, becomes a plain
-// RESOURCE_EXHAUSTED, retried.
-func exists(err error) error {
-	if eristatus.Reason(err) != eristatus.ReasonInsufficientCapacity {
-		return err
-	}
-	return status.Error(codes.ResourceExhausted, status.Convert(err).Message())
 }

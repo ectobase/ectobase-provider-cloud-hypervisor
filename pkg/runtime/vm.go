@@ -93,8 +93,8 @@ func (s *Server) prepareEmptyDisk(id string, v *machinev1alpha1.Volume) error {
 // of a new machine before it acquires or writes anything, so the
 // poollet, finding no machine, rejects the copy to another host. It reads
 // the room now: Creates of two machines may both pass it, and the later
-// allocation of one then fail (allocate, which CreateMachine answers as a
-// plain RESOURCE_EXHAUSTED once the machine exists).
+// allocation of one then fail (allocate: INSUFFICIENT_CAPACITY for a
+// machine that exists, which the poollet reports and retries).
 func (s *Server) scratchFits(spec *machinev1alpha1.MachineSpec) error {
 	var need int64
 	for _, v := range spec.GetVolumes() {

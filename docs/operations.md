@@ -275,7 +275,7 @@ directory. The daemon allocates all of its blocks when it creates it
 (`fallocate`), so a guest never finds the host's disk full halfway
 through a write:
 - A disk that does not fit is refused with `RESOURCE_EXHAUSTED` and the
-  ERI reason `INSUFFICIENT_CAPACITY`, and nothing is left behind:
+  ERI reason `INSUFFICIENT_CAPACITY`, and no disk or link is left behind:
   - **CreateMachine** checks a new machine's `EmptyDisk`s, all together,
     against the scratch filesystem's free space before it acquires or
     writes anything: no record, no directory, no unit, no holder. The
@@ -283,10 +283,13 @@ through a write:
     places it on another host.
   - **AttachVolume** leaves no disk and no link, and the machine keeps
     its volumes. The poollet reports it on the instance and retries.
-  - A **repeated CreateMachine** of a machine the host has never answers
-    `INSUFFICIENT_CAPACITY`. Its disk, when allocated (a Create that a
-    crash interrupted), or one that two Creates both counted on, is a
-    plain `RESOURCE_EXHAUSTED`, which the poollet retries as transient.
+  - A **repeated CreateMachine** of a machine the host has answers
+    `INSUFFICIENT_CAPACITY` too when its disk does not fit (a Create that
+    a crash interrupted before the allocation, or one of two Creates that
+    both passed the check). The record and the holder stay. The poollet
+    asks GetMachine before it rejects a copy; finding the machine, it
+    reports `Ready=False/InsufficientCapacity` on the instance and
+    retries after its resync interval.
 - Memory is not checked: the guest's memory is a shared mapping the
   kernel fills as the guest touches it, and the unit's `MemoryMax` is a
   limit, not a reservation.

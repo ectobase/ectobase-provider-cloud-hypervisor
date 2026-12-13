@@ -50,7 +50,10 @@ Operating it: [docs/operations.md](docs/operations.md).
 - **Capacity.** A new machine whose `EmptyDisk`s do not fit the scratch
   directory, or an `EmptyDisk` attached that does not, is
   `RESOURCE_EXHAUSTED`/`INSUFFICIENT_CAPACITY`, and leaves nothing
-  behind, so the poollet places the machine elsewhere
+  behind, so the poollet places the machine elsewhere. A machine the host
+  already has (a Create that a crash interrupted) answers the same; the
+  poollet, finding it with GetMachine, reports
+  `Ready=False/InsufficientCapacity` and retries
   ([operations](docs/operations.md#scratch-disks)).
 - **A directory per VM.** `<state-dir>/vm/<id>/` is the VMM's working
   directory. It holds:

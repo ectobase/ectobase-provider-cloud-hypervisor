@@ -240,12 +240,13 @@ func TestCreateThatDoesNotFit(t *testing.T) {
 	}
 }
 
-// A repeated Create of a machine the host has never answers
-// INSUFFICIENT_CAPACITY, which would have the poollet reject a copy the
-// host keeps: its EmptyDisk that does not fit (a crash before the
-// machine's first boot, the space taken since) is a plain
-// RESOURCE_EXHAUSTED.
-func TestRepeatedCreateNeverAnswersInsufficientCapacity(t *testing.T) {
+// A repeated Create of a machine the host has, whose EmptyDisk does not
+// fit (a crash before the machine's first boot, the space taken since),
+// is INSUFFICIENT_CAPACITY too, and GetMachine finds the machine. The
+// poollet asks GetMachine before it rejects a copy, so it reports
+// Ready=False/InsufficientCapacity and retries; it never rejects a copy
+// the host keeps.
+func TestRepeatedCreateAnswersInsufficientCapacity(t *testing.T) {
 	h := newHost(t, nil)
 	ctx := t.Context()
 	r := ref(unique("m"), unique("machine"), 1)
@@ -267,8 +268,14 @@ func TestRepeatedCreateNeverAnswersInsufficientCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := h.client.CreateMachine(ctx, &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: sp})
-	if status.Code(err) != codes.ResourceExhausted || eristatus.Reason(err) != "" {
-		t.Fatalf("a repeated Create whose EmptyDisk does not fit: %v (reason %q), want a plain RESOURCE_EXHAUSTED", err, eristatus.Reason(err))
+	if !isInsufficientCapacity(err) {
+		t.Fatalf("a repeated Create whose EmptyDisk does not fit: %v (reason %q), want RESOURCE_EXHAUSTED/INSUFFICIENT_CAPACITY", err, eristatus.Reason(err))
+	}
+	if _, err := h.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: r.Id}); err != nil {
+		t.Fatalf("GetMachine after the repeated Create: %v, want the machine", err)
+	}
+	if _, held := h.srv.tracker.Snapshot(r.MachineId); !held {
+		t.Fatalf("the repeated Create let go of machine %s", r.MachineId)
 	}
 }
 

@@ -282,7 +282,9 @@ through a write:
     poollet, finding no machine, rejects the copy, and the host scheduler
     places it on another host.
   - **AttachVolume** leaves no disk and no link, and the machine keeps
-    its volumes. The poollet reports it on the instance and retries.
+    its volumes. Retrying is the caller's to decide. Core's poollet never
+    calls AttachVolume: it sends a machine's volumes with CreateMachine
+    only, so this answer reaches only other ERI clients.
   - A **repeated CreateMachine** of a machine the host has answers
     `INSUFFICIENT_CAPACITY` too when its disk does not fit (a Create that
     a crash interrupted before the allocation, or one of two Creates that

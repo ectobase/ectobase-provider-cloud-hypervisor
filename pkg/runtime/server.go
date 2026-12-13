@@ -154,7 +154,9 @@ type Server struct {
 	exitedMu sync.Mutex
 	exited   map[string]bool
 	// noFreezer, when set, is why the cgroup freezer does not work for
-	// this host's units: live migration, enabled, is unavailable then.
+	// this host's units: live migration, enabled, is unavailable then,
+	// until a retried check succeeds (retryFreezer). Guarded by freezerMu.
+	freezerMu sync.Mutex
 	noFreezer string
 	// group is the migration group, with live migration enabled.
 	group string
@@ -245,8 +247,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.Migration != nil {
 		// After adopt, which kills a check unit a crash left.
 		if err := checkFreezer(ctx, cfg.Launcher, cfg.CloudHypervisor, cfg.StateDir); err != nil {
-			s.noFreezer = err.Error()
-			s.log.Warn("live migration is unavailable: the cgroup freezer does not work for this host's units (live-migration is advertised \"false\"; PrepareMigration and Migrate are UNSUPPORTED)", "error", err)
+			s.setNoFreezer(err.Error())
+			s.log.Warn("live migration is unavailable: the cgroup freezer does not work for this host's units (live-migration is advertised \"false\"; PrepareMigration and Migrate are UNSUPPORTED); the check is retried", "error", err, "every", freezerRetry)
+			s.startBackground("freezer-check", s.retryFreezer)
 		}
 	}
 	return s, nil

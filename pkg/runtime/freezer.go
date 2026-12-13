@@ -64,3 +64,44 @@ func checkFreezer(ctx context.Context, l launcher.Launcher, chBinary, dir string
 	}
 	return nil
 }
+
+// freezerRetry is how often a failed freezer check is retried.
+var freezerRetry = 30 * time.Second
+
+// setNoFreezer records why the freezer does not work; "" once it does.
+func (s *Server) setNoFreezer(why string) {
+	s.freezerMu.Lock()
+	defer s.freezerMu.Unlock()
+	s.noFreezer = why
+}
+
+// freezerProblem is why the freezer does not work, or "".
+func (s *Server) freezerProblem() string {
+	s.freezerMu.Lock()
+	defer s.freezerMu.Unlock()
+	return s.noFreezer
+}
+
+// retryFreezer runs the freezer check every freezerRetry until it
+// succeeds: then live migration is advertised and allowed. A host whose
+// freezer came up late (a manager started after the daemon) needs no
+// restart.
+func (s *Server) retryFreezer(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(freezerRetry):
+		}
+		if err := checkFreezer(ctx, s.cfg.Launcher, s.cfg.CloudHypervisor, s.cfg.StateDir); err != nil {
+			if ctx.Err() == nil {
+				s.setNoFreezer(err.Error())
+				s.log.Debug("the freezer check failed again", "error", err)
+			}
+			continue
+		}
+		s.setNoFreezer("")
+		s.log.Info("the cgroup freezer works now: live migration is available (live-migration is advertised \"true\")")
+		return
+	}
+}

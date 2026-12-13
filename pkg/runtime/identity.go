@@ -50,7 +50,7 @@ func (s *Server) Capabilities() map[string]string {
 		CapabilityDeviceKinds: corev1alpha1.DeviceKind_DEVICE_KIND_TAP.String() + "," + corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER.String(),
 	}
 	switch {
-	case s.cfg.Migration != nil && s.noFreezer != "":
+	case s.cfg.Migration != nil && s.freezerProblem() != "":
 		caps[CapabilityLiveMigration] = "false"
 	case s.cfg.Migration != nil:
 		caps[CapabilityLiveMigration] = "true"

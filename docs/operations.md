@@ -523,8 +523,11 @@ that fails, the daemon:
   migration group;
 - answers `UNSUPPORTED` to PrepareMigration and Migrate.
 
-Offline migration still works. Fix the host (cgroup v2, a systemd with
-`FreezeUnit`) and restart the daemon.
+Offline migration still works. The daemon retries the check every 30 s
+in the background. Once one succeeds, it logs so, advertises
+`live-migration: "true"` with its migration group, and accepts
+PrepareMigration and Migrate, without a restart. Fix the host (cgroup v2,
+a systemd with `FreezeUnit`).
 
 ### The migration group
 

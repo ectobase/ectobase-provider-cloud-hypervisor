@@ -9,7 +9,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
@@ -171,7 +173,7 @@ func TestLiveMigrationNeedsTheFreezer(t *testing.T) {
 		return resp.GetCapabilities()
 	}
 	if caps := info(); caps[CapabilityLiveMigration] != "true" || caps[CapabilityMigrationGroup] == "" {
-		t.Fatalf("with a working freezer: %v (%s)", caps, h.srv.noFreezer)
+		t.Fatalf("with a working freezer: %v (%s)", caps, h.srv.freezerProblem())
 	}
 	if ids, err := h.cfg.Launcher.List(ctx); err != nil || len(ids) != 0 {
 		t.Fatalf("the units after the freezer check: %v, %v", ids, err)
@@ -198,5 +200,62 @@ func TestLiveMigrationNeedsTheFreezer(t *testing.T) {
 	}
 	if ids, err := real.List(ctx); err != nil || slices.Contains(launcher.IDs(ids), launcher.FreezerCheckID) {
 		t.Fatalf("the units after a failed freezer check: %v, %v", ids, err)
+	}
+}
+
+// laterFreezer is a launcher whose Freeze fails until works is set.
+type laterFreezer struct {
+	launcher.Launcher
+	works atomic.Bool
+}
+
+func (l *laterFreezer) Freeze(ctx context.Context, id string) error {
+	if !l.works.Load() {
+		return errors.New("the cgroup freezer is not available yet")
+	}
+	return l.Launcher.Freeze(ctx, id)
+}
+
+// TestTheFreezerCheckIsRetried: a freezer check that failed at startup is
+// retried in the background; once one succeeds, live migration is
+// advertised and allowed, without a restart.
+func TestTheFreezerCheckIsRetried(t *testing.T) {
+	old := freezerRetry
+	freezerRetry = 200 * time.Millisecond
+	t.Cleanup(func() { freezerRetry = old })
+	h := newHost(t, certtest.NewCA(t))
+	l := &laterFreezer{Launcher: h.cfg.Launcher}
+	h.cfg.Launcher = l
+	h.restart(t)
+	info := func() map[string]string {
+		t.Helper()
+		resp, err := identityv1alpha1.NewIdentityClient(h.conn).GetInfo(t.Context(), &identityv1alpha1.GetInfoRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.GetCapabilities()
+	}
+	if caps := info(); caps[CapabilityLiveMigration] != "false" {
+		t.Fatalf("before the freezer works: %v", caps)
+	}
+	l.works.Store(true)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		caps := info()
+		if caps[CapabilityLiveMigration] == "true" && caps[CapabilityMigrationGroup] != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("live migration never advertised once the freezer worked: %v", caps)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	dst := ref(unique("m"), unique("machine"), 2)
+	h.create(t, dst, target, spec(""))
+	if _, err := h.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: dst}); err != nil {
+		t.Fatalf("PrepareMigration once the freezer works: %v", err)
+	}
+	if units, err := h.cfg.Launcher.List(t.Context()); err != nil || slices.Contains(launcher.IDs(units), launcher.FreezerCheckID) {
+		t.Fatalf("the units after the retried check: %v, %v", units, err)
 	}
 }

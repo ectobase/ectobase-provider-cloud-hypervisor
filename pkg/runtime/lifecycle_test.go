@@ -241,6 +241,16 @@ func TestTheVMMDyingIsTerminated(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.wait(t, r.Id, "still TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
+	// POWER_ON cannot bring it back: FAILED_PRECONDITION, saying why, and
+	// nothing changes. POWER_OFF is what it is already.
+	_, err = h.client.UpdatePower(t.Context(), &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_ON})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "TERMINATED") {
+		t.Fatalf("POWER_ON of a TERMINATED machine: %v, want FAILED_PRECONDITION", err)
+	}
+	if _, err := h.client.UpdatePower(t.Context(), &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
+		t.Fatalf("POWER_OFF of a TERMINATED machine: %v", err)
+	}
+	h.wait(t, r.Id, "still TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
 	// Its end is logged, once.
 	if n := strings.Count(logs.String(), "signal=9"); n != 1 {
 		t.Fatalf("the VMM's end logged %d times, want once:\n%s", n, logs)

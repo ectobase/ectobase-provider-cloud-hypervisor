@@ -206,7 +206,7 @@ restarted daemon:
 - kills the units with its prefix, in its slice, that it has no record of
   (relay units and a leftover freezer check included);
 - reports a machine whose VMM is gone as `TERMINATED`, and logs its exit
-  status. It never restarts a VM: core and the poollet decide;
+  status (see *A machine whose VMM is gone*);
 - starts again the stop of a machine whose desired power is off;
 - watches a source migration that was running again, and reads its outcome
   from the markers and the VMM's events (see *Outcomes*);
@@ -216,6 +216,28 @@ restarted daemon:
 
 A restart never cuts a migration's stream: the stream runs between the two
 relay units, not through the daemon.
+
+### A machine whose VMM is gone
+
+A machine whose VMM ended stays `TERMINATED`, whatever ended it: a crash,
+a kill, the OOM killer, or a host reboot, however quick. The provider
+never starts its VM again, not at startup and not on request:
+- `UpdatePower(POWER_ON)` answers `FAILED_PRECONDITION` ("machine <id> is
+  TERMINATED: its VMM ended (…), and the provider never starts a VM again;
+  delete it and create it anew"). The poollet retries it as transient.
+- `POWER_OFF` and a repeated `CreateMachine` succeed and change nothing.
+- `DeleteMachine` removes it; a new holder (a new id, at a new epoch) gets
+  a new VM.
+
+A source that migrated away is `TERMINATED` as well, and `POWER_ON` is
+`FAILED_PRECONDITION` for it too.
+
+**Core.** How core reacts to a `TERMINATED` machine (recreating it at a
+new epoch, or leaving it to the operator) is being decided in core, not
+here. Until then, a host that rebooted leaves its machines `TERMINATED`,
+and the poollet's power correction keeps failing for them: a transient
+error, which it retries with backoff and does not write to the instance's
+conditions.
 
 ## Live migration
 

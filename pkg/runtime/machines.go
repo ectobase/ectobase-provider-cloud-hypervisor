@@ -219,6 +219,18 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 	if err != nil {
 		return nil, unavailable("%v", err)
 	}
+	id := ref.GetId()
+	var st launcher.Status
+	if rec.Created {
+		if st, err = s.cfg.Launcher.Status(ctx, id); err != nil {
+			return nil, unavailable("%v", err)
+		}
+	}
+	if power == machinev1alpha1.Power_POWER_ON {
+		if err := s.refuseOn(rec, st); err != nil {
+			return nil, err
+		}
+	}
 	spec.Power = power
 	// The first POWER_OFF sets the stop's deadline; a repeat keeps it.
 	switch {
@@ -233,12 +245,7 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 	if err := s.store.Save(rec); err != nil {
 		return nil, unavailable("saving machine %s: %v", ref.GetId(), err)
 	}
-	id := ref.GetId()
 	if rec.Created {
-		st, err := s.cfg.Launcher.Status(ctx, id)
-		if err != nil {
-			return nil, unavailable("%v", err)
-		}
 		if st.State == launcher.Running {
 			switch power {
 			case machinev1alpha1.Power_POWER_ON:
@@ -260,4 +267,21 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 		}
 	}
 	return &machinev1alpha1.UpdatePowerResponse{Machine: s.observe(ctx, rec)}, nil
+}
+
+// refuseOn refuses POWER_ON of a TERMINATED machine, whose unit st is:
+// one that migrated away, or whose VMM ended (it crashed, was killed, or
+// the host rebooted). The provider never starts a VM again: the machine
+// keeps its record and stays TERMINATED until it is deleted. The answer is
+// FAILED_PRECONDITION without an ERI reason; what core does with a
+// TERMINATED machine is core's to decide.
+func (s *Server) refuseOn(rec *vmstate.Record, st launcher.Status) error {
+	id := rec.Ref.ID
+	switch {
+	case rec.Migration != nil && rec.Migration.Phase == phaseSucceeded:
+		return failedPrecondition("machine %s is TERMINATED: it migrated away to %s, and cannot be powered on here", id, rec.Migration.TargetEndpoint)
+	case rec.Created && st.State != launcher.Running:
+		return failedPrecondition("machine %s is TERMINATED: its VMM ended (%s), and the provider never starts a VM again; delete it and create it anew", id, exitString(st))
+	}
+	return nil
 }

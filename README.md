@@ -38,7 +38,9 @@ Operating it: [docs/operations.md](docs/operations.md).
 
   VMs outlive the daemon, and a restarted daemon re-adopts them by unit
   name. It never restarts a VM: a machine whose VMM is gone is reported
-  `TERMINATED`.
+  `TERMINATED`, also after a host reboot, and `POWER_ON` answers
+  `FAILED_PRECONDITION` for it ([operations](docs/operations.md#a-machine-whose-vmm-is-gone)).
+  What core does with a `TERMINATED` machine is being decided in core.
 - **A directory per VM.** `<state-dir>/vm/<id>/` is the VMM's working
   directory. It holds:
   - `state.json`, the record;

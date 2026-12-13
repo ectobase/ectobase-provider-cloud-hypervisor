@@ -123,14 +123,30 @@ The VM and relay units run under systemd's sandboxing:
 
 A **file-backed `block_path`** must be under one of the writable paths,
 or the guest cannot write it: name its directory in `--vm-writable-paths`.
-Block devices need nothing.
+Block devices need nothing, as long as their driver was loaded first.
+
+**Load `rbd` at boot on a host with krbd volumes.** systemd resolves
+`block-*` when the unit starts: it allows the major numbers of the block
+drivers then listed in `/proc/devices`, and a running unit's list does
+not grow. A VM started before `rbd.ko` was loaded therefore cannot open a
+krbd device mapped later: the VMM's open fails with `EPERM`, and an
+AttachVolume of that volume fails. The same holds for any block driver
+loaded after the VM started (`nbd`, for one). List `rbd` in
+`modules-load.d` (or load it before the daemon starts). With the
+sandbox on, the daemon warns at startup when `/sys/module/rbd` does not
+exist ("the rbd kernel module is not loaded"); it does not refuse to
+start, as not every host uses krbd. A VM that already started without it
+gets the driver only in a new unit: recreate it, or migrate it to
+another host. `--no-sandbox` has no device list.
 
 Left out, and why:
 - `PrivateTmp`: it would hide a state directory, or a file-backed volume,
   under `/tmp` (the integration tests keep theirs there).
-- `PrivateDevices`: it would hide `/dev/kvm` and the krbd mappings that
-  appear after the unit started (hot-plug); `DevicePolicy` confines the
-  devices instead.
+- `PrivateDevices`: it gives the unit a private `/dev` with the pseudo
+  devices only, without `/dev/kvm`, `/dev/net/tun` or any block device;
+  `DevicePolicy` confines the devices instead. It is not what keeps a
+  hot-plugged krbd device out: `DeviceAllow=block-*` is resolved when the
+  unit starts (see *Load `rbd` at boot*).
 - `PrivateUsers`, `CapabilityBoundingSet`: the VMM opens root's devices and
   sets a tap's MTU (`CAP_NET_ADMIN`).
 - `SystemCallFilter`, `MemoryDenyWriteExecute`, `RestrictAddressFamilies`,

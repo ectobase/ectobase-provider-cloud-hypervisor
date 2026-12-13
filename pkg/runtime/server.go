@@ -286,6 +286,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		}
 		s.log.Warn("the scratch directory shares a filesystem with the state directory: scratch disks could fill the filesystem the records are written to, and keep a reserve free; give the scratch directory a filesystem of its own", "scratch-dir", cfg.ScratchDir, "state-dir", cfg.StateDir, "reserve-bytes", reserve)
 	}
+	warnUnloadedRbd(s.log, cfg, rbdModule)
 	if err := s.adopt(ctx); err != nil {
 		s.Close()
 		return nil, err

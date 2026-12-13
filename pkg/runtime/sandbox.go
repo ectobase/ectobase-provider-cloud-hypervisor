@@ -4,6 +4,9 @@
 package runtime
 
 import (
+	"log/slog"
+	"os"
+
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 )
 
@@ -35,4 +38,22 @@ func (s *Server) relaySandbox() *launcher.Sandbox {
 		return nil
 	}
 	return &launcher.Sandbox{WritablePaths: []string{s.cfg.StateDir}}
+}
+
+// rbdModule is where the kernel shows the rbd module once it is loaded.
+const rbdModule = "/sys/module/rbd"
+
+// warnUnloadedRbd warns when the VMMs are sandboxed and the rbd module
+// (module, its /sys/module directory) is not loaded. systemd resolves
+// DeviceAllow=block-* against /proc/devices when a unit starts, so a VM
+// started before rbd was loaded can never open a krbd mapping hot-plugged
+// later. Not every host uses krbd, so it only warns.
+func warnUnloadedRbd(log *slog.Logger, cfg Config, module string) {
+	if cfg.NoSandbox {
+		return
+	}
+	if _, err := os.Stat(module); err == nil {
+		return
+	}
+	log.Warn("the rbd kernel module is not loaded: a sandboxed VM may open only the block drivers loaded when its unit started (DeviceAllow=block-*), so a VM started now cannot open a krbd volume mapped after rbd loads; on a host with krbd volumes, load rbd at boot (modules-load.d)", "module", module)
 }

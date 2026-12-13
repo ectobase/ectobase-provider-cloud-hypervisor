@@ -25,7 +25,9 @@ import (
 // CreateMachine acquires the machine and, for an ACTIVE one, brings its
 // VM up; a MIGRATION_TARGET waits for PrepareMigration. The identity is
 // ref, mode, resources and ignition: a repeated Create returns the current
-// machine, and resumes a Create that a crash interrupted.
+// machine, and resumes a Create that a crash interrupted. Its power,
+// interfaces and volumes are not compared and their devices not checked
+// (ERI spec §7.6).
 func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateMachineRequest) (*machinev1alpha1.CreateMachineResponse, error) {
 	ref := req.GetRef()
 	if err := checkRef(ref); err != nil {
@@ -36,7 +38,7 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 		return nil, err
 	}
 	spec := req.GetSpec()
-	if err := validateSpec(spec); err != nil {
+	if err := validateIdentity(spec); err != nil {
 		return nil, err
 	}
 	unlock := s.lock(ref.GetId())
@@ -48,6 +50,13 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 	}
 	if rec != nil && rec.Ref.MachineID != ref.GetMachineId() {
 		return nil, eristatus.Conflict("machine %s already exists for machine_id %s", ref.GetId(), rec.Ref.MachineID)
+	}
+	if rec == nil {
+		// Only a new machine's devices are checked; a repeated Create's are
+		// ignored (validateIdentity).
+		if err := validateDevices(spec); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.withSubject(ref.GetMachineId(), func(t *subject.Tracker) error {
 		return t.Acquire(ref.GetMachineId(), ref.GetId(), ref.GetEpoch(), mode)

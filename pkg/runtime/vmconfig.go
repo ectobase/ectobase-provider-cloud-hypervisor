@@ -121,8 +121,22 @@ func validateInterface(i *machinev1alpha1.Interface) error {
 	}
 }
 
-// validateSpec checks a CreateMachine spec.
+// validateSpec checks a new machine's CreateMachine spec: its identity and
+// power (validateIdentity), and its devices.
 func validateSpec(spec *machinev1alpha1.MachineSpec) error {
+	if err := validateIdentity(spec); err != nil {
+		return err
+	}
+	return validateDevices(spec)
+}
+
+// validateIdentity checks what a repeated CreateMachine is checked for:
+// the power, and the identity's resources and ignition. A repeated Create
+// that differs only in power, interfaces or volumes succeeds (ERI spec
+// §7.6), so its devices are never looked at: a source whose machine
+// migrated away sends its volumes' native connections, which it no longer
+// stages (poollet.MigratedAway).
+func validateIdentity(spec *machinev1alpha1.MachineSpec) error {
 	if spec.GetPower() == machinev1alpha1.Power_POWER_UNSPECIFIED {
 		return status.Error(codes.InvalidArgument, "power must be POWER_ON or POWER_OFF")
 	}
@@ -132,6 +146,11 @@ func validateSpec(spec *machinev1alpha1.MachineSpec) error {
 	if n := len(spec.GetIgnition()); n > configdisk.MaxUserData {
 		return status.Errorf(codes.InvalidArgument, "ignition is %d bytes, more than %d", n, configdisk.MaxUserData)
 	}
+	return nil
+}
+
+// validateDevices checks a new machine's volumes and interfaces.
+func validateDevices(spec *machinev1alpha1.MachineSpec) error {
 	names := map[string]bool{}
 	for _, v := range spec.GetVolumes() {
 		if err := validateVolume(v); err != nil {

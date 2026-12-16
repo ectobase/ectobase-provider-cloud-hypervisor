@@ -13,6 +13,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -36,10 +38,20 @@ const (
 type identity struct {
 	identityv1alpha1.UnimplementedIdentityServer
 	s *Server
+	// readyDeadline bounds Probe's launcher check.
+	readyDeadline time.Duration
+
+	// mu guards running, the launcher check in flight.
+	mu      sync.Mutex
+	running *check
+}
+
+func newIdentity(s *Server) *identity {
+	return &identity{s: s, readyDeadline: 2 * time.Second}
 }
 
 func (s *Server) registerIdentity(g *grpc.Server) {
-	identityv1alpha1.RegisterIdentityServer(g, &identity{s: s})
+	identityv1alpha1.RegisterIdentityServer(g, newIdentity(s))
 }
 
 // Capabilities are the endpoint's capabilities: the network device kinds
@@ -73,10 +85,56 @@ func (i *identity) GetInfo(context.Context, *identityv1alpha1.GetInfoRequest) (*
 	}, nil
 }
 
-// Probe is ready while the launcher answers.
+// Probe is ready while the launcher answers within readyDeadline (2 s,
+// below the chart's 4 s probe timeout): a manager that does not answer
+// in time makes the answer "not ready", not a timeout. The check runs in
+// one goroutine at a time (launcherCheck), so probes against a stuck
+// manager share it instead of piling up. Liveness does not call Probe
+// (the probe subcommand calls GetInfo), so a slow manager never restarts
+// the daemon.
 func (i *identity) Probe(ctx context.Context, _ *identityv1alpha1.ProbeRequest) (*identityv1alpha1.ProbeResponse, error) {
-	_, err := i.s.cfg.Launcher.List(ctx)
-	return &identityv1alpha1.ProbeResponse{Ready: err == nil}, nil
+	c := i.launcherCheck()
+	timer := time.NewTimer(i.readyDeadline)
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return &identityv1alpha1.ProbeResponse{Ready: c.ok}, nil
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return &identityv1alpha1.ProbeResponse{Ready: false}, nil
+}
+
+// check is one launcher check: ok is set before done is closed.
+type check struct {
+	done chan struct{}
+	ok   bool
+}
+
+// launcherCheckTimeout bounds a launcher check that outlives its probes,
+// for a launcher that honours its context.
+const launcherCheckTimeout = time.Minute
+
+// launcherCheck returns the running launcher check, or starts one.
+func (i *identity) launcherCheck() *check {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.running != nil {
+		return i.running
+	}
+	c := &check{done: make(chan struct{})}
+	i.running = c
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), launcherCheckTimeout)
+		defer cancel()
+		_, err := i.s.cfg.Launcher.List(ctx)
+		c.ok = err == nil
+		i.mu.Lock()
+		i.running = nil
+		i.mu.Unlock()
+		close(c.done)
+	}()
+	return c
 }
 
 // migrationGroup hashes what a live migration needs equal on both hosts:

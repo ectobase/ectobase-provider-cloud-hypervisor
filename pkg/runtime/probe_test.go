@@ -1,0 +1,83 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package runtime
+
+import (
+	"context"
+	"runtime"
+	"testing"
+	"time"
+
+	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+)
+
+// blockedLauncher is a systemd manager that does not answer: List blocks
+// until release is closed, whatever its context says.
+type blockedLauncher struct {
+	launcher.Launcher
+	release chan struct{}
+}
+
+func (b blockedLauncher) List(context.Context) ([]launcher.Unit, error) {
+	<-b.release
+	return nil, nil
+}
+
+// A Probe whose launcher does not answer reports not ready within the
+// readiness deadline, without an error: the readiness probe sees "not
+// ready", not a timeout. Repeated probes share the one stuck check, so
+// no goroutines pile up, and the next probe after it returns is ready.
+func TestProbeOfABlockedLauncherIsNotReadyWithinTheDeadline(t *testing.T) {
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	i := newIdentity(&Server{cfg: Config{Launcher: blockedLauncher{release: release}}})
+	if i.readyDeadline != 2*time.Second {
+		t.Fatalf("the readiness deadline is %v, want 2s (below the chart's 4s --timeout)", i.readyDeadline)
+	}
+	i.readyDeadline = 100 * time.Millisecond
+
+	probe := func() *identityv1alpha1.ProbeResponse {
+		t.Helper()
+		// The client's deadline, as the chart's --timeout=4s.
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+		start := time.Now()
+		resp, err := i.Probe(ctx, &identityv1alpha1.ProbeRequest{})
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("Probe took %v, want about the 100ms deadline", d)
+		}
+		return resp
+	}
+	if probe().GetReady() {
+		t.Fatal("a blocked launcher is ready")
+	}
+	before := runtime.NumGoroutine()
+	for range 20 {
+		if probe().GetReady() {
+			t.Fatal("a blocked launcher is ready")
+		}
+	}
+	if after := runtime.NumGoroutine(); after > before+2 {
+		t.Fatalf("goroutines grew from %d to %d over 20 probes", before, after)
+	}
+
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for !probe().GetReady() {
+		if time.Now().After(deadline) {
+			t.Fatal("still not ready after the launcher answered")
+		}
+	}
+}

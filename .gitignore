@@ -3,3 +3,6 @@
 result
 result-*
 /ectobase-ch-machineruntime
+# make dev-workspace writes ../go.work (outside the repository); never one here.
+go.work
+go.work.sum

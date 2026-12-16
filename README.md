@@ -109,9 +109,11 @@ hand the image's exclusive lock over (`make spike-krbd`, `make test-vm`).
 
 Everything runs in the Nix dev shell (`nix develop`). It provides Go,
 cloud-hypervisor 55.0, its firmware, the test guest (`nix/test-guest.nix`),
-dosfstools, mtools, qemu, util-linux and golangci-lint. The core, ERI,
-apiserver-kit and provider-ceph modules are the sibling checkouts (`replace`
-in `go.mod`).
+dosfstools, mtools, qemu, util-linux and golangci-lint. The ERI and
+provider-ceph modules come from the Go module proxy at the commits `go.mod`
+pins (`make bump-core REV=<core commit>` moves ERI). `make dev-workspace`
+writes `../go.work`, which uses the sibling checkouts; `GOWORK=off` builds
+without it.
 
 ```bash
 nix develop -c make build vet lint
@@ -180,5 +182,4 @@ requirements and the operator procedures.
 - An interface's MTU is set by the VMM on the tap (`SIOCSIFMTU`). That
   needs `CAP_NET_ADMIN` in the tap's network namespace; the daemon runs as
   root, and the tests use no MTU.
-- No provider images are built: a pure flake cannot build a module whose
-  `go.mod` replaces sibling checkouts.
+- The image is not published yet (`make images` builds and loads it).

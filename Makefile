@@ -33,7 +33,7 @@ lint: ## Run golangci-lint (the build tags come from .golangci.yml)
 
 .PHONY: tidy
 tidy: ## Tidy go.mod
-	$(GO) mod tidy
+	GOWORK=off $(GO) mod tidy
 
 .PHONY: image
 image: ## Build the integration tests' guest image (nix/test-guest.nix)

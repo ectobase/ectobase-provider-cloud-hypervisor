@@ -212,3 +212,34 @@ func TestChartMigrationListenIsDualStack(t *testing.T) {
 		t.Fatalf("args %v, want --migration-listen=:7461", args)
 	}
 }
+
+// install-host sees the host's transient unit files, read-only, to keep
+// the bundle directories a unit runs.
+func TestChartInstallHostSeesTheTransientUnits(t *testing.T) {
+	spec := podSpec(t)
+	init := charttest.Container(t, map[string]any{"spec": map[string]any{"template": map[string]any{"spec": spec}}}, "install-host")
+	cmd, _ := init["command"].([]any)
+	if !slices.Contains(cmd, any("--units-dir=/run/systemd/transient")) {
+		t.Errorf("install-host: command %v lacks --units-dir=/run/systemd/transient", cmd)
+	}
+	mounts, _ := init["volumeMounts"].([]any)
+	var mount map[string]any
+	for _, m := range mounts {
+		if mm := m.(map[string]any); mm["mountPath"] == "/run/systemd/transient" {
+			mount = mm
+		}
+	}
+	if mount == nil || mount["readOnly"] != true {
+		t.Fatalf("install-host: the mount of /run/systemd/transient %v, want it read-only", mount)
+	}
+	vols, _ := spec["volumes"].([]any)
+	for _, v := range vols {
+		if vm := v.(map[string]any); vm["name"] == mount["name"] {
+			if at(vm, "hostPath", "path") != "/run/systemd/transient" {
+				t.Errorf("volume %v, want the host's /run/systemd/transient", vm)
+			}
+			return
+		}
+	}
+	t.Errorf("no volume %v", mount["name"])
+}

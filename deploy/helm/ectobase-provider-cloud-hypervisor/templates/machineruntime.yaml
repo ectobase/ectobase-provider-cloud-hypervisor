@@ -75,13 +75,16 @@ spec:
         # Copies the host bundle (cloud-hypervisor, the firmware, the relay)
         # to /opt/ectobase on the host, creates the state directory, and
         # installs this node's migration TLS files on the host: the units
-        # read them at the same paths.
+        # read them at the same paths. It removes the earlier bundles that
+        # no transient unit (the host's /run/systemd/transient) and no VM
+        # directory names.
         - name: install-host
           image: {{ include "ectobase.image" (list . $v.image) }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
             - ectobase-ch-install-host
             - --state-dir={{ $state }}
+            - --units-dir=/run/systemd/transient
             {{- if $live }}
             - --tls-from=/run/secrets/ectobase-migration
             - --tls-to={{ $tlsDir }}
@@ -107,6 +110,9 @@ spec:
               mountPath: /opt/ectobase
             - name: state
               mountPath: {{ $state }}
+            - name: transient-units
+              mountPath: /run/systemd/transient
+              readOnly: true
             {{- if $live }}
             - name: migration-tls
               mountPath: {{ $tlsDir }}
@@ -189,6 +195,11 @@ spec:
         - name: state
           hostPath:
             path: {{ $state }}
+            type: DirectoryOrCreate
+        # systemd creates it with its first transient unit.
+        - name: transient-units
+          hostPath:
+            path: /run/systemd/transient
             type: DirectoryOrCreate
         {{- if $scratch }}
         - name: scratch

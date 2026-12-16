@@ -91,7 +91,7 @@ let
   '';
   installHost = pkgs.writeShellApplication {
     name = "ectobase-ch-install-host";
-    runtimeInputs = [ pkgs.coreutils ];
+    runtimeInputs = [ pkgs.coreutils pkgs.findutils pkgs.gnugrep ];
     text = builtins.replaceStrings [ "@bundle@" ] [ "${hostBundle}${hostRoot}" ]
       (builtins.readFile ../hack/install-host.sh);
   };

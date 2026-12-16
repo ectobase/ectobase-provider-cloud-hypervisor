@@ -15,6 +15,12 @@ runCommand "ectobase-ch-install-host-check" {
     /opt/ectobase/*-cloud-hypervisor-*/lib/ld-linux-x86-64.so.2) ;;
     *) echo "interpreter $(patchelf --print-interpreter $ch)"; exit 1 ;;
   esac
+  # Only the libraries cloud-hypervisor needs, and it runs on them (through
+  # its own loader: the interpreter path is the host's /opt/ectobase).
+  lib=$(dirname $(dirname $ch))/lib
+  ls $lib
+  test $(ls $lib | wc -l) -le 6
+  $lib/ld-linux-x86-64.so.2 --library-path $lib $ch --version | grep "^cloud-hypervisor v"
   test -e $ECTOBASE_HOST_ROOT/*-OVMF-*/FV/CLOUDHV.fd
   test -x $ECTOBASE_HOST_ROOT/*-ectobase-ch-relay-*/bin/ectobase-ch-relay
   test "$(stat -c %a $TMPDIR/state)" = 700

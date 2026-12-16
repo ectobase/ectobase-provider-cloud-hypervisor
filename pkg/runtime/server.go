@@ -211,7 +211,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if !filepath.IsAbs(cfg.ScratchDir) {
 		return nil, fmt.Errorf("runtime: Config.ScratchDir %q must be an absolute path", cfg.ScratchDir)
 	}
+	// 0700 also when it exists: the chart's hostPath creates it 0755.
 	if err := os.MkdirAll(cfg.ScratchDir, 0o700); err != nil {
+		return nil, fmt.Errorf("runtime: Config.ScratchDir: %w", err)
+	}
+	if err := os.Chmod(cfg.ScratchDir, 0o700); err != nil {
 		return nil, fmt.Errorf("runtime: Config.ScratchDir: %w", err)
 	}
 	// What the VMs run, resolved now: the migration group describes it, and

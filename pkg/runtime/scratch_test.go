@@ -22,6 +22,7 @@ import (
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
@@ -412,5 +413,20 @@ func TestSharedScratchWarns(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "shares a filesystem") {
 		t.Fatalf("a warning for a scratch directory of its own; the log:\n%s", logs)
+	}
+}
+
+// A scratch directory that exists (the chart's hostPath creates it 0755)
+// is made 0700 at startup, as the state directory is.
+func TestScratchDirIsMadePrivate(t *testing.T) {
+	h := newHost(t, nil)
+	dir := filepath.Join(chtest.ShortDir(t, "ch-scratch-"), "scratch")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.ScratchDir = dir
+	h.restart(t)
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("the scratch directory: %v, %v; want mode 0700", fi.Mode(), err)
 	}
 }

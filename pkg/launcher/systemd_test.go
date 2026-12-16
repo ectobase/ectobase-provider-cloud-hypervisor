@@ -5,6 +5,7 @@ package launcher
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"slices"
@@ -531,5 +532,22 @@ func TestStartSandboxes(t *testing.T) {
 	}
 	if p := prop(f.started["ectobase-vm-plain.service"], "ProtectSystem"); p != nil {
 		t.Errorf("an unsandboxed unit has ProtectSystem %v", p)
+	}
+}
+
+// A launcher on the private socket hands its units' refs on with it, so
+// that a relay freezes its VMM over the same socket.
+func TestRefCarriesThePrivateSocket(t *testing.T) {
+	s := newSystemd(newFakeConn(), SystemdOptions{Private: true, Prefix: "p-"})
+	ref := s.Ref("m")
+	if ref != (UnitRef{Private: true, Unit: "p-m.service"}) {
+		t.Fatalf("Ref = %+v", ref)
+	}
+	b, err := json.Marshal(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(b); got != `{"private":true,"unit":"p-m.service"}` {
+		t.Fatalf("json = %s", got)
 	}
 }

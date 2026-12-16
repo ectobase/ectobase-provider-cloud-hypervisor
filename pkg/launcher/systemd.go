@@ -58,6 +58,10 @@ type dbusConn interface {
 type SystemdOptions struct {
 	// User connects to the calling user's manager instead of the system's.
 	User bool
+	// Private connects to the system manager over systemd's own socket,
+	// /run/systemd/private (root only), instead of the D-Bus system bus:
+	// for a host without a D-Bus broker, such as a kind node.
+	Private bool
 	// Prefix starts every unit name: <Prefix><id>.service. Default
 	// DefaultPrefix. Two providers on one manager need distinct prefixes,
 	// and distinct slices: prefixes can nest (ectobase-vm- and
@@ -108,16 +112,7 @@ func (o SystemdOptions) withDefaults() SystemdOptions {
 // the redials.
 func NewSystemd(ctx context.Context, o SystemdOptions) (*Systemd, error) {
 	dial := func(ctx context.Context) (dbusConn, error) {
-		var (
-			conn *sd.Conn
-			err  error
-		)
-		ctx = context.WithoutCancel(ctx)
-		if o.User {
-			conn, err = sd.NewUserConnectionContext(ctx)
-		} else {
-			conn, err = sd.NewSystemConnectionContext(ctx)
-		}
+		conn, err := connect(context.WithoutCancel(ctx), o.User, o.Private)
 		if err != nil {
 			return nil, fmt.Errorf("connecting to systemd: %w", err)
 		}
@@ -514,11 +509,28 @@ func (s *Systemd) Thaw(ctx context.Context, id string) error {
 // UnitRef names a unit on a manager, for another process to act on it.
 type UnitRef struct {
 	// User: the calling user's manager, not the system's.
-	User bool   `json:"user,omitempty"`
-	Unit string `json:"unit"`
+	User bool `json:"user,omitempty"`
+	// Private: the system manager's private socket, not the D-Bus system bus.
+	Private bool   `json:"private,omitempty"`
+	Unit    string `json:"unit"`
 }
 
-func (s *Systemd) Ref(id string) UnitRef { return UnitRef{User: s.o.User, Unit: s.Unit(id)} }
+func (s *Systemd) Ref(id string) UnitRef {
+	return UnitRef{User: s.o.User, Private: s.o.Private, Unit: s.Unit(id)}
+}
+
+// connect dials the user's manager, the system manager over its private
+// socket, or the system manager over the D-Bus system bus.
+func connect(ctx context.Context, user, private bool) (*sd.Conn, error) {
+	switch {
+	case user:
+		return sd.NewUserConnectionContext(ctx)
+	case private:
+		return sd.NewSystemdConnectionContext(ctx)
+	default:
+		return sd.NewSystemConnectionContext(ctx)
+	}
+}
 
 // Control freezes and thaws one unit by its UnitRef: for a process other
 // than the launcher's (a migration's relay).
@@ -529,16 +541,7 @@ type Control struct {
 
 // NewControl connects to ref's manager.
 func NewControl(ctx context.Context, ref UnitRef) (*Control, error) {
-	ctx = context.WithoutCancel(ctx)
-	var (
-		conn *sd.Conn
-		err  error
-	)
-	if ref.User {
-		conn, err = sd.NewUserConnectionContext(ctx)
-	} else {
-		conn, err = sd.NewSystemConnectionContext(ctx)
-	}
+	conn, err := connect(context.WithoutCancel(ctx), ref.User, ref.Private)
 	if err != nil {
 		return nil, fmt.Errorf("connecting to systemd: %w", err)
 	}

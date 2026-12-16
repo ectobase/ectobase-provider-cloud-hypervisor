@@ -24,6 +24,7 @@ Run one per host, next to core's poollet: the poollet's
 | `--vm-writable-paths` | (none) | comma-separated paths the VMMs may write besides the state and scratch directories: where file-backed `block_path` volumes live (see *Unit sandboxing*) |
 | `--no-sandbox` | false | run the VM and relay units without systemd's sandboxing |
 | `--systemd-user` | false | use the calling user's manager (development and tests only) |
+| `--systemd-private` | false | reach the system manager over systemd's private socket, `/run/systemd/private` (root only), instead of the D-Bus system bus: for hosts without a D-Bus broker, such as kind nodes; the relays use the same socket |
 | `--unit-prefix` | `ectobase-vm-` | the VM and relay units' names |
 | `--slice` | `ectobase-vms.slice` | the VM and relay units' slice |
 | `--relay` | `ectobase-ch-relay` next to this binary | the relay binary, an absolute path; checked only with live migration |
@@ -71,7 +72,8 @@ VM unit. Install the relay next to the daemon, or name it with `--relay`.
   Root's manager is also what lets the relay units' `OOMScoreAdjust=-1000`
   take effect. A user manager cannot lower a score below its own and leaves
   it as it is, so `--systemd-user` is for development and tests. As a
-  privileged DaemonSet, mount the host's `/run/dbus/system_bus_socket`,
+  privileged DaemonSet, mount the host's `/run/dbus/system_bus_socket`
+  (or, with `--systemd-private`, `/run/systemd/private`),
   `/dev/kvm`, `/dev/net/tun`, the state directory and the scratch
   directory, and use the host's network namespace. **The paths must be the
   host's.** The units run on the host, under the host's systemd, in the

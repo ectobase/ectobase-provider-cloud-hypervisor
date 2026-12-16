@@ -51,7 +51,7 @@ func TestParseFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.endpoint != defaultEndpoint || c.runtime.StateDir != defaultStateDir || c.runtime.GracefulStopTimeout != 60*time.Second ||
-		c.systemd.Prefix != "ectobase-vm-" || c.systemd.Slice != "ectobase-vms.slice" || c.systemd.User {
+		c.systemd.Prefix != "ectobase-vm-" || c.systemd.Slice != "ectobase-vms.slice" || c.systemd.User || c.systemd.Private {
 		t.Fatalf("defaults: %+v", c)
 	}
 	if c.runtime.ScratchDir != "" {
@@ -65,6 +65,9 @@ func TestParseFlags(t *testing.T) {
 	}
 	if c, err := parseFlags([]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration", "--scratch-reserve=1073741824"}); err != nil || c.runtime.ScratchReserve != 1<<30 {
 		t.Fatalf("--scratch-reserve: %+v, %v", c, err)
+	}
+	if c, err := parseFlags([]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration", "--systemd-private"}); err != nil || !c.systemd.Private {
+		t.Fatalf("--systemd-private: %+v, %v", c, err)
 	}
 	if c.runtime.NoSandbox || len(c.runtime.WritablePaths) != 0 {
 		t.Fatalf("sandbox defaults: %+v", c.runtime)
@@ -103,6 +106,7 @@ func TestParseFlags(t *testing.T) {
 		{append(live, "--relay=rel/ectobase-ch-relay"), "--relay"},
 		{append(live, "--relay=/nonexistent/ectobase-ch-relay"), "--relay"},
 		{append(live, "--log-level=loud"), "log-level"},
+		{[]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration", "--systemd-user", "--systemd-private"}, "mutually exclusive"},
 	} {
 		if _, err := parseFlags(tt.args); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("parseFlags(%v): %v, want %q", tt.args, err, tt.want)

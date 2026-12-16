@@ -84,6 +84,7 @@ func newFlagSet() (*flag.FlagSet, *config) {
 	})
 	fs.BoolVar(&c.runtime.NoSandbox, "no-sandbox", false, "Run the VM and relay units without systemd's sandboxing (ProtectSystem=strict, NoNewPrivileges, DevicePolicy=closed, ...): for a host where it breaks something.")
 	fs.BoolVar(&c.systemd.User, "systemd-user", false, "Run the VMs under the calling user's systemd manager instead of the system's (development and tests only).")
+	fs.BoolVar(&c.systemd.Private, "systemd-private", false, "Reach the system manager over systemd's private socket (/run/systemd/private, root only) instead of the D-Bus system bus: for a host without a D-Bus broker, such as a kind node.")
 	fs.StringVar(&c.systemd.Prefix, "unit-prefix", launcher.DefaultPrefix, "Prefix of the VM and relay units' names. Two providers on one manager need distinct prefixes and slices.")
 	fs.StringVar(&c.systemd.Slice, "slice", launcher.DefaultSlice, "Slice of the VM and relay units. Two providers on one manager need distinct slices.")
 	fs.BoolVar(&c.disableLive, "disable-live-migration", false, "Report no live migration, and refuse PrepareMigration and Migrate.")
@@ -109,6 +110,9 @@ func parseFlags(args []string) (*config, error) {
 	}
 	if c.runtime.Firmware == "" {
 		return nil, errors.New("--firmware is required")
+	}
+	if c.systemd.User && c.systemd.Private {
+		return nil, errors.New("--systemd-user and --systemd-private are mutually exclusive")
 	}
 	if !filepath.IsAbs(c.runtime.StateDir) {
 		return nil, fmt.Errorf("--state-dir %q must be absolute", c.runtime.StateDir)

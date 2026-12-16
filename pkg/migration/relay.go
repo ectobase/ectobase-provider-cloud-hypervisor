@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -331,7 +332,7 @@ func runSource(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logge
 		remote = slowConn{Conn: remote, rate: cfg.Test.Rate}
 	}
 	if cfg.Test.DropAfterComplete {
-		remote = dropAfterComplete{Conn: remote}
+		remote = newDropAfterComplete(remote)
 	}
 	log.Info("migration relay: sending", "machine", cfg.MachineID)
 	thaw := func() error {
@@ -399,16 +400,43 @@ func (c slowConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// dropAfterComplete closes the connection once a Complete header was
-// written to it (RelayTest.DropAfterComplete).
-type dropAfterComplete struct{ net.Conn }
+// dropAfterComplete loses the target's answer to Complete
+// (RelayTest.DropAfterComplete): it marks itself dropped before it writes a
+// Complete header, and closes the connection after. From the mark on, Read
+// fails: on loopback the target's OK can arrive before the Close, and a Read
+// that returned it would ack the migration instead of stranding it.
+type dropAfterComplete struct {
+	net.Conn
+	dropped atomic.Bool
+}
 
-func (c dropAfterComplete) Write(b []byte) (int, error) {
-	n, err := c.Conn.Write(b)
+func newDropAfterComplete(c net.Conn) net.Conn { return &dropAfterComplete{Conn: c} }
+
+func (c *dropAfterComplete) Write(b []byte) (int, error) {
+	complete := false
 	if len(b) == headerLen {
-		if cmd := binary.LittleEndian.Uint16(b); cmd == cmdComplete || cmd == cmdCompletePaused {
-			_ = c.Close()
-		}
+		cmd := binary.LittleEndian.Uint16(b)
+		complete = cmd == cmdComplete || cmd == cmdCompletePaused
+	}
+	if complete {
+		c.dropped.Store(true)
+	}
+	n, err := c.Conn.Write(b)
+	if complete {
+		_ = c.Close()
+	}
+	return n, err
+}
+
+// Read discards what arrives once the mark is set, also what a Read that
+// was already waiting returns.
+func (c *dropAfterComplete) Read(b []byte) (int, error) {
+	if c.dropped.Load() {
+		return 0, net.ErrClosed
+	}
+	n, err := c.Conn.Read(b)
+	if c.dropped.Load() {
+		return 0, net.ErrClosed
 	}
 	return n, err
 }

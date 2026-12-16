@@ -426,3 +426,37 @@ func TestALateFreezeIsThawed(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// answeringConn is a connection whose peer's answer is already there:
+// every Read returns it, as on loopback, where the target's OK can arrive
+// before the connection is closed.
+type answeringConn struct {
+	net.Conn
+	closed bool
+}
+
+func (c *answeringConn) Write(b []byte) (int, error) { return len(b), nil }
+func (c *answeringConn) Close() error                { c.closed = true; return nil }
+func (c *answeringConn) Read(b []byte) (int, error) {
+	return copy(b, frame(statusOK, 0)), nil
+}
+
+func TestDropAfterCompleteLosesTheAnswer(t *testing.T) {
+	for _, complete := range []uint16{cmdComplete, cmdCompletePaused} {
+		inner := &answeringConn{}
+		c := newDropAfterComplete(inner)
+		buf := make([]byte, headerLen)
+		if _, err := c.Read(buf); err != nil {
+			t.Fatalf("a Read before Complete: %v", err)
+		}
+		if _, err := c.Write(frame(complete, 0)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := c.Read(buf); err == nil {
+			t.Fatalf("command %d: a Read after Complete returned %d bytes, no error", complete, n)
+		}
+		if !inner.closed {
+			t.Fatalf("command %d: the connection is open", complete)
+		}
+	}
+}

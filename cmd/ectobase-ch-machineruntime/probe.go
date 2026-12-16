@@ -19,10 +19,12 @@ import (
 
 const probeUsage = `usage: ectobase-ch-machineruntime probe [--endpoint=unix:///PATH] [--ready]
 
-Calls Identity.Probe on the daemon's ERI socket: the chart's exec probes.
-It exits 0 when the daemon answers (liveness), with --ready only when it
-also reports ready, that is, its systemd manager answers (readiness);
-1 otherwise.
+The chart's exec probes, on the daemon's ERI socket. Without --ready it
+calls Identity.GetInfo and exits 0 when the daemon answers (liveness and
+startup: the systemd manager is not asked, so a slow one never restarts
+the daemon). With --ready it calls Identity.Probe and exits 0 only when
+the daemon reports ready, that is, its systemd manager answered within
+the daemon's 2 s deadline (readiness). It exits 1 otherwise.
 
 Flags:
 `
@@ -56,12 +58,20 @@ func probe(args []string) int {
 	defer func() { _ = conn.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	resp, err := identityv1alpha1.NewIdentityClient(conn).Probe(ctx, &identityv1alpha1.ProbeRequest{})
+	client := identityv1alpha1.NewIdentityClient(conn)
+	if !*ready {
+		if _, err := client.GetInfo(ctx, &identityv1alpha1.GetInfoRequest{}); err != nil {
+			fmt.Fprintf(os.Stderr, "probe: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	resp, err := client.Probe(ctx, &identityv1alpha1.ProbeRequest{})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "probe: %v\n", err)
 		return 1
 	}
-	if *ready && !resp.GetReady() {
+	if !resp.GetReady() {
 		fmt.Fprintln(os.Stderr, "probe: the daemon is not ready (its systemd manager does not answer)")
 		return 1
 	}

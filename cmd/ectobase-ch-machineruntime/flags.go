@@ -165,8 +165,8 @@ and --migration-key, or is turned off with --disable-live-migration.
 
 roll-forward resolves a live migration stuck after Complete whose target
 received the guest; see "roll-forward --help" and docs/operations.md.
-probe calls Identity.Probe on the ERI socket, for the chart's exec probes;
-see "probe --help".
+probe calls Identity.GetInfo (alive) or, with --ready, Identity.Probe on
+the ERI socket, for the chart's exec probes; see "probe --help".
 
 Flags:
 `

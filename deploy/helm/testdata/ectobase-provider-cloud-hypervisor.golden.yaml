@@ -99,23 +99,23 @@ spec:
           image: ghcr.io/ectobase/ectobase-ch-machineruntime:e2e
           imagePullPolicy: IfNotPresent
           args:
-            - --disable-live-migration=false
-            - --endpoint=unix:///run/ectobase/eri/machine.sock
-            - --graceful-stop-timeout=1m
-            - --log-level=info
-            - --memory-overhead=67108864
-            - --migration-advertise=$(HOST_IP):7461
-            - --migration-ca=/etc/ectobase/migration/ca.pem
-            - --migration-cert=/etc/ectobase/migration/host.pem
-            - --migration-key=/etc/ectobase/migration/host-key.pem
-            - --migration-listen=:7461
-            - --migration-token-ttl=10m
-            - --no-sandbox=false
-            - --scratch-reserve=0
-            - --slice=ectobase-vms.slice
-            - --state-dir=/var/lib/ectobase-ch
-            - --systemd-private=true
-            - --unit-prefix=ectobase-vm-
+            - "--disable-live-migration=false"
+            - "--endpoint=unix:///run/ectobase/eri/machine.sock"
+            - "--graceful-stop-timeout=1m"
+            - "--log-level=info"
+            - "--memory-overhead=67108864"
+            - "--migration-advertise=$(HOST_IP):7461"
+            - "--migration-ca=/etc/ectobase/migration/ca.pem"
+            - "--migration-cert=/etc/ectobase/migration/host.pem"
+            - "--migration-key=/etc/ectobase/migration/host-key.pem"
+            - "--migration-listen=:7461"
+            - "--migration-token-ttl=10m"
+            - "--no-sandbox=false"
+            - "--scratch-reserve=0"
+            - "--slice=ectobase-vms.slice"
+            - "--state-dir=/var/lib/ectobase-ch"
+            - "--systemd-private=true"
+            - "--unit-prefix=ectobase-vm-"
           env:
             - name: HOST_IP
               valueFrom:

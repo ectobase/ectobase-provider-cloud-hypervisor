@@ -1,0 +1,9 @@
+# As the e2e suite deploys it: kind nodes have no D-Bus broker, so the
+# daemon talks to systemd's private socket.
+image:
+  tag: e2e
+machineruntime:
+  nodeSelector:
+    ectobase.dev/host: "true"
+  systemdBus: private
+  migrationTLSSecret: ectobase-migration-tls

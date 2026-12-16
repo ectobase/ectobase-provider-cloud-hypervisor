@@ -100,3 +100,14 @@ test-images: images ## Run each image's binary with --help
 .PHONY: push-images
 push-images: images ## Push every image to ghcr.io (for CI; needs a login)
 	@set -e; for i in $(IMAGES); do docker push "ghcr.io/ectobase/$$i:$$(nix eval --raw .#image-$$i.imageTag)"; done
+
+CHART := deploy/helm/ectobase-provider-cloud-hypervisor
+
+# The defaults need machineruntime.migrationTLSSecret: render the ci values only.
+.PHONY: test-chart
+test-chart: ## Lint, render and validate the chart (kubeconform, Kubernetes 1.33) and compare its golden file
+	SKIP_DEFAULTS=1 hack/test-chart.sh $(CHART) ectobase-system e2e
+
+.PHONY: chart-golden
+chart-golden: ## Rewrite the chart's golden file (deploy/helm/testdata) from its render
+	SKIP_DEFAULTS=1 UPDATE_GOLDEN=1 hack/test-chart.sh $(CHART) ectobase-system e2e

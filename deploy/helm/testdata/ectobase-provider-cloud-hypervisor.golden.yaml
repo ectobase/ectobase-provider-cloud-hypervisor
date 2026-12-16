@@ -1,0 +1,154 @@
+---
+# Source: ectobase-provider-cloud-hypervisor/templates/machineruntime.yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ectobase-provider-cloud-hypervisor-machineruntime
+  namespace: ectobase-system
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-cloud-hypervisor
+    app.kubernetes.io/component: machineruntime
+    app.kubernetes.io/name: ectobase-provider-cloud-hypervisor
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: ectobase-provider-cloud-hypervisor
+      app.kubernetes.io/component: machineruntime
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: ectobase-provider-cloud-hypervisor
+        app.kubernetes.io/component: machineruntime
+        app.kubernetes.io/name: ectobase-provider-cloud-hypervisor
+        app.kubernetes.io/version: "e2e"
+        app.kubernetes.io/managed-by: Helm
+    spec:
+      # The VMs run as transient units on the host's systemd, in the host's
+      # namespaces: the taps are the host's, the units' processes too.
+      hostNetwork: true
+      hostPID: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # A stop of the pod touches no VM (they are the host's units).
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        ectobase.dev/host: "true"
+      initContainers:
+        # Copies the host bundle (cloud-hypervisor, the firmware, the relay)
+        # to /opt/ectobase on the host, creates the state directory, and
+        # installs this node's migration TLS files on the host: the units
+        # read them at the same paths.
+        - name: install-host
+          image: ghcr.io/ectobase/ectobase-ch-machineruntime:e2e
+          imagePullPolicy: IfNotPresent
+          command:
+            - ectobase-ch-install-host
+            - --state-dir=/var/lib/ectobase-ch
+            - --tls-from=/run/secrets/ectobase-migration
+            - --tls-to=/etc/ectobase/migration
+            - --node=$(NODE_NAME)
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: host-bundle
+              mountPath: /opt/ectobase
+            - name: state
+              mountPath: /var/lib/ectobase-ch
+            - name: migration-tls
+              mountPath: /etc/ectobase/migration
+            - name: migration-secret
+              mountPath: /run/secrets/ectobase-migration
+              readOnly: true
+      containers:
+        - name: machineruntime
+          image: ghcr.io/ectobase/ectobase-ch-machineruntime:e2e
+          imagePullPolicy: IfNotPresent
+          args:
+            - --disable-live-migration=false
+            - --endpoint=unix:///run/ectobase/eri/machine.sock
+            - --graceful-stop-timeout=1m
+            - --log-level=info
+            - --memory-overhead=67108864
+            - --migration-advertise=$(HOST_IP):7461
+            - --migration-ca=/etc/ectobase/migration/ca.pem
+            - --migration-cert=/etc/ectobase/migration/host.pem
+            - --migration-key=/etc/ectobase/migration/host-key.pem
+            - --migration-listen=0.0.0.0:7461
+            - --migration-token-ttl=10m
+            - --no-sandbox=false
+            - --scratch-reserve=0
+            - --slice=ectobase-vms.slice
+            - --state-dir=/var/lib/ectobase-ch
+            - --systemd-private=true
+            - --unit-prefix=ectobase-vm-
+          env:
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+          ports:
+            - name: migration
+              containerPort: 7461
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: host-bundle
+              mountPath: /opt/ectobase
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/ectobase-ch
+            - name: migration-tls
+              mountPath: /etc/ectobase/migration
+              readOnly: true
+            - name: run
+              mountPath: /run/ectobase
+            - name: systemd-bus
+              mountPath: /run/systemd/private
+            - name: kvm
+              mountPath: /dev/kvm
+            - name: tun
+              mountPath: /dev/net/tun
+      volumes:
+        - name: host-bundle
+          hostPath:
+            path: /opt/ectobase
+            type: DirectoryOrCreate
+        - name: state
+          hostPath:
+            path: /var/lib/ectobase-ch
+            type: DirectoryOrCreate
+        - name: migration-tls
+          hostPath:
+            path: /etc/ectobase/migration
+            type: DirectoryOrCreate
+        - name: migration-secret
+          secret:
+            secretName: ectobase-migration-tls
+            defaultMode: 0400
+        - name: run
+          hostPath:
+            path: /run/ectobase
+            type: DirectoryOrCreate
+        - name: systemd-bus
+          hostPath:
+            path: /run/systemd/private
+            type: Socket
+        - name: kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        - name: tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice

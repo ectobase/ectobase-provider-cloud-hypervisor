@@ -145,9 +145,10 @@ virtualization only.
 
 The example unit is
 [deploy/systemd/ectobase-ch-machineruntime.service](deploy/systemd/ectobase-ch-machineruntime.service):
-root on the system manager, `KillMode=process`, cgroup v2. See
-[docs/operations.md](docs/operations.md) for its flags, the host
-requirements and the operator procedures.
+root on the system manager, `KillMode=process`, cgroup v2. The Helm chart
+[deploy/helm/ectobase-provider-cloud-hypervisor](deploy/helm/ectobase-provider-cloud-hypervisor)
+runs it as a DaemonSet. See [docs/operations.md](docs/operations.md) for
+both, the flags, the host requirements and the operator procedures.
 
 ## Known gaps
 

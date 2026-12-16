@@ -1,0 +1,4 @@
+# A host on the D-Bus system bus, without live migration (no TLS Secret).
+machineruntime:
+  flags:
+    disable-live-migration: true

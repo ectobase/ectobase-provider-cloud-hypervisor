@@ -39,6 +39,41 @@ Run one per host, next to core's poollet: the poollet's
 `--help` prints every flag with its help and default. The `roll-forward`
 subcommand is described in *A migration stuck RUNNING after Complete*.
 
+## Deployment: systemd or Kubernetes
+
+Both are supported. The example unit is
+[deploy/systemd](../deploy/systemd/ectobase-ch-machineruntime.service). On
+Kubernetes, the Helm chart
+[deploy/helm/ectobase-provider-cloud-hypervisor](../deploy/helm/ectobase-provider-cloud-hypervisor)
+runs the daemon as a DaemonSet (`launcher: systemd`, the only launcher):
+privileged, host network and PID namespace, `/dev/kvm`, `/dev/net/tun`,
+`/run/ectobase` (the ERI socket, shared with the poollet), and the host's
+systemd: `machineruntime.systemdBus: system` mounts
+`/run/dbus/system_bus_socket`, `private` mounts `/run/systemd/private`
+and passes `--systemd-private` (kind nodes have no D-Bus broker).
+
+The VM and relay units run on the host, so what they open must exist at
+the same path on the host. The image carries a host bundle; its init
+container (`ectobase-ch-install-host`) copies it to the host:
+- `/opt/ectobase/<store name>/` per part: cloud-hypervisor with its
+  libraries (its interpreter and rpath point into its directory, so it runs
+  on hosts without Nix), the firmware `FV/CLOUDHV.fd`, and the relay. A
+  directory is installed once and never changed: a new version lands
+  beside the old one, which running VMs keep using. Remove an old one when
+  no VM unit uses it. The image's entrypoint passes `--cloud-hypervisor`,
+  `--firmware` and `--relay` at these paths.
+- `--state-dir` (and `--scratch-dir`), created 0700, mounted at their own
+  paths.
+- the migration TLS files from `machineruntime.migrationTLSSecret`:
+  `ca.pem`, and `<node>.pem`/`<node>-key.pem` for the pod's node if the
+  Secret has them, else `host.pem`/`host-key.pem` (whose certificate must
+  then name every host's advertise address); installed in
+  `/etc/ectobase/migration` (key 0600). A changed Secret takes effect when
+  the pod restarts.
+
+The migration router listens on `machineruntime.migrationPort` (7461) of
+the host; `--migration-advertise` defaults to the node's IP and that port.
+
 ## ectobase-ch-relay
 
 ```

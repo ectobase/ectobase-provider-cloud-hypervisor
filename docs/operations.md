@@ -61,11 +61,14 @@ to `unix:///run/ectobase/machine-runtime.sock`: set core's
 `/run/ectobase`.
 
 The pod:
-- **probes** run `ectobase-ch-machineruntime probe` (Identity.Probe on the
-  ERI socket): startup (up to 5 minutes, while the daemon adopts its VMs)
-  and liveness pass while the daemon answers, readiness only while it also
-  reports ready, that is, its systemd manager answers. A pod restart
-  touches no VM.
+- **probes** run `ectobase-ch-machineruntime probe` on the ERI socket.
+  Startup (up to 5 minutes, while the daemon adopts its VMs) and liveness
+  call Identity.GetInfo: they pass while the daemon answers and never ask
+  the systemd manager, so a slow or stuck manager does not restart the pod.
+  Readiness (`--ready`) calls Identity.Probe, which lists the units with a
+  2 s deadline and answers not ready when the manager is slower; one such
+  check runs at a time however many probes wait. A pod restart touches no
+  VM.
 - **resources** are `machineruntime.resources` (both containers). The VMs
   run in the host's units, outside the pod: an OOM kill of the daemon stops
   none.

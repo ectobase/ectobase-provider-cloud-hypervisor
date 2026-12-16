@@ -154,6 +154,7 @@ func parseFlags(args []string) (*config, error) {
 
 const helpHeader = `usage: ectobase-ch-machineruntime --firmware=CLOUDHV.fd [flags]
        ectobase-ch-machineruntime roll-forward [--state-dir=DIR] ID
+       ectobase-ch-machineruntime probe [--endpoint=unix:///PATH] [--ready]
 
 The cloud-hypervisor MachineRuntime of one host: an ERI server on a unix
 socket for core's poollet. Each VM, and each live migration's relay half
@@ -164,6 +165,8 @@ and --migration-key, or is turned off with --disable-live-migration.
 
 roll-forward resolves a live migration stuck after Complete whose target
 received the guest; see "roll-forward --help" and docs/operations.md.
+probe calls Identity.Probe on the ERI socket, for the chart's exec probes;
+see "probe --help".
 
 Flags:
 `

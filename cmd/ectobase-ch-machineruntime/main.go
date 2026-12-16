@@ -35,6 +35,9 @@ func runMain(args []string) int {
 	if len(args) > 0 && args[0] == "roll-forward" {
 		return rollForward(args[1:])
 	}
+	if len(args) > 0 && args[0] == "probe" {
+		return probe(args[1:])
+	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprint(os.Stderr, helpText())

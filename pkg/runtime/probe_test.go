@@ -40,7 +40,7 @@ func TestProbeOfABlockedLauncherIsNotReadyWithinTheDeadline(t *testing.T) {
 		}
 	}()
 	i := newIdentity(&Server{cfg: Config{Launcher: blockedLauncher{release: release}}})
-	if i.readyDeadline != 2*time.Second {
+	if i.readyDeadline != ProbeReadyDeadline || ProbeReadyDeadline != 2*time.Second {
 		t.Fatalf("the readiness deadline is %v, want 2s (below the chart's 4s --timeout)", i.readyDeadline)
 	}
 	i.readyDeadline = 100 * time.Millisecond

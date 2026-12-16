@@ -130,9 +130,10 @@ spec:
             requests:
               cpu: 50m
               memory: 64Mi
-          # Identity.Probe on the ERI socket: startup and liveness that the
-          # daemon answers (it may adopt many VMs first), readiness that its
-          # systemd manager answers too.
+          # On the ERI socket: startup and liveness call GetInfo, that the
+          # daemon answers (it may adopt many VMs first) without asking its
+          # systemd manager; readiness calls Identity.Probe, which reports
+          # not ready when the manager has not answered within 2 s.
           startupProbe:
             exec:
               command: [ectobase-ch-machineruntime, probe, "--endpoint=unix:///run/ectobase/eri/machine.sock", --timeout=4s]

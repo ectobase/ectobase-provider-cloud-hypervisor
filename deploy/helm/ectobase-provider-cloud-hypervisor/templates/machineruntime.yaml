@@ -141,9 +141,10 @@ spec:
           {{- end }}
           resources:
             {{- toYaml $v.resources | nindent 12 }}
-          # Identity.Probe on the ERI socket: startup and liveness that the
-          # daemon answers (it may adopt many VMs first), readiness that its
-          # systemd manager answers too.
+          # On the ERI socket: startup and liveness call GetInfo, that the
+          # daemon answers (it may adopt many VMs first) without asking its
+          # systemd manager; readiness calls Identity.Probe, which reports
+          # not ready when the manager has not answered within 2 s.
           startupProbe:
             exec:
               command: [ectobase-ch-machineruntime, probe, {{ printf "--endpoint=%s" (get $flags "endpoint") | quote }}, --timeout=4s]

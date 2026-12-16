@@ -46,8 +46,12 @@ type identity struct {
 	running *check
 }
 
+// ProbeReadyDeadline is how long Probe waits for the systemd manager before
+// it answers not ready; the chart's readiness probe waits longer.
+const ProbeReadyDeadline = 2 * time.Second
+
 func newIdentity(s *Server) *identity {
-	return &identity{s: s, readyDeadline: 2 * time.Second}
+	return &identity{s: s, readyDeadline: ProbeReadyDeadline}
 }
 
 func (s *Server) registerIdentity(g *grpc.Server) {

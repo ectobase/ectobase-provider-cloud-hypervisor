@@ -11,8 +11,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/charttest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/runtime"
 )
 
 const chart = "../../deploy/helm/ectobase-provider-cloud-hypervisor"
@@ -174,6 +176,20 @@ func TestChartProbesCallTheEndpoint(t *testing.T) {
 		}
 		if slices.Contains(cmd, "--ready") != ready {
 			t.Errorf("%s: command %v: --ready %v, want %v", probe, cmd, !ready, ready)
+		}
+		// The client waits longer than the daemon's readiness deadline, so a
+		// silent systemd manager reads "not ready", and kubelet longer still.
+		timeout := time.Duration(0)
+		for _, a := range cmd {
+			if v, ok := strings.CutPrefix(a, "--timeout="); ok {
+				timeout, _ = time.ParseDuration(v)
+			}
+		}
+		if timeout <= runtime.ProbeReadyDeadline {
+			t.Errorf("%s: --timeout %v, want more than the daemon's %v", probe, timeout, runtime.ProbeReadyDeadline)
+		}
+		if s, _ := at(c, probe, "timeoutSeconds").(float64); time.Duration(s)*time.Second <= timeout {
+			t.Errorf("%s: timeoutSeconds %v, want more than --timeout %v", probe, s, timeout)
 		}
 	}
 }

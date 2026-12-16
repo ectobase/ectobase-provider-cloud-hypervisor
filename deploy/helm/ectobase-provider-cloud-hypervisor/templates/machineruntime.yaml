@@ -8,7 +8,8 @@
 {{- if $live }}
 {{- $_ := required "machineruntime.migrationTLSSecret is required unless flags.disable-live-migration" $v.migrationTLSSecret }}
 {{- if eq (toString (get $flags "migration-listen")) "" }}
-{{- $_ := set $flags "migration-listen" (printf "0.0.0.0:%d" (int $v.migrationPort)) }}
+{{- /* Every address of either family: the node may be IPv6. */}}
+{{- $_ := set $flags "migration-listen" (printf ":%d" (int $v.migrationPort)) }}
 {{- end }}
 {{- if eq (toString (get $flags "migration-advertise")) "" }}
 {{- $_ := set $flags "migration-advertise" (printf "$(HOST_IP):%d" (int $v.migrationPort)) }}
@@ -50,12 +51,18 @@ spec:
         {{- include "ectobase.labels" (list . "machineruntime") | nindent 8 }}
     spec:
       # The VMs run as transient units on the host's systemd, in the host's
-      # namespaces: the taps are the host's, the units' processes too.
+      # namespaces. The pod shares the host's network (the migration port);
+      # not its PIDs: the daemon reaches systemd over a socket and reads no
+      # host process.
       hostNetwork: true
-      hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
       # A stop of the pod touches no VM (they are the host's units).
       terminationGracePeriodSeconds: 30
+      # RuntimeDefault applies to the unprivileged init container only: a
+      # privileged container (machineruntime) always runs without seccomp.
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       {{- with $v.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -85,8 +92,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+          resources:
+            {{- toYaml $v.resources | nindent 12 }}
+          # Root (the host paths are root's), without capabilities: it copies
+          # files into directories root owns.
           securityContext:
-            privileged: true
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
           volumeMounts:
             - name: host-bundle
               mountPath: /opt/ectobase
@@ -118,6 +133,29 @@ spec:
             - name: migration
               containerPort: {{ $v.migrationPort }}
           {{- end }}
+          resources:
+            {{- toYaml $v.resources | nindent 12 }}
+          # Identity.Probe on the ERI socket: startup and liveness that the
+          # daemon answers (it may adopt many VMs first), readiness that its
+          # systemd manager answers too.
+          startupProbe:
+            exec:
+              command: [ectobase-ch-machineruntime, probe, {{ printf "--endpoint=%s" (get $flags "endpoint") | quote }}, --timeout=4s]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            exec:
+              command: [ectobase-ch-machineruntime, probe, {{ printf "--endpoint=%s" (get $flags "endpoint") | quote }}, --timeout=4s]
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: [ectobase-ch-machineruntime, probe, {{ printf "--endpoint=%s" (get $flags "endpoint") | quote }}, --ready, --timeout=4s]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # Privileged: no seccomp (see the pod's securityContext).
           securityContext:
             privileged: true
           volumeMounts:

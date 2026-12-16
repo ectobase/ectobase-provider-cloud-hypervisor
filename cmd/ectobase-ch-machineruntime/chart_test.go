@@ -118,3 +118,97 @@ func TestParseFlagsBracketsAnIPv6Advertise(t *testing.T) {
 		}
 	}
 }
+
+// podSpec renders the chart with live migration on and returns its
+// DaemonSet's pod spec.
+func podSpec(t *testing.T, args ...string) map[string]any {
+	t.Helper()
+	objs := charttest.Render(t, chart, append([]string{"--set", "machineruntime.migrationTLSSecret=migration-tls"}, args...)...)
+	ds := charttest.Find(t, objs, "DaemonSet", charttest.Release+"-machineruntime")
+	spec := ds
+	for _, k := range []string{"spec", "template", "spec"} {
+		spec, _ = spec[k].(map[string]any)
+	}
+	return spec
+}
+
+func at(m map[string]any, path ...string) any {
+	var v any = m
+	for _, k := range path {
+		mm, _ := v.(map[string]any)
+		v = mm[k]
+	}
+	return v
+}
+
+// The pod shares the host's network (the migration port, the taps), not
+// its PID namespace: the daemon reaches systemd over a socket and reads
+// no host process.
+func TestChartPodDoesNotShareTheHostPIDNamespace(t *testing.T) {
+	spec := podSpec(t)
+	if spec["hostPID"] == true {
+		t.Fatal("hostPID: true")
+	}
+	if spec["hostNetwork"] != true {
+		t.Fatal("hostNetwork is not true")
+	}
+}
+
+// The probes call the daemon's Identity.Probe on its --endpoint:
+// liveness and startup that it answers, readiness that it is ready.
+func TestChartProbesCallTheEndpoint(t *testing.T) {
+	spec := podSpec(t, "--set", "machineruntime.flags.endpoint=unix:///run/ectobase/eri/other.sock")
+	c := charttest.Container(t, map[string]any{"spec": map[string]any{"template": map[string]any{"spec": spec}}}, "machineruntime")
+	for probe, ready := range map[string]bool{"startupProbe": false, "livenessProbe": false, "readinessProbe": true} {
+		raw, _ := at(c, probe, "exec", "command").([]any)
+		var cmd []string
+		for _, a := range raw {
+			cmd = append(cmd, a.(string))
+		}
+		if len(cmd) < 2 || cmd[0] != "ectobase-ch-machineruntime" || cmd[1] != "probe" {
+			t.Errorf("%s: command %v, want ectobase-ch-machineruntime probe", probe, cmd)
+			continue
+		}
+		if !slices.Contains(cmd, "--endpoint=unix:///run/ectobase/eri/other.sock") {
+			t.Errorf("%s: command %v lacks the endpoint", probe, cmd)
+		}
+		if slices.Contains(cmd, "--ready") != ready {
+			t.Errorf("%s: command %v: --ready %v, want %v", probe, cmd, !ready, ready)
+		}
+	}
+}
+
+// Both containers have resources; the unprivileged init container runs
+// under the pod's RuntimeDefault seccomp profile, without capabilities.
+func TestChartResourcesAndSeccomp(t *testing.T) {
+	spec := podSpec(t)
+	if got := at(spec, "securityContext", "seccompProfile", "type"); got != "RuntimeDefault" {
+		t.Errorf("the pod's seccompProfile: %v, want RuntimeDefault", got)
+	}
+	wrap := map[string]any{"spec": map[string]any{"template": map[string]any{"spec": spec}}}
+	for _, name := range []string{"install-host", "machineruntime"} {
+		c := charttest.Container(t, wrap, name)
+		if at(c, "resources", "requests", "memory") == nil || at(c, "resources", "limits", "memory") == nil {
+			t.Errorf("%s: resources %v, want memory requests and limits", name, c["resources"])
+		}
+	}
+	init := charttest.Container(t, wrap, "install-host")
+	if at(init, "securityContext", "privileged") == true {
+		t.Error("install-host is privileged")
+	}
+	if at(init, "securityContext", "allowPrivilegeEscalation") != false {
+		t.Error("install-host: allowPrivilegeEscalation is not false")
+	}
+	if drop, _ := at(init, "securityContext", "capabilities", "drop").([]any); !slices.Contains(drop, any("ALL")) {
+		t.Errorf("install-host drops capabilities %v, want ALL", drop)
+	}
+}
+
+// The router listens on every address of either family.
+func TestChartMigrationListenIsDualStack(t *testing.T) {
+	objs := charttest.Render(t, chart, "--set", "machineruntime.migrationTLSSecret=migration-tls")
+	args := charttest.ContainerArgs(t, charttest.Find(t, objs, "DaemonSet", charttest.Release+"-machineruntime"), "machineruntime")
+	if !slices.Contains(args, "--migration-listen=:7461") {
+		t.Fatalf("args %v, want --migration-listen=:7461", args)
+	}
+}

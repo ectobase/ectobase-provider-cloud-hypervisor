@@ -50,3 +50,8 @@ machineruntime:
     unit-prefix: ectobase-vm-
     vm-writable-paths: ""
   extraArgs: []
+  # The daemon's and its init container's. The VMs run in the host's units,
+  # outside the pod: an OOM kill of the daemon stops none.
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 512Mi}

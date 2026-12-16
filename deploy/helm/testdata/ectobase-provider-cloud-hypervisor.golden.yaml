@@ -31,12 +31,18 @@ spec:
         app.kubernetes.io/managed-by: Helm
     spec:
       # The VMs run as transient units on the host's systemd, in the host's
-      # namespaces: the taps are the host's, the units' processes too.
+      # namespaces. The pod shares the host's network (the migration port);
+      # not its PIDs: the daemon reaches systemd over a socket and reads no
+      # host process.
       hostNetwork: true
-      hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
       # A stop of the pod touches no VM (they are the host's units).
       terminationGracePeriodSeconds: 30
+      # RuntimeDefault applies to the unprivileged init container only: a
+      # privileged container (machineruntime) always runs without seccomp.
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       nodeSelector:
         ectobase.dev/host: "true"
       initContainers:
@@ -58,8 +64,20 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          # Root (the host paths are root's), without capabilities: it copies
+          # files into directories root owns.
           securityContext:
-            privileged: true
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
           volumeMounts:
             - name: host-bundle
               mountPath: /opt/ectobase
@@ -84,7 +102,7 @@ spec:
             - --migration-ca=/etc/ectobase/migration/ca.pem
             - --migration-cert=/etc/ectobase/migration/host.pem
             - --migration-key=/etc/ectobase/migration/host-key.pem
-            - --migration-listen=0.0.0.0:7461
+            - --migration-listen=:7461
             - --migration-token-ttl=10m
             - --no-sandbox=false
             - --scratch-reserve=0
@@ -100,6 +118,33 @@ spec:
           ports:
             - name: migration
               containerPort: 7461
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          # Identity.Probe on the ERI socket: startup and liveness that the
+          # daemon answers (it may adopt many VMs first), readiness that its
+          # systemd manager answers too.
+          startupProbe:
+            exec:
+              command: [ectobase-ch-machineruntime, probe, "--endpoint=unix:///run/ectobase/eri/machine.sock", --timeout=4s]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            exec:
+              command: [ectobase-ch-machineruntime, probe, "--endpoint=unix:///run/ectobase/eri/machine.sock", --timeout=4s]
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: [ectobase-ch-machineruntime, probe, "--endpoint=unix:///run/ectobase/eri/machine.sock", --ready, --timeout=4s]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # Privileged: no seccomp (see the pod's securityContext).
           securityContext:
             privileged: true
           volumeMounts:

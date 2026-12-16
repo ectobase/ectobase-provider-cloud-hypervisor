@@ -8,18 +8,26 @@
     flake-utils.url = "github:numtide/flake-utils";
   };
 
-  outputs = { nixpkgs, flake-utils, ... }:
+  outputs = { self, nixpkgs, flake-utils, ... }:
     # cloud-hypervisor and KVM are Linux only; the test guest is x86_64.
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
       let
         pkgs = import nixpkgs { inherit system; };
+        lib = pkgs.lib;
         ceph = pkgs.ceph;
         testGuest = pkgs.callPackage ./nix/test-guest.nix { };
         vmtest = import ./nix/vmtest { inherit pkgs testGuest; };
+        k8sSchemas = pkgs.callPackage ./nix/k8s-schemas.nix { };
+        # The binaries, the host bundle and the image (nix/packages.nix),
+        # tagged with the revision; a dirty tree's ends in -dirty.
+        built = import ./nix/packages.nix {
+          inherit pkgs;
+          rev = self.shortRev or self.dirtyShortRev or "unknown";
+        };
       in
       {
         # The integration tests' guest (nix/test-guest.nix).
-        packages.test-guest = testGuest;
+        packages = built // { test-guest = testGuest; };
 
         # The NixOS VM tests (nix/vmtest): `nix build .#checks.x86_64-linux.<name>`
         # runs one in the sandbox; make test-vm runs their drivers.
@@ -30,6 +38,20 @@
         checks.vm-e2e = vmtest.mkTest {
           name = "e2e";
           testScript = builtins.readFile ./nix/vmtest/e2e.py;
+        };
+        # The DaemonSet's init container (hack/install-host.sh).
+        checks.install-host = pkgs.callPackage ./nix/install-host-check.nix {
+          inherit (built) ectobase-ch-install-host;
+        };
+        # hack/test-chart.sh, offline (make test-chart runs it in the dev
+        # shell). The defaults need machineruntime.migrationTLSSecret.
+        checks.chart = pkgs.callPackage ./nix/chart-check.nix {
+          inherit k8sSchemas;
+          src = lib.cleanSource ./.;
+          chart = "deploy/helm/ectobase-provider-cloud-hypervisor";
+          namespace = "ectobase-system";
+          golden = "e2e";
+          skipDefaults = true;
         };
 
         devShells.default = pkgs.mkShell {
@@ -47,6 +69,8 @@
             curl # the spike (hack/spike)
             socat # the spike
             ceph # rbd, ceph: the VM tests' cluster tools
+            kubernetes-helm
+            kubeconform
           ];
           # The integration tests find the VMM, its firmware and the guest
           # here (internal/chtest).
@@ -59,6 +83,8 @@
           CGO_ENABLED = "1";
           CGO_CFLAGS = "-I${ceph.dev}/include";
           CGO_LDFLAGS = "-L${ceph.lib}/lib -Wl,-rpath,${ceph.lib}/lib";
+          # hack/test-chart.sh validates against these.
+          ECTOBASE_K8S_SCHEMAS = k8sSchemas;
         };
       });
 }

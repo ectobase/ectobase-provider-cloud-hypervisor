@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -89,7 +90,7 @@ func newFlagSet() (*flag.FlagSet, *config) {
 	fs.StringVar(&c.systemd.Slice, "slice", launcher.DefaultSlice, "Slice of the VM and relay units. Two providers on one manager need distinct slices.")
 	fs.BoolVar(&c.disableLive, "disable-live-migration", false, "Report no live migration, and refuse PrepareMigration and Migrate.")
 	fs.StringVar(&c.listen, "migration-listen", "", "host:port of the live-migration router: the one port incoming migrations use. Required unless --disable-live-migration.")
-	fs.StringVar(&c.advertise, "migration-advertise", "", "host:port other hosts dial for the router: the host of PrepareMigration's endpoints. It must be in this host's certificate. Required unless --disable-live-migration.")
+	fs.StringVar(&c.advertise, "migration-advertise", "", "host:port other hosts dial for the router: the host of PrepareMigration's endpoints. It must be in this host's certificate; a bare IPv6 host (fd00::1:7461, as $(HOST_IP):<port> renders) is bracketed. Required unless --disable-live-migration.")
 	fs.StringVar(&c.ca, "migration-ca", "", "PEM CA of the hosts' migration certificates. Required unless --disable-live-migration.")
 	fs.StringVar(&c.cert, "migration-cert", "", "PEM certificate of this host, for TLS server and client use. Required unless --disable-live-migration.")
 	fs.StringVar(&c.key, "migration-key", "", "PEM key of --migration-cert. Required unless --disable-live-migration.")
@@ -138,6 +139,9 @@ func parseFlags(args []string) (*config, error) {
 			return nil, fmt.Errorf("%s is required unless --disable-live-migration", f.name)
 		}
 	}
+	if c.advertise, err = advertiseAddr(c.advertise); err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(*relay) {
 		return nil, fmt.Errorf("--relay %q must be an absolute path", *relay)
 	}
@@ -172,4 +176,25 @@ func helpText() string {
 	fs.SetOutput(&b)
 	fs.PrintDefaults()
 	return b.String()
+}
+
+// advertiseAddr checks --migration-advertise, a host:port, and brackets
+// an IPv6 host given bare: the chart passes $(HOST_IP):<port>, and the
+// node's IP may be IPv6. Its last colon separates the port.
+func advertiseAddr(s string) (string, error) {
+	if _, _, err := net.SplitHostPort(s); err != nil {
+		if i := strings.LastIndex(s, ":"); i > 0 {
+			if ip := net.ParseIP(s[:i]); ip != nil && ip.To4() == nil {
+				s = net.JoinHostPort(s[:i], s[i+1:])
+			}
+		}
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		return "", fmt.Errorf("--migration-advertise %q: %w", s, err)
+	}
+	if host == "" || port == "" {
+		return "", fmt.Errorf("--migration-advertise %q: want host:port", s)
+	}
+	return s, nil
 }

@@ -29,7 +29,7 @@ Run one per host, next to core's poollet: the poollet's
 | `--slice` | `ectobase-vms.slice` | the VM and relay units' slice |
 | `--relay` | `ectobase-ch-relay` next to this binary | the relay binary, an absolute path; checked only with live migration |
 | `--migration-listen` | (required) | `host:port` of the router, the one port incoming migrations use |
-| `--migration-advertise` | (required) | `host:port` other hosts dial; it must be in this host's certificate |
+| `--migration-advertise` | (required) | `host:port` other hosts dial; it must be in this host's certificate. A bare IPv6 host (`fd00::1:7461`, what `$(HOST_IP):<port>` renders on an IPv6 node) is bracketed |
 | `--migration-ca` | (required) | PEM: the migration CA |
 | `--migration-cert`, `--migration-key` | (required) | PEM: this host's certificate and key, for both TLS server and client use |
 | `--migration-token-ttl` | `10m` | how long a prepared target admits its source |

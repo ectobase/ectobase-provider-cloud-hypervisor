@@ -91,3 +91,30 @@ func TestChartHasEveryFlag(t *testing.T) {
 		}
 	})
 }
+
+// The chart advertises $(HOST_IP):<port>, which is not a host:port when
+// the node's IP is IPv6: the binary brackets it.
+func TestParseFlagsBracketsAnIPv6Advertise(t *testing.T) {
+	live := []string{
+		"--cloud-hypervisor=" + fakeExecutable(t, "cloud-hypervisor"),
+		"--firmware=/fw",
+		"--relay=" + fakeExecutable(t, "ectobase-ch-relay"),
+		"--migration-listen=:7461", "--migration-ca=ca", "--migration-cert=c", "--migration-key=k",
+	}
+	for in, want := range map[string]string{
+		"fd00::1:7461":      "[fd00::1]:7461",
+		"[fd00::1]:7461":    "[fd00::1]:7461",
+		"10.0.0.1:7461":     "10.0.0.1:7461",
+		"host.example:7461": "host.example:7461",
+	} {
+		c, err := parseFlags(append(slices.Clone(live), "--migration-advertise="+in))
+		if err != nil || c.advertise != want {
+			t.Errorf("--migration-advertise=%s: %q, %v; want %q", in, c.advertise, err, want)
+		}
+	}
+	for _, bad := range []string{"fd00::1", "10.0.0.1", "host:"} {
+		if _, err := parseFlags(append(slices.Clone(live), "--migration-advertise="+bad)); err == nil {
+			t.Errorf("--migration-advertise=%s: no error", bad)
+		}
+	}
+}

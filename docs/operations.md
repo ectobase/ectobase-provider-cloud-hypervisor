@@ -8,7 +8,7 @@ design is in `../docs/specs/2026-12-10-ectobase-provider-cloud-hypervisor-design
 ## ectobase-ch-machineruntime
 
 Run one per host, next to core's poollet: the poollet's
-`--machine-runtime-endpoint` is this `--endpoint`. The example unit is
+`--machine-runtime-endpoint` (core's chart: `poollet.flags.machine-runtime-endpoint`) is this `--endpoint`. The example unit is
 [deploy/systemd/ectobase-ch-machineruntime.service](../deploy/systemd/ectobase-ch-machineruntime.service).
 
 | Flag | Default | Meaning |
@@ -46,33 +46,80 @@ Both are supported. The example unit is
 Kubernetes, the Helm chart
 [deploy/helm/ectobase-provider-cloud-hypervisor](../deploy/helm/ectobase-provider-cloud-hypervisor)
 runs the daemon as a DaemonSet (`launcher: systemd`, the only launcher):
-privileged, host network and PID namespace, `/dev/kvm`, `/dev/net/tun`,
-`/run/ectobase` (the ERI socket, shared with the poollet), and the host's
-systemd: `machineruntime.systemdBus: system` mounts
+privileged, on the host network (not its PID namespace: the daemon reaches
+systemd over a socket and reads no host process), `/dev/kvm`,
+`/dev/net/tun`, `/run/ectobase` (the ERI socket, shared with the poollet),
+and the host's systemd: `machineruntime.systemdBus: system` mounts
 `/run/dbus/system_bus_socket`, `private` mounts `/run/systemd/private`
 and passes `--systemd-private` (kind nodes have no D-Bus broker).
+
+The poollet finds the daemon at the chart's `machineruntime.flags.endpoint`,
+`unix:///run/ectobase/eri/machine.sock`. Core's chart defaults its poollet
+to `unix:///run/ectobase/machine-runtime.sock`: set core's
+`poollet.flags.machine-runtime-endpoint` to
+`unix:///run/ectobase/eri/machine.sock`. Both charts mount the host's
+`/run/ectobase`.
+
+The pod:
+- **probes** run `ectobase-ch-machineruntime probe` (Identity.Probe on the
+  ERI socket): startup (up to 5 minutes, while the daemon adopts its VMs)
+  and liveness pass while the daemon answers, readiness only while it also
+  reports ready, that is, its systemd manager answers. A pod restart
+  touches no VM.
+- **resources** are `machineruntime.resources` (both containers). The VMs
+  run in the host's units, outside the pod: an OOM kill of the daemon stops
+  none.
+- **seccomp** is `RuntimeDefault` for the pod. The init container runs as
+  root without privileges or capabilities, read-only, under it. The daemon
+  stays privileged (it opens the host's taps and devices and starts units),
+  and a privileged container always runs without seccomp.
 
 The VM and relay units run on the host, so what they open must exist at
 the same path on the host. The image carries a host bundle; its init
 container (`ectobase-ch-install-host`) copies it to the host:
-- `/opt/ectobase/<store name>/` per part: cloud-hypervisor with its
-  libraries (its interpreter and rpath point into its directory, so it runs
-  on hosts without Nix), the firmware `FV/CLOUDHV.fd`, and the relay. A
-  directory is installed once and never changed: a new version lands
-  beside the old one, which running VMs keep using. Remove an old one when
-  no VM unit uses it. The image's entrypoint passes `--cloud-hypervisor`,
-  `--firmware` and `--relay` at these paths.
-- `--state-dir` (and `--scratch-dir`), created 0700, mounted at their own
-  paths.
+- `/opt/ectobase/<hash>-<name>/` per part (`<hash>`: 12 hex digits of the
+  SHA-256 of the part's Nix store path): cloud-hypervisor with the
+  libraries it needs (libc, libgcc_s, libzstd and the loader; its
+  interpreter and rpath point into its directory, so it runs on hosts
+  without Nix), the firmware `FV/CLOUDHV.fd`, and the relay. A directory is
+  installed once and never changed: a new version lands beside the old
+  one, which running VMs keep using. The image's entrypoint passes
+  `--cloud-hypervisor`, `--firmware` and `--relay` at these paths.
+- `--state-dir`, created 0700, mounted at its own path. `--scratch-dir`, a
+  hostPath the kubelet creates 0755, is made 0700 by the daemon at
+  startup.
 - the migration TLS files from `machineruntime.migrationTLSSecret`:
   `ca.pem`, and `<node>.pem`/`<node>-key.pem` for the pod's node if the
   Secret has them, else `host.pem`/`host-key.pem` (whose certificate must
   then name every host's advertise address); installed in
-  `/etc/ectobase/migration` (key 0600). A changed Secret takes effect when
-  the pod restarts.
+  `/etc/ectobase/migration` (key 0600), each by a rename.
 
-The migration router listens on `machineruntime.migrationPort` (7461) of
-the host; `--migration-advertise` defaults to the node's IP and that port.
+The init container also removes what earlier versions left in
+`/opt/ectobase`:
+- a copy an interrupted run left (`.<name>.XXXXXX`), once it is 10 minutes
+  old;
+- an earlier bundle directory (named `<hash>-<name>`, or a Nix store name,
+  as before) that is not the image's and that nothing names: no transient
+  unit file in the host's `/run/systemd/transient` (each VM and relay
+  unit's `ExecStart=`, mounted read-only), and, under `--state-dir`'s
+  `vm/`, no symlink's target (the `firmware.fd` links) and no `.json` file.
+  A directory a VM runs from or boots from is kept until that VM is gone
+  (its firmware until the restarted daemon relinks `firmware.fd`: the next
+  pod start removes it). Other directories in `/opt/ectobase` are left
+  alone. Run one release of the chart per host: two releases of different
+  versions would each remove the other's bundle whenever no unit names it.
+
+**Certificate rotation.** The TLS files are copied by the init container,
+which runs only when the pod is created: a changed Secret takes effect
+after `kubectl -n <namespace> rollout restart daemonset/<release>-machineruntime`
+(the pods are replaced one at a time; a pod restart touches no VM). A
+relay reads the files when its unit starts, so a migration in progress
+keeps the certificate it started with.
+
+The migration router listens on `machineruntime.migrationPort` (7461) on
+every address of either family (`:7461`); `--migration-advertise`
+defaults to the node's IP and that port (an IPv6 node's IP is bracketed by
+the daemon).
 
 ## ectobase-ch-relay
 

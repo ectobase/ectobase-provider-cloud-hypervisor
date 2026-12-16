@@ -6,6 +6,7 @@ package runtime
 import (
 	"context"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,13 +16,16 @@ import (
 )
 
 // blockedLauncher is a systemd manager that does not answer: List blocks
-// until release is closed, whatever its context says.
+// until release is closed, whatever its context says. calls counts its
+// calls of List.
 type blockedLauncher struct {
 	launcher.Launcher
 	release chan struct{}
+	calls   *atomic.Int32
 }
 
 func (b blockedLauncher) List(context.Context) ([]launcher.Unit, error) {
+	b.calls.Add(1)
 	<-b.release
 	return nil, nil
 }
@@ -29,8 +33,10 @@ func (b blockedLauncher) List(context.Context) ([]launcher.Unit, error) {
 // A Probe whose launcher does not answer reports not ready within the
 // readiness deadline, without an error: the readiness probe sees "not
 // ready", not a timeout. Repeated probes share the one stuck check, so
-// no goroutines pile up, and the next probe after it returns is ready.
+// neither List calls nor goroutines pile up, and the next probe after it
+// returns is ready.
 func TestProbeOfABlockedLauncherIsNotReadyWithinTheDeadline(t *testing.T) {
+	var calls atomic.Int32
 	release := make(chan struct{})
 	defer func() {
 		select {
@@ -39,7 +45,7 @@ func TestProbeOfABlockedLauncherIsNotReadyWithinTheDeadline(t *testing.T) {
 			close(release)
 		}
 	}()
-	i := newIdentity(&Server{cfg: Config{Launcher: blockedLauncher{release: release}}})
+	i := newIdentity(&Server{cfg: Config{Launcher: blockedLauncher{release: release, calls: &calls}}})
 	if i.readyDeadline != ProbeReadyDeadline || ProbeReadyDeadline != 2*time.Second {
 		t.Fatalf("the readiness deadline is %v, want 2s (below the chart's 4s --timeout)", i.readyDeadline)
 	}
@@ -68,6 +74,9 @@ func TestProbeOfABlockedLauncherIsNotReadyWithinTheDeadline(t *testing.T) {
 		if probe().GetReady() {
 			t.Fatal("a blocked launcher is ready")
 		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("21 probes of a blocked launcher made %d List calls, want 1", n)
 	}
 	if after := runtime.NumGoroutine(); after > before+2 {
 		t.Fatalf("goroutines grew from %d to %d over 20 probes", before, after)

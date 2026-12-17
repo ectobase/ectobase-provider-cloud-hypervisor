@@ -27,9 +27,6 @@ func vhostVolume(name, sock string, order uint32) *machinev1alpha1.Volume {
 }
 
 func TestVMConfig(t *testing.T) {
-	old := isBlockDevice
-	isBlockDevice = func(p string) bool { return p == "/dev/sdb" }
-	t.Cleanup(func() { isBlockDevice = old })
 	s := &machinev1alpha1.MachineSpec{
 		Resources: &machinev1alpha1.Resources{CpuMillis: 1500, MemoryBytes: 512 << 20},
 		Power:     machinev1alpha1.Power_POWER_ON,
@@ -169,14 +166,46 @@ func TestNewRefusesALongStateDir(t *testing.T) {
 		t.Fatalf("New with a long StateDir: %v, want an error naming StateDir", err)
 	}
 }
-func TestIsBlockDevice(t *testing.T) {
+
+// A block_path is opened O_DIRECT unless the runtime sees that it is not a
+// block device. A path it cannot see, as a krbd mapping in a pod without the
+// host's /dev, is opened O_DIRECT (Decision 28).
+func TestDiskConfigDirect(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "disk.raw")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{file, "/dev/null", "/nonexistent"} {
-		if isBlockDevice(p) {
-			t.Errorf("isBlockDevice(%s) = true", p)
+	paths := map[string]bool{
+		"/dev/rbd7-not-here": true,
+		file:                 false,
+		"/dev/null":          false,
+		t.TempDir():          false,
+	}
+	if dev := someBlockDevice(); dev != "" {
+		paths[dev] = true
+	} else {
+		t.Log("no block device in /dev: only TestVMConfig's /dev/sdb covers one")
+	}
+	for p, want := range paths {
+		d := diskConfig(&machinev1alpha1.Volume{Name: "v", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_BlockPath{BlockPath: p}}})
+		if d.Direct != want || d.VhostUser || d.ImageType != "Raw" {
+			t.Errorf("diskConfig(%s) = %+v, want Direct %v", p, d, want)
 		}
 	}
+	if d := diskConfig(vhostVolume("r", "/run/vhost.sock", 0)); d.Direct || !d.VhostUser {
+		t.Errorf("diskConfig(vhost-user-blk) = %+v, want VhostUser and not Direct", d)
+	}
+}
+
+// someBlockDevice is a block device in /dev, or "".
+func someBlockDevice() string {
+	for _, pat := range []string{"/dev/loop[0-9]*", "/dev/nvme*n*", "/dev/sd*", "/dev/vd*", "/dev/xvd*"} {
+		ms, _ := filepath.Glob(pat)
+		for _, m := range ms {
+			if fi, err := os.Stat(m); err == nil && fi.Mode()&os.ModeDevice != 0 && fi.Mode()&os.ModeCharDevice == 0 {
+				return m
+			}
+		}
+	}
+	return ""
 }

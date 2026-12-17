@@ -176,18 +176,23 @@ func validateDevices(spec *machinev1alpha1.MachineSpec) error {
 	return nil
 }
 
-// isBlockDevice reports whether path is a block device. A variable for
-// tests.
-var isBlockDevice = func(path string) bool {
+// direct reports whether a block_path is opened O_DIRECT: unless the
+// runtime sees that it is not a block device (a file-backed volume under
+// --vm-writable-paths, /dev/null). A path the runtime cannot see is taken
+// for a block device: the VM runs as a host unit and may see devices the
+// runtime does not (the runtime in a pod without the host's /dev, a krbd
+// mapping in the host's). If it is not one after all, the VMM's open
+// fails visibly; buffered writes to shared storage never happen.
+func direct(path string) bool {
 	fi, err := os.Stat(path)
-	return err == nil && fi.Mode()&os.ModeDevice != 0 && fi.Mode()&os.ModeCharDevice == 0
+	return err != nil || fi.Mode()&os.ModeDevice != 0 && fi.Mode()&os.ModeCharDevice == 0
 }
 
-// diskConfig is a volume's virtio-blk device. A block_path that is a block
-// device (a krbd mapping) is opened O_DIRECT: cloud-hypervisor flushes no
-// raw disk before a migration's switchover, so writes cached in the
-// source host's page cache would reach shared storage after the target
-// resumed, or never (Decision 28).
+// diskConfig is a volume's virtio-blk device. A block_path is opened
+// O_DIRECT unless the runtime sees that it is not a block device (direct):
+// cloud-hypervisor flushes no raw disk before a migration's switchover, so
+// writes cached in the source host's page cache would reach shared storage
+// after the target resumed, or never (Decision 28).
 func diskConfig(v *machinev1alpha1.Volume) chapi.DiskConfig {
 	d := chapi.DiskConfig{ID: volumeID(v.GetName())}
 	if v.GetDevice().GetVhostUserBlkSocket() != "" {
@@ -196,7 +201,7 @@ func diskConfig(v *machinev1alpha1.Volume) chapi.DiskConfig {
 		return d
 	}
 	d.Path, d.ImageType, d.Readonly = volumeFile(v), "Raw", v.GetReadOnly()
-	if p := v.GetDevice().GetBlockPath(); p != "" && isBlockDevice(p) {
+	if p := v.GetDevice().GetBlockPath(); p != "" && direct(p) {
 		d.Direct = true
 	}
 	return d

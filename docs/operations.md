@@ -335,7 +335,7 @@ VM config names relatively:
 | firmware | `firmware.fd`, a link to `--firmware` (as resolved at startup) | the UEFI payload; read at every boot and reboot |
 | tap interface | (none) | virtio-net on the tap's descriptors |
 | vhost-user interface | `if-<name>.sock`, a link to the NetworkNode's socket | vhost-user-net |
-| `block_path` volume | `vol-<name>.blk`, a link to the block device or file | virtio-blk, `O_DIRECT` for a block device |
+| `block_path` volume | `vol-<name>.blk`, a link to the block device or file | virtio-blk, `O_DIRECT` for a block device, or a path the runtime cannot see |
 | `vhost_user_blk_socket` volume | `vol-<name>.sock`, a link to the VolumeNode's socket | vhost-user-blk |
 | `empty_disk` volume | `vol-<name>.img`, a link to `<scratch-dir>/<id>/vol-<name>.img` | virtio-blk |
 
@@ -354,6 +354,12 @@ VM config names relatively:
   migration's switchover, so a write cached in the source's page cache
   would reach Ceph after the target resumed, or never. These volumes
   live-migrate.
+- **The daemon need not see the device.** The VMM runs as a host unit, and
+  the daemon may run where the host's `/dev` is not mounted (the chart's
+  pod). A `block_path` the daemon cannot see is opened `O_DIRECT` as a
+  block device; if it is not one, the VMM's open fails. Only a path the
+  daemon sees to be something else (a file-backed volume, which must be
+  under `--vm-writable-paths`) is opened through the page cache.
 - **vhost-user-blk volumes** work for create, hot-plug, power and offline
   migration. **They do not live-migrate**: PrepareMigration and Migrate
   answer `UNSUPPORTED` ("vhost-user-blk live migration unsupported").

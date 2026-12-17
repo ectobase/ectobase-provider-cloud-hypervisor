@@ -334,13 +334,13 @@ VM config names relatively:
 |---|---|---|
 | firmware | `firmware.fd`, a link to `--firmware` (as resolved at startup) | the UEFI payload; read at every boot and reboot |
 | tap interface | (none) | virtio-net on the tap's descriptors |
-| vhost-user interface | `if-<name>.sock`, a link to the NetworkNode's socket | vhost-user-net |
+| vhost-user interface | `if-<name>.sock`, a link to the NetworkPlugin's socket | vhost-user-net |
 | `block_path` volume | `vol-<name>.blk`, a link to the block device or file | virtio-blk, `O_DIRECT` for a block device, or a path the runtime cannot see |
-| `vhost_user_blk_socket` volume | `vol-<name>.sock`, a link to the VolumeNode's socket | vhost-user-blk |
+| `vhost_user_blk_socket` volume | `vol-<name>.sock`, a link to the VolumePlugin's socket | vhost-user-blk |
 | `empty_disk` volume | `vol-<name>.img`, a link to `<scratch-dir>/<id>/vol-<name>.img` | virtio-blk |
 
 - **Taps are passed by descriptor.** A tap interface's device names a tap
-  the NetworkNode created (multi-queue when `queues` > 1). The daemon opens
+  the NetworkPlugin created (multi-queue when `queues` > 1). The daemon opens
   its queues (`IFF_TAP|IFF_NO_PI|IFF_VNET_HDR`, plus `IFF_MULTI_QUEUE`) and
   passes the descriptors to the VMM with `SCM_RIGHTS`. It never passes the
   name, so a migration target passes its own tap's descriptors. Opening a
@@ -348,7 +348,7 @@ VM config names relatively:
   `mtu`, the VMM sets the tap's MTU, which needs `CAP_NET_ADMIN`.
 - **vhost-user-net** sockets are opened by the VMM, as root, through the
   link.
-- **`block_path` volumes** are what provider-ceph's krbd VolumeNode stages:
+- **`block_path` volumes** are what provider-ceph's krbd VolumePlugin stages:
   the `/dev/rbdN` of the image, mapped on this host. A block device is
   opened `O_DIRECT`. cloud-hypervisor flushes no raw disk before a
   migration's switchover, so a write cached in the source's page cache

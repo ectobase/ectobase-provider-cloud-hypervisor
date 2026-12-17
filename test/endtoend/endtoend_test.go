@@ -4,7 +4,7 @@
 //go:build e2e
 
 // Package endtoend moves a machine whose boot disk is a ceph-rbd volume of
-// provider-ceph, staged by its krbd VolumeNode as a block device, between
+// provider-ceph, staged by its krbd VolumePlugin as a block device, between
 // two hosts as core would: live, a live migration cancelled before the
 // hand-off, and offline after a Fence. It runs in the NixOS VM test
 // (nix/vmtest/e2e.py) on hostA, which reaches hostB's providers through
@@ -32,7 +32,7 @@ import (
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
-	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
+	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 
@@ -56,12 +56,12 @@ func unique(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b)
 }
 
-// host is one host's providers: provider-ceph's VolumeNode and this
+// host is one host's providers: provider-ceph's VolumePlugin and this
 // MachineRuntime, both daemons, reached over their ERI sockets, and the
 // probe that lists the machines whose guest runs there.
 type host struct {
 	name  string
-	vn    volumenodev1alpha1.VolumeNodeClient
+	vn    volumepluginv1alpha1.VolumePluginClient
 	mr    machinev1alpha1.MachineRuntimeClient
 	id    identityv1alpha1.IdentityClient
 	probe string
@@ -88,7 +88,7 @@ func dialHost(t *testing.T, name string) *host {
 	}
 	t.Cleanup(func() { _ = vc.Close() })
 	return &host{
-		name: name, vn: volumenodev1alpha1.NewVolumeNodeClient(vc),
+		name: name, vn: volumepluginv1alpha1.NewVolumePluginClient(vc),
 		mr: machinev1alpha1.NewMachineRuntimeClient(mc), id: identityv1alpha1.NewIdentityClient(mc),
 		probe: probe,
 	}
@@ -339,7 +339,7 @@ func terminal(m *machinev1alpha1.Machine) bool {
 }
 
 // TestMigrateACephBackedMachine: a machine on hostA whose boot disk is a
-// ceph-rbd volume staged by provider-ceph's krbd VolumeNode counts on that
+// ceph-rbd volume staged by provider-ceph's krbd VolumePlugin counts on that
 // disk. It live-migrates to hostB (each host its own mapping and kernel
 // client, the image's exclusive lock handed over); a live migration back
 // is cancelled before the hand-off and the machine runs on, on hostB; then
@@ -395,7 +395,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Publish at epoch %d: %v", epoch, err)
 		}
-		st, err := h.vn.Stage(ctx, &volumenodev1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: pub.GetConnection()})
+		st, err := h.vn.Stage(ctx, &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: pub.GetConnection()})
 		if err != nil {
 			t.Fatalf("Stage on %s: %v", h.name, err)
 		}
@@ -408,7 +408,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 			once.Do(func() {
 				deadline := time.Now().Add(time.Minute)
 				for {
-					_, err := h.vn.Unstage(context.Background(), &volumenodev1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch})
+					_, err := h.vn.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch})
 					if err == nil || time.Now().After(deadline) {
 						break
 					}
@@ -477,7 +477,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	if _, err := vr.Promote(ctx, &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.vn.Promote(ctx, &volumenodev1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2}); err != nil {
+	if _, err := b.vn.Promote(ctx, &volumepluginv1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.mr.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: m2}); err != nil {

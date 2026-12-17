@@ -100,7 +100,7 @@ Not live-migratable, refused with `UNSUPPORTED`:
 - a machine with a vhost-user-blk volume. qemu-storage-daemon loses a
   request in flight at the switchover (`make spike`, recorded).
 
-Ceph volumes come from provider-ceph's krbd VolumeNode as `block_path`s,
+Ceph volumes come from provider-ceph's krbd VolumePlugin as `block_path`s,
 opened `O_DIRECT`. They live-migrate: cloud-hypervisor's virtio-blk drains
 in-flight requests before the switchover, and the two hosts' kernel clients
 hand the image's exclusive lock over (`make spike-krbd`, `make test-vm`).

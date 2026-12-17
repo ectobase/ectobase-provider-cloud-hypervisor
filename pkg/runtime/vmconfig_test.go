@@ -32,7 +32,7 @@ func TestVMConfig(t *testing.T) {
 		Power:     machinev1alpha1.Power_POWER_ON,
 		Volumes: []*machinev1alpha1.Volume{
 			{Name: "data", ReadOnly: true, Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_BlockPath{BlockPath: "/dev/sdb"}}},
-			vhostVolume("root", "/run/ectobase/ceph-volumenode/att/a1/vhost.sock", 1),
+			vhostVolume("root", "/run/ectobase/ceph-volumeplugin/att/a1/vhost.sock", 1),
 			{Name: "scratch", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_EmptyDisk{EmptyDisk: &corev1alpha1.EmptyDisk{SizeBytes: 1 << 30}}}},
 		},
 	}

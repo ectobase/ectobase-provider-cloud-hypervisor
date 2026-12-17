@@ -54,11 +54,11 @@ VMTEST_BIN ?= $(CURDIR)/bin/vmtest
 SYSTEM = $(shell nix eval --raw --impure --expr builtins.currentSystem 2>/dev/null)
 
 .PHONY: test-vm
-test-vm: ## Run the two-host end-to-end test with provider-ceph's krbd VolumeNode in NixOS VMs (needs /dev/kvm, no root)
+test-vm: ## Run the two-host end-to-end test with provider-ceph's krbd VolumePlugin in NixOS VMs (needs /dev/kvm, no root)
 	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
 	$(GO) test -c -tags $(E2E_TAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
 	$(GO) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime ./cmd/ectobase-ch-relay
-	$(GO) build -tags tentacle -o $(VMTEST_BIN)/ github.com/ectobase/ectobase-provider-ceph/cmd/ectobase-ceph-volumenode
+	$(GO) build -tags tentacle -o $(VMTEST_BIN)/ github.com/ectobase/ectobase-provider-ceph/cmd/ectobase-ceph-volumeplugin
 	# A private, short XDG_RUNTIME_DIR per run: the driver puts its VDE switch
 	# (vde1.ctl) there, and concurrent runs sharing one hang at "start all
 	# VLans".

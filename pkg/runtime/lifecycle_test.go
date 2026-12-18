@@ -113,7 +113,7 @@ func TestPowerOffWithoutAGuestStopsAfterTheTimeout(t *testing.T) {
 	h.wait(t, r.Id, "STOPPED", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
 }
 
-// The poollet repeats POWER_OFF on every resync: a repeat does not restart
+// The computelet repeats POWER_OFF on every resync: a repeat does not restart
 // the graceful timer, so the VM stops at the first deadline.
 func TestRepeatedPowerOffKeepsTheFirstDeadline(t *testing.T) {
 	h := newHost(t, nil)

@@ -386,7 +386,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	c.writeImage(t, vol, guest)
 
 	// stage publishes the volume to a new attachment and stages it on h,
-	// as core's volumepoollet and poollet do; it returns the machine's boot
+	// as core's volumeprovider and computelet do; it returns the machine's boot
 	// volume and the release (Unstage, Unpublish).
 	stage := func(h *host, epoch int64, mode corev1alpha1.GrantMode) (*machinev1alpha1.Volume, string, func()) {
 		t.Helper()

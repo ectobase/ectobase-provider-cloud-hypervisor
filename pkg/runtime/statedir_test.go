@@ -119,7 +119,7 @@ func inode(t *testing.T, path string) uint64 {
 }
 
 // node.json is written only when a subject's state changed: a repeated
-// Create, which the poollet sends every resync, writes nothing.
+// Create, which the computelet sends every resync, writes nothing.
 func TestNodeJSONIsSavedOnlyOnAChange(t *testing.T) {
 	h := newHost(t, nil)
 	node := filepath.Join(h.cfg.StateDir, "node.json")

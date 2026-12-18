@@ -30,10 +30,10 @@ import (
 // interfaces and volumes are not compared and their devices not checked
 // (ERI spec §7.6). A new machine whose EmptyDisks do not fit the scratch
 // directory is INSUFFICIENT_CAPACITY, before anything is acquired or
-// written (scratchFits), so the poollet, finding no machine, rejects the
+// written (scratchFits), so the computelet, finding no machine, rejects the
 // copy. A machine the host has answers it too when its disk does not fit
 // (a Create that a crash interrupted, two Creates that both passed
-// scratchFits): GetMachine finds that machine, and the poollet reports
+// scratchFits): GetMachine finds that machine, and the computelet reports
 // Ready=False/InsufficientCapacity and retries rather than rejecting.
 func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateMachineRequest) (*machinev1alpha1.CreateMachineResponse, error) {
 	ref := req.GetRef()
@@ -65,7 +65,7 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 			return nil, err
 		}
 		// Before anything is acquired or written: GetMachine then finds
-		// no machine, and the poollet rejects the copy.
+		// no machine, and the computelet rejects the copy.
 		if err := s.scratchFits(spec); err != nil {
 			return nil, err
 		}

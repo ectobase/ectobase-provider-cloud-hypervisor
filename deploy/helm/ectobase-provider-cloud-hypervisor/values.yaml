@@ -8,7 +8,7 @@ image:
 # manager) is the only launcher.
 launcher: systemd
 
-# The MachineRuntime on every host (DaemonSet), next to core's poollet.
+# The MachineRuntime on every host (DaemonSet), next to core's computelet.
 machineruntime:
   image: ectobase-ch-machineruntime
   nodeSelector: {}
@@ -27,7 +27,7 @@ machineruntime:
   # The flags of ectobase-ch-machineruntime, by name, with its defaults.
   # cloud-hypervisor, firmware and relay "" are the image's (its host
   # bundle under /opt/ectobase); the migration TLS files are the Secret's.
-  # endpoint is what core's poollet.flags.machine-runtime-endpoint must
+  # endpoint is what core's computelet.flags.machine-runtime-endpoint must
   # name (core's default is unix:///run/ectobase/machine-runtime.sock).
   flags:
     cloud-hypervisor: ""

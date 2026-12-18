@@ -7,8 +7,8 @@ design is in `../docs/specs/2026-12-10-ectobase-provider-cloud-hypervisor-design
 
 ## ectobase-ch-machineruntime
 
-Run one per host, next to core's poollet: the poollet's
-`--machine-runtime-endpoint` (core's chart: `poollet.flags.machine-runtime-endpoint`) is this `--endpoint`. The example unit is
+Run one per host, next to core's computelet: the computelet's
+`--machine-runtime-endpoint` (core's chart: `computelet.flags.machine-runtime-endpoint`) is this `--endpoint`. The example unit is
 [deploy/systemd/ectobase-ch-machineruntime.service](../deploy/systemd/ectobase-ch-machineruntime.service).
 
 | Flag | Default | Meaning |
@@ -48,15 +48,15 @@ Kubernetes, the Helm chart
 runs the daemon as a DaemonSet (`launcher: systemd`, the only launcher):
 privileged, on the host network (not its PID namespace: the daemon reaches
 systemd over a socket and reads no host process), `/dev/kvm`,
-`/dev/net/tun`, `/run/ectobase` (the ERI socket, shared with the poollet),
+`/dev/net/tun`, `/run/ectobase` (the ERI socket, shared with the computelet),
 and the host's systemd: `machineruntime.systemdBus: system` mounts
 `/run/dbus/system_bus_socket`, `private` mounts `/run/systemd/private`
 and passes `--systemd-private` (kind nodes have no D-Bus broker).
 
-The poollet finds the daemon at the chart's `machineruntime.flags.endpoint`,
-`unix:///run/ectobase/eri/machine.sock`. Core's chart defaults its poollet
+The computelet finds the daemon at the chart's `machineruntime.flags.endpoint`,
+`unix:///run/ectobase/eri/machine.sock`. Core's chart defaults its computelet
 to `unix:///run/ectobase/machine-runtime.sock`: set core's
-`poollet.flags.machine-runtime-endpoint` to
+`computelet.flags.machine-runtime-endpoint` to
 `unix:///run/ectobase/eri/machine.sock`. Both charts mount the host's
 `/run/ectobase`.
 
@@ -376,8 +376,8 @@ VM config names relatively:
 - **Refused** with `UNSUPPORTED`: VF, vDPA and macvtap interfaces, native
   volume connections (`connection`) and encryption at rest. Only a new
   machine's devices are checked: a repeated CreateMachine, which the
-  poollet sends every resync, ignores its interfaces and volumes (ERI
-  §7.6). After a live migration SUCCEEDED the source's poollet no longer
+  computelet sends every resync, ignores its interfaces and volumes (ERI
+  §7.6). After a live migration SUCCEEDED the source's computelet no longer
   stages its volumes and sends their native connections; they pass.
 
 ### Scratch disks
@@ -391,16 +391,16 @@ through a write:
   - **CreateMachine** checks a new machine's `EmptyDisk`s, all together,
     against the scratch filesystem's free space before it acquires or
     writes anything: no record, no directory, no unit, no holder. The
-    poollet, finding no machine, rejects the copy, and the host scheduler
+    computelet, finding no machine, rejects the copy, and the host scheduler
     places it on another host.
   - **AttachVolume** leaves no disk and no link, and the machine keeps
-    its volumes. Retrying is the caller's to decide. Core's poollet never
+    its volumes. Retrying is the caller's to decide. Core's computelet never
     calls AttachVolume: it sends a machine's volumes with CreateMachine
     only, so this answer reaches only other ERI clients.
   - A **repeated CreateMachine** of a machine the host has answers
     `INSUFFICIENT_CAPACITY` too when its disk does not fit (a Create that
     a crash interrupted before the allocation, or one of two Creates that
-    both passed the check). The record and the holder stay. The poollet
+    both passed the check). The record and the holder stay. The computelet
     asks GetMachine before it rejects a copy; finding the machine, it
     reports `Ready=False/InsufficientCapacity` on the instance and
     retries after its resync interval.
@@ -448,7 +448,7 @@ retry"). An Attach of that name in the meantime is `UNAVAILABLE` too.
 
 The ERI contract allows this (ERI spec §7.6). Callers retry, and must not
 unstage a volume, or release what backs an interface, before Detach
-answered OK; the poollet does exactly that. A guest that never ejects
+answered OK; the computelet does exactly that. A guest that never ejects
 (firmware only, no OS) keeps the device, and Detach keeps answering
 `UNAVAILABLE`. A Detach of a stopped machine succeeds at once. The boot
 volume cannot be detached (`FAILED_PRECONDITION`).
@@ -499,7 +499,7 @@ a kill, the OOM killer, or a host reboot, however quick. The provider
 never starts its VM again, not at startup and not on request:
 - `UpdatePower(POWER_ON)` answers `FAILED_PRECONDITION` ("machine <id> is
   TERMINATED: its VMM ended (…), and the provider never starts a VM again;
-  delete it and create it anew"). The poollet no longer asks for it: it
+  delete it and create it anew"). The computelet no longer asks for it: it
   skips the power correction of a `TERMINATED` machine.
 - `POWER_OFF` and a repeated `CreateMachine` succeed and change nothing.
 - `DeleteMachine` removes it; a new holder (a new id, at a new epoch) gets
@@ -509,13 +509,13 @@ A source that migrated away is `TERMINATED` as well, and `POWER_ON` is
 `FAILED_PRECONDITION` for it too.
 
 **Core.** Core recovers a `TERMINATED` machine per its recovery policy.
-The poollet reports a machine that stays `TERMINATED` past its grace
+The computelet reports a machine that stays `TERMINATED` past its grace
 (`--terminated-grace`, default 30 s), outside a migration, as a recovery
 request. Core treats it like a lost host, with the Fence reason
 `Terminated` and no host addresses: `FenceAndRecover` fences the epoch
 and advances the Machine to a new epoch, which gets a new VM (maybe on
 the same host), with a backoff for a VM that keeps crashing; `Wait`
-fences and holds; `Manual` waits for the operator. The poollet then
+fences and holds; `Manual` waits for the operator. The computelet then
 deletes the old epoch's machine. See core's terminated-recovery spec
 (§1).
 
@@ -649,7 +649,7 @@ rolls forward. **Promote** on the target needs the target's
 core retries.
 
 **Migrate of a machine that does not run** (powered off, no VM, or its
-VMM ended) is `UNSUPPORTED`: it can move offline only. The poollet takes
+VMM ended) is `UNSUPPORTED`: it can move offline only. The computelet takes
 that as the attempt's definitive answer and reports the migration Failed.
 A machine still being created, or a paused guest, is a plain
 `FAILED_PRECONDITION`, which it retries.

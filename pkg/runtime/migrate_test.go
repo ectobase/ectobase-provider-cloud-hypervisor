@@ -205,8 +205,8 @@ func TestMigrateRefusals(t *testing.T) {
 		t.Errorf("Migrate of a target: %v, want MODE_CONFLICT", err)
 	}
 	// A machine that is powered off, or whose VMM ended, moves offline only:
-	// UNSUPPORTED, which the poollet takes as this attempt's definitive
-	// answer (poollet.Classify), not as a transient one to retry.
+	// UNSUPPORTED, which the computelet takes as this attempt's definitive
+	// answer (computelet.Classify), not as a transient one to retry.
 	off := ref(unique("m"), unique("machine"), 1)
 	offSpec := spec("")
 	offSpec.Power = machinev1alpha1.Power_POWER_OFF

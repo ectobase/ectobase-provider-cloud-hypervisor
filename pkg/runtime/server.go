@@ -428,7 +428,7 @@ func (s *Server) saveSubjects() error {
 // withSubject runs fn on the tracker and persists subj's new state, when
 // it changed; if that fails, subj's state is rolled back and the call is
 // Unavailable. A call that changed nothing (a repeated Create, which the
-// poollet sends every resync) writes nothing.
+// computelet sends every resync) writes nothing.
 func (s *Server) withSubject(subj string, fn func(*subject.Tracker) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -144,8 +144,8 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 
 // checkRunning checks that rec's guest runs, for Migrate. A machine that
 // is powered off, or whose VMM ended, moves offline only: UNSUPPORTED,
-// which core's poollet takes as this attempt's definitive answer and
-// reports Failed (poollet.Classify). A plain FAILED_PRECONDITION, or
+// which core's computelet takes as this attempt's definitive answer and
+// reports Failed (computelet.Classify). A plain FAILED_PRECONDITION, or
 // UNAVAILABLE, it would retry as transient: those are for a machine still
 // being created, a paused guest (a failed send resumes it), and a VMM or
 // manager that does not answer.

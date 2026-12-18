@@ -212,7 +212,7 @@ func TestScratchFits(t *testing.T) {
 
 // A Create whose EmptyDisks do not fit is INSUFFICIENT_CAPACITY, and
 // creates and acquires nothing: no record, no directory, no scratch, no
-// unit, no holder. So the poollet, finding no machine, rejects the copy.
+// unit, no holder. So the computelet, finding no machine, rejects the copy.
 func TestCreateThatDoesNotFit(t *testing.T) {
 	h := newHost(t, nil)
 	ctx := t.Context()
@@ -246,7 +246,7 @@ func TestCreateThatDoesNotFit(t *testing.T) {
 // A repeated Create of a machine the host has, whose EmptyDisk does not
 // fit (a crash before the machine's first boot, the space taken since),
 // is INSUFFICIENT_CAPACITY too, and GetMachine finds the machine. The
-// poollet asks GetMachine before it rejects a copy, so it reports
+// computelet asks GetMachine before it rejects a copy, so it reports
 // Ready=False/InsufficientCapacity and retries; it never rejects a copy
 // the host keeps.
 func TestRepeatedCreateAnswersInsufficientCapacity(t *testing.T) {

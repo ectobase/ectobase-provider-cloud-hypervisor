@@ -16,18 +16,18 @@ import (
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
 )
 
-// poolletLike drives one machine the way core's poollet does
-// (pkg/poollet/instance.go, realize): every resync it repeats
+// computeletLike drives one machine the way core's computelet does
+// (pkg/computelet/instance.go, realize): every resync it repeats
 // CreateMachine with the instance's spec, its volumes staged, or, once the
-// machine migrated away (its migration SUCCEEDED; poollet.MigratedAway),
+// machine migrated away (its migration SUCCEEDED; computelet.MigratedAway),
 // with the native connections the source no longer stages. Then it corrects
 // the power, unless the machine is a migration target or its migration
-// holds it (poollet.MigrationHolds: RUNNING or SUCCEEDED).
-type poolletLike struct {
+// holds it (computelet.MigrationHolds: RUNNING or SUCCEEDED).
+type computeletLike struct {
 	h    *host
 	ref  *machinev1alpha1.MachineRef
 	mode corev1alpha1.GrantMode
-	// staged is the spec as the poollet sends it with its volumes staged.
+	// staged is the spec as the computelet sends it with its volumes staged.
 	staged *machinev1alpha1.MachineSpec
 	// away is sticky: a machine that migrated away stays away.
 	away bool
@@ -50,11 +50,11 @@ func nativeVolumes(vols []*machinev1alpha1.Volume) []*machinev1alpha1.Volume {
 }
 
 // resync is one reconcile of the machine; any error fails the test.
-func (d *poolletLike) resync(t *testing.T) *machinev1alpha1.Machine {
+func (d *computeletLike) resync(t *testing.T) *machinev1alpha1.Machine {
 	t.Helper()
 	ctx := t.Context()
 	if !d.away {
-		// The poollet reads the machine before it stages (migratedAway).
+		// The computelet reads the machine before it stages (migratedAway).
 		if got, err := d.h.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: d.ref.Id}); err == nil &&
 			got.GetMachine().GetMigration().GetPhase() == machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
 			d.away = true
@@ -86,7 +86,7 @@ func (d *poolletLike) resync(t *testing.T) *machinev1alpha1.Machine {
 }
 
 // resyncAll resyncs every driver once.
-func resyncAll(t *testing.T, ds ...*poolletLike) {
+func resyncAll(t *testing.T, ds ...*computeletLike) {
 	t.Helper()
 	for _, d := range ds {
 		d.resync(t)
@@ -94,7 +94,7 @@ func resyncAll(t *testing.T, ds ...*poolletLike) {
 }
 
 // resyncUntil resyncs every driver until cond holds, for up to 60 s.
-func resyncUntil(t *testing.T, what string, cond func() bool, ds ...*poolletLike) {
+func resyncUntil(t *testing.T, what string, cond func() bool, ds ...*computeletLike) {
 	t.Helper()
 	deadline := time.Now().Add(60 * time.Second)
 	for {
@@ -109,11 +109,11 @@ func resyncUntil(t *testing.T, what string, cond func() bool, ds ...*poolletLike
 	}
 }
 
-// TestPoolletLikeResyncsAcrossALiveMigration repeats CreateMachine on both
-// hosts, as the poollet's resync does, before, during and after a live
+// TestComputeletLikeResyncsAcrossALiveMigration repeats CreateMachine on both
+// hosts, as the computelet's resync does, before, during and after a live
 // migration: after SUCCEEDED the source's Create carries native
 // connections, which a repeated Create ignores (ERI spec §7.6).
-func TestPoolletLikeResyncsAcrossALiveMigration(t *testing.T) {
+func TestComputeletLikeResyncsAcrossALiveMigration(t *testing.T) {
 	ca := certtest.NewCA(t)
 	src, dst := newHost(t, ca), newHost(t, ca)
 	mid := unique("machine")
@@ -121,14 +121,14 @@ func TestPoolletLikeResyncsAcrossALiveMigration(t *testing.T) {
 	sspec.Interfaces = []*machinev1alpha1.Interface{tapInterface("eth0")}
 	dspec := proto.CloneOf(sspec)
 	dspec.Interfaces = []*machinev1alpha1.Interface{tapInterface("eth0")}
-	s := &poolletLike{h: src, ref: ref(unique("m"), mid, 1), mode: active, staged: sspec}
-	d := &poolletLike{h: dst, ref: ref(unique("m"), mid, 2), mode: target, staged: dspec}
-	for _, p := range []*poolletLike{s, d} {
+	s := &computeletLike{h: src, ref: ref(unique("m"), mid, 1), mode: active, staged: sspec}
+	d := &computeletLike{h: dst, ref: ref(unique("m"), mid, 2), mode: target, staged: dspec}
+	for _, p := range []*computeletLike{s, d} {
 		t.Cleanup(func() {
 			_, _ = p.h.client.DeleteMachine(context.Background(), &machinev1alpha1.DeleteMachineRequest{Ref: p.ref})
 		})
 	}
-	running := func(p *poolletLike) bool {
+	running := func(p *computeletLike) bool {
 		return p.last.GetState() == machinev1alpha1.MachineState_MACHINE_STATE_RUNNING
 	}
 	resyncUntil(t, "the source RUNNING", func() bool { return running(s) }, s, d)

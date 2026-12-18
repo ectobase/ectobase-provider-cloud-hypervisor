@@ -138,7 +138,7 @@ func validateSpec(spec *machinev1alpha1.MachineSpec) error {
 // that differs only in power, interfaces or volumes succeeds (ERI spec
 // §7.6), so its devices are never looked at: a source whose machine
 // migrated away sends its volumes' native connections, which it no longer
-// stages (poollet.MigratedAway).
+// stages (computelet.MigratedAway).
 func validateIdentity(spec *machinev1alpha1.MachineSpec) error {
 	if spec.GetPower() == machinev1alpha1.Power_POWER_UNSPECIFIED {
 		return status.Error(codes.InvalidArgument, "power must be POWER_ON or POWER_OFF")

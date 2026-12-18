@@ -66,7 +66,7 @@ func newFlagSet() (*flag.FlagSet, *config) {
 	fs := flag.NewFlagSet("ectobase-ch-machineruntime", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	c := &config{}
-	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "The ERI socket (MachineRuntime and Identity), unix:///abs/path, mode 0600: the poollet's --machine-runtime-endpoint. A socket another daemon still serves is never replaced.")
+	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "The ERI socket (MachineRuntime and Identity), unix:///abs/path, mode 0600: the computelet's --machine-runtime-endpoint. A socket another daemon still serves is never replaced.")
 	fs.StringVar(&c.runtime.StateDir, "state-dir", defaultStateDir, "node.json, the records and the VM directories (vm/<id>/), locked while the daemon runs. At most 27 bytes: socket paths are limited to 107.")
 	fs.StringVar(&c.runtime.ScratchDir, "scratch-dir", "", "The machines' EmptyDisks, allocated in full. Default: <state-dir>/scratch. Best on a filesystem of its own.")
 	fs.Int64Var(&c.runtime.ScratchReserve, "scratch-reserve", 0, "Bytes the EmptyDisks leave free when --scratch-dir is on --state-dir's filesystem (the same device id), so the records can still be written. 0: the larger of 64 MiB and 1 % of the filesystem; negative: none. A scratch directory on a filesystem of its own keeps none.")
@@ -157,7 +157,7 @@ const helpHeader = `usage: ectobase-ch-machineruntime --firmware=CLOUDHV.fd [fla
        ectobase-ch-machineruntime probe [--endpoint=unix:///PATH] [--ready]
 
 The cloud-hypervisor MachineRuntime of one host: an ERI server on a unix
-socket for core's poollet. Each VM, and each live migration's relay half
+socket for core's computelet. Each VM, and each live migration's relay half
 (ectobase-ch-relay), runs in a systemd unit of its own and outlives a
 restart of this daemon, which re-adopts them. Live migration needs
 --migration-listen, --migration-advertise, --migration-ca, --migration-cert

@@ -92,11 +92,11 @@ func (s *Server) prepareEmptyDisk(id string, v *machinev1alpha1.Volume) error {
 // scratchFits is INSUFFICIENT_CAPACITY when the scratch filesystem has
 // less room than spec's EmptyDisks take together (scratchRoom: less the
 // reserve when it is the state directory's). CreateMachine asks it of a
-// new machine before it acquires or writes anything, so the poollet,
+// new machine before it acquires or writes anything, so the computelet,
 // finding no machine, rejects the copy to another host. It reads the
 // room now: Creates of two machines may both pass it, and the later
 // allocation of one then fail (prepareEmptyDisk: INSUFFICIENT_CAPACITY
-// for a machine that exists, which the poollet reports and retries).
+// for a machine that exists, which the computelet reports and retries).
 func (s *Server) scratchFits(spec *machinev1alpha1.MachineSpec) error {
 	var need int64
 	for _, v := range spec.GetVolumes() {

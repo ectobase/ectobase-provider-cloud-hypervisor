@@ -64,7 +64,7 @@ func TestHotPlug(t *testing.T) {
 	}
 	// Detach answers Unavailable until the guest has ejected the device,
 	// and GetMachine shows the device meanwhile: once Detach succeeds, the
-	// device is gone from the VMM and from the guest, so the poollet may
+	// device is gone from the VMM and from the guest, so the computelet may
 	// unstage the volume.
 	detached := func(what string, shown func(*machinev1alpha1.Machine) bool, call func() error) {
 		t.Helper()

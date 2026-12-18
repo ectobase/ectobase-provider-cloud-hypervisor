@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Example unit of the cloud-hypervisor MachineRuntime, one per host next to
-# core's poollet (its --machine-runtime-endpoint is this --endpoint).
+# core's computelet (its --machine-runtime-endpoint is this --endpoint).
 #
 # Install both binaries side by side: /usr/bin/ectobase-ch-machineruntime
 # and /usr/bin/ectobase-ch-relay (--relay; its default is the relay next to

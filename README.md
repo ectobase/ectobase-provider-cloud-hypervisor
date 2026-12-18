@@ -1,7 +1,7 @@
 # ectobase-provider-cloud-hypervisor
 
 The cloud-hypervisor MachineRuntime of [ectobase](../ectobase). It is one
-ERI server per host (MachineRuntime and Identity) that core's poollet
+ERI server per host (MachineRuntime and Identity) that core's computelet
 drives. Each machine runs as a cloud-hypervisor v55 VM in a systemd unit of
 its own. It supports:
 
@@ -24,7 +24,7 @@ Operating it: [docs/operations.md](docs/operations.md).
 
 | Binary | What it is |
 |---|---|
-| `ectobase-ch-machineruntime` | The daemon, one per host, next to core's poollet. It serves ERI on a unix socket (mode 0600), runs the VMs in transient systemd units, and routes incoming live-migration streams on one TCP port. Its flags are in [docs/operations.md](docs/operations.md#ectobase-ch-machineruntime). |
+| `ectobase-ch-machineruntime` | The daemon, one per host, next to core's computelet. It serves ERI on a unix socket (mode 0600), runs the VMs in transient systemd units, and routes incoming live-migration streams on one TCP port. Its flags are in [docs/operations.md](docs/operations.md#ectobase-ch-machineruntime). |
 | `ectobase-ch-relay` | One live migration's relay half. It is not a service: the daemon starts one per migration half, in a unit of its own, as `ectobase-ch-relay <vm dir>/relay.json`. Install it next to the daemon (`--relay`). |
 
 ## How a machine runs
@@ -45,14 +45,14 @@ Operating it: [docs/operations.md](docs/operations.md).
   `TERMINATED`, also after a host reboot, and `POWER_ON` answers
   `FAILED_PRECONDITION` for it ([operations](docs/operations.md#a-machine-whose-vmm-is-gone)).
   Core recovers a `TERMINATED` machine per its recovery policy, at a new
-  epoch (a Fence of reason `Terminated`); the poollet no longer asks to
+  epoch (a Fence of reason `Terminated`); the computelet no longer asks to
   power it on.
 - **Capacity.** A new machine whose `EmptyDisk`s do not fit the scratch
   directory, or an `EmptyDisk` attached that does not, is
   `RESOURCE_EXHAUSTED`/`INSUFFICIENT_CAPACITY`, and leaves nothing
-  behind. For a new machine the poollet places it elsewhere. A machine the host
+  behind. For a new machine the computelet places it elsewhere. A machine the host
   already has (a Create that a crash interrupted) answers the same; the
-  poollet, finding it with GetMachine, reports
+  computelet, finding it with GetMachine, reports
   `Ready=False/InsufficientCapacity` and retries
   ([operations](docs/operations.md#scratch-disks)).
 - **A directory per VM.** `<state-dir>/vm/<id>/` is the VMM's working

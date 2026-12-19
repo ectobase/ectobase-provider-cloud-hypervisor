@@ -660,9 +660,10 @@ The source's MachineInstance shows `status.migration` with phase Running
 and one of these messages:
 - "Complete was forwarded to the target and its answer never came back:
   the target may run the guest; the source VMM is frozen; resolve it: if
-  the target has migration-receive-finished, roll it forward
-  (ectobase-ch-machineruntime roll-forward); otherwise kill the target
-  VMM, then resolve it with compute.ectobase.dev/recover";
+  the target has migration-receive-finished and its VMM still runs, roll
+  it forward (ectobase-ch-machineruntime roll-forward); otherwise (also
+  when the target VMM died after the receive) kill the target VMM, then
+  resolve it with compute.ectobase.dev/recover";
 - "… the source VMM is gone (…): the target may run the guest; …";
 - "… and the source resumed the guest: both hosts may have run it; the
   source VMM is frozen now; …".
@@ -689,7 +690,10 @@ The source cannot tell whether the target resumed.
      the guest and runs it. `migration-receive-failed` means its receive
      failed, possibly after it resumed and wrote to the shared storage.
    - `relay-claimed`: the source's stream did reach this relay.
-   - `systemctl status ectobase-vm-<target id>.service`.
+   - `systemctl status ectobase-vm-<target id>.service`: the target VMM
+     must still be `active` for a roll forward. One that ended after
+     `migration-receive-finished` (Complete delivered, its answer lost,
+     then the VMM died) took the guest's memory with it.
 4. Make sure the network between the hosts is not just slow. While the
    relay still runs, unstranded, an answer may yet come.
 
@@ -699,9 +703,9 @@ guest, and then both hosts run it on the same disks.
 
 There are two resolutions. Which one depends on the target (step 3).
 
-**The target has `migration-receive-finished`: roll forward.** The target
-runs the guest, with its memory and its disks: the migration did succeed,
-only its answer was lost. This loses nothing. Applies when the source
+**The target has `migration-receive-finished` and its VMM still runs:
+roll forward.** The target runs the guest, with its memory and its disks:
+the migration did succeed, only its answer was lost. This loses nothing. Applies when the source
 VMM is frozen or gone and its guest never resumed (the first two
 messages). On the source host, run:
 
@@ -716,11 +720,16 @@ migration SUCCEEDED, and core rolls forward and promotes the target as
 after any migration. The source VMM stays frozen until core's
 DeleteMachine of the source kills it. Writing `complete-acked` by hand
 (any content) does the same. Never roll forward without
-`migration-receive-finished` on the target.
+`migration-receive-finished` on the target, nor when its VMM is gone: the
+marker is no guest, and a roll forward to it promotes nothing (core would
+then recover from the lost target, later).
 
 **Otherwise: recover, after the target VMM is dead.** The target has
-`migration-receive-failed`, or nothing, or the source guest resumed (the
-third message), or the target host cannot be reached. Recovery does not
+`migration-receive-failed`, or nothing, or its VMM ended after
+`migration-receive-finished` (Complete was delivered and its answer lost,
+then the target died: the source stays frozen and a cancel only gets
+CANCEL_REQUESTED, so without this the migration never ends), or the source
+guest resumed (the third message), or the target host cannot be reached. Recovery does not
 stop the target's VMM. Core's recovery fences, with the source's epoch,
 every burned epoch above it whose grants are still there, the target's
 included, so the storage refuses a target VMM that still runs (core's

@@ -48,8 +48,8 @@ const msgUnanswered = "Complete was forwarded to the target and its answer never
 
 // resolveForwarded says how an operator resolves a migration whose Complete
 // was forwarded (docs/operations.md).
-const resolveForwarded = "if the target has migration-receive-finished, roll it forward (ectobase-ch-machineruntime roll-forward); " +
-	"otherwise kill the target VMM, then resolve it with compute.ectobase.dev/recover"
+const resolveForwarded = "if the target has migration-receive-finished and its VMM still runs, roll it forward (ectobase-ch-machineruntime roll-forward); " +
+	"otherwise (also when the target VMM died after the receive) kill the target VMM, then resolve it with compute.ectobase.dev/recover"
 
 // relayWait bounds the wait for a relay's socket.
 var relayWait = 10 * time.Second

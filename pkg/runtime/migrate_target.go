@@ -374,6 +374,13 @@ func (s *Server) Promote(ctx context.Context, req *machinev1alpha1.PromoteReques
 			return nil, failedPrecondition("machine %s has not received its migration", ref.GetId())
 		}
 	}
+	if rec != nil {
+		// A received event, or an earlier Promote, is no evidence that the
+		// guest exists now: its VMM must still hold it.
+		if err := s.executionExists(ctx, rec); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.withSubject(ref.GetMachineId(), func(t *subject.Tracker) error { return t.Promote(ref.GetMachineId(), ref.GetEpoch()) }); err != nil {
 		return nil, err
 	}
@@ -393,4 +400,31 @@ func (s *Server) Promote(ctx context.Context, req *machinev1alpha1.PromoteReques
 		}
 	}
 	return &machinev1alpha1.PromoteResponse{Machine: s.observe(ctx, rec)}, nil
+}
+
+// executionExists checks that rec's execution state exists: its VMM unit
+// runs and holds a VM. A unit that ended, or a VMM without a VM, lost it:
+// EXECUTION_STATE_LOST. A launcher or VMM that does not answer proves
+// nothing: UNAVAILABLE, to retry.
+func (s *Server) executionExists(ctx context.Context, rec *vmstate.Record) error {
+	id := rec.Ref.ID
+	st, err := s.cfg.Launcher.Status(ctx, id)
+	if err != nil {
+		return unavailable("machine %s: %v", id, err)
+	}
+	if st.State != launcher.Running {
+		return eristatus.ExecutionStateLost("machine %s: its VMM ended (%s), and its execution state with it", id, exitString(st))
+	}
+	if st.Frozen {
+		// A frozen VMM answers nothing; it holds its VM.
+		return nil
+	}
+	_, err = s.client(id).Info(ctx)
+	switch {
+	case errors.Is(err, chapi.ErrNotCreated):
+		return eristatus.ExecutionStateLost("machine %s: its VMM holds no VM", id)
+	case err != nil:
+		return unavailable("machine %s: its VMM does not answer: %v", id, err)
+	}
+	return nil
 }

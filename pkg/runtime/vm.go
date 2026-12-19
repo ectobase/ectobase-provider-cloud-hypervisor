@@ -396,6 +396,14 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 	case rec.Migration != nil && rec.Migration.Phase == machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED.String():
 		m.State = machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED
 		return m
+	case rec.Mode == subject.MigrationTarget && !rec.Created && received(rec):
+		// A received target's VMM holds the guest: one that ended lost it.
+		if st, err := s.cfg.Launcher.Status(ctx, rec.Ref.ID); err == nil && st.State != launcher.Running {
+			m.State, m.ExecutionState = machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED, machinev1alpha1.ExecutionState_EXECUTION_STATE_LOST
+			return m
+		}
+		m.State = machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION
+		return m
 	case rec.Mode == subject.MigrationTarget && !rec.Created:
 		m.State = machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION
 		return m
@@ -411,6 +419,7 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 	if st.State != launcher.Running {
 		s.noteExit(rec.Ref.ID, st)
 		m.State = machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED
+		m.ExecutionState = machinev1alpha1.ExecutionState_EXECUTION_STATE_LOST
 		return m
 	}
 	if st.Frozen {
@@ -511,4 +520,10 @@ func (s *Server) replaceable(ctx context.Context, id string) error {
 		return fmt.Errorf("unit %s was started for the state directory %s, not %s: never replaced", id, st.Stamp, s.cfg.StateDir)
 	}
 	return nil
+}
+
+// received reports whether rec, a migration target, recorded its receive
+// finished.
+func received(rec *vmstate.Record) bool {
+	return rec.Receive != nil && rec.Receive.Outcome == chapi.EventMigrationReceiveFinished
 }

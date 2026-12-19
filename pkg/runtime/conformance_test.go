@@ -32,6 +32,11 @@ func TestConformance(t *testing.T) {
 		Target: eritest.Dialer(dst.conn),
 		// Restarted under the whole test: a row's cleanups would stop it.
 		Restart: func(*testing.T) { src.restart(t) },
+		LoseExecution: func(t *testing.T, id string) {
+			if err := dst.cfg.Launcher.Kill(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+		},
 		NewInterface: func(t *testing.T, name string) *machinev1alpha1.Interface {
 			return tapInterface(name)
 		},

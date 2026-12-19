@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -53,17 +54,23 @@ const resolveForwarded = "if the target has migration-receive-finished, roll it 
 // relayWait bounds the wait for a relay's socket.
 var relayWait = 10 * time.Second
 
-// Migrate starts sending an ACTIVE machine to a target endpoint: the
-// machine's source relay, a unit of its own, takes the VMM's
-// vm.send-migration stream on relay.sock, dials the target and carries
-// the stream, recording the switchover (complete-forwarded,
-// complete-acked). A running migration to the same endpoint, or a
-// succeeded one, is returned as it is; one to another endpoint is
-// CONFLICT.
+// Migrate starts sending an ACTIVE machine to a target endpoint, as the
+// attempt attempt_id: the machine's source relay, a unit of its own, takes
+// the VMM's vm.send-migration stream on relay.sock, dials the target and
+// carries the stream, recording the switchover (complete-forwarded,
+// complete-acked). An attempt is bound to its machine and endpoint (another
+// is CONFLICT) and has one outcome: a repeated Migrate of it returns its
+// status, and one of an attempt CancelMigration cancelled is refused
+// CANCELLED. The tombstone check and the relay's start happen under the
+// machine's lock, which CancelMigration holds to write a tombstone, so the
+// two serialize. While an attempt runs, a Migrate of another is CONFLICT.
 func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateRequest) (*machinev1alpha1.MigrateResponse, error) {
-	endpoint := req.GetTargetEndpoint()
+	endpoint, attempt := req.GetTargetEndpoint(), req.GetAttemptId()
 	if endpoint == "" {
 		return nil, status.Error(codes.InvalidArgument, "Migrate needs a target endpoint")
+	}
+	if err := checkAttempt(attempt); err != nil {
+		return nil, err
 	}
 	ref := req.GetRef()
 	if err := checkRef(ref); err != nil {
@@ -75,6 +82,15 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	if err != nil {
 		return nil, err
 	}
+	if st, known, err := s.attemptStatus(rec, attempt, endpoint); known || err != nil {
+		if err == nil && st.GetPhase() == machinev1alpha1.MigrationPhase_MIGRATION_PHASE_CANCELLED {
+			err = eristatus.Cancelled("attempt %s of machine %s was cancelled", attempt, ref.GetId())
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &machinev1alpha1.MigrateResponse{Migration: st}, nil
+	}
 	if rec.Mode != subject.Active {
 		return nil, eristatus.ModeConflict("machine %s is not active and cannot be migrated", ref.GetId())
 	}
@@ -85,19 +101,11 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	if err := s.refuseLive(spec); err != nil {
 		return nil, err
 	}
-	if m := rec.Migration; m != nil {
-		same := m.TargetEndpoint == endpoint
-		switch m.Phase {
-		case phaseRunning:
-			if !same {
-				return nil, eristatus.Conflict("machine %s is already migrating to another endpoint", ref.GetId())
-			}
-			return &machinev1alpha1.MigrateResponse{Migration: migrationStatus(m)}, nil
-		case phaseSucceeded:
-			if same {
-				return &machinev1alpha1.MigrateResponse{Migration: migrationStatus(m)}, nil
-			}
-		}
+	if m := rec.Migration; m != nil && m.Phase == phaseRunning {
+		return nil, eristatus.Conflict("machine %s is already migrating (attempt %s)", ref.GetId(), m.AttemptID)
+	}
+	if s.migrateHook != nil {
+		s.migrateHook()
 	}
 	if _, _, err := migration.ParseEndpoint(endpoint); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
@@ -119,7 +127,11 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	if err != nil {
 		return nil, unavailable("%v", err)
 	}
-	rec.Migration = &vmstate.Migration{Phase: phaseRunning, TargetEndpoint: endpoint, EventsFrom: len(events)}
+	if err := s.claimAttempt(attempt, id); err != nil {
+		return nil, err
+	}
+	archive(rec)
+	rec.Migration = &vmstate.Migration{AttemptID: attempt, Phase: phaseRunning, TargetEndpoint: endpoint, EventsFrom: len(events)}
 	if err := s.store.Save(rec); err != nil {
 		return nil, unavailable("saving machine %s: %v", id, err)
 	}
@@ -521,10 +533,22 @@ func (s *Server) applySend(id string, o outcome) bool {
 	return true
 }
 
-// CancelMigration asks the VMM to stop a running migration, at every
-// call (best effort: past the switchover it completes). The relay is
-// never cut: the VMM decides, and the outcome is read from it.
+// CancelMigration cancels the migration attempt attempt_id, and returns its
+// established outcome. An attempt the machine has no record of gets a
+// tombstone, saved (fsynced) before the answer: a later Migrate of it is
+// refused. A running one is asked to stop, at every call (best effort: past
+// the switchover it completes), and reads CANCEL_REQUESTED until it ended;
+// the relay is never cut: the VMM decides, and the outcome is read from it.
+// An ended one keeps its outcome. Tombstones go only with the record, at
+// DeleteMachine.
 func (s *Server) CancelMigration(ctx context.Context, req *machinev1alpha1.CancelMigrationRequest) (*machinev1alpha1.CancelMigrationResponse, error) {
+	endpoint, attempt := req.GetTargetEndpoint(), req.GetAttemptId()
+	if err := checkAttempt(attempt); err != nil {
+		return nil, err
+	}
+	if endpoint == "" {
+		return nil, status.Error(codes.InvalidArgument, "CancelMigration needs the attempt's target endpoint")
+	}
 	ref := req.GetRef()
 	if err := checkRef(ref); err != nil {
 		return nil, err
@@ -535,24 +559,144 @@ func (s *Server) CancelMigration(ctx context.Context, req *machinev1alpha1.Cance
 	if err != nil {
 		return nil, err
 	}
-	m := rec.Migration
-	if m == nil {
-		return &machinev1alpha1.CancelMigrationResponse{Migration: &machinev1alpha1.MigrationStatus{}}, nil
+	st, known, err := s.attemptStatus(rec, attempt, endpoint)
+	if err != nil {
+		return nil, err
 	}
-	if m.Phase == phaseRunning {
-		if !m.CancelRequested {
-			m.CancelRequested = true
-			if err := s.store.Save(rec); err != nil {
-				return nil, unavailable("saving machine %s: %v", rec.Ref.ID, err)
-			}
+	if !known {
+		if err := s.claimAttempt(attempt, rec.Ref.ID); err != nil {
+			return nil, err
 		}
-		// A frozen VMM (past Complete) answers nothing, and could not cancel.
-		if st, err := s.cfg.Launcher.Status(ctx, rec.Ref.ID); err == nil && st.Frozen {
-			return &machinev1alpha1.CancelMigrationResponse{Migration: migrationStatus(m)}, nil
+		if rec.Attempts == nil {
+			rec.Attempts = map[string]*vmstate.Attempt{}
 		}
-		if err := s.client(rec.Ref.ID).CancelMigration(ctx); err != nil {
-			s.log.Info("cancel-migration", "id", rec.Ref.ID, "error", err)
+		rec.Attempts[attempt] = &vmstate.Attempt{Phase: phaseCancelled, TargetEndpoint: endpoint, Message: msgTombstone}
+		if err := s.store.Save(rec); err != nil {
+			return nil, unavailable("saving the tombstone of attempt %s of machine %s: %v", attempt, rec.Ref.ID, err)
 		}
+		return &machinev1alpha1.CancelMigrationResponse{Migration: attemptStatus(attempt, rec.Attempts[attempt])}, nil
+	}
+	m := rec.Migration
+	if m == nil || m.AttemptID != attempt || m.Phase != phaseRunning {
+		return &machinev1alpha1.CancelMigrationResponse{Migration: st}, nil
+	}
+	if !m.CancelRequested {
+		m.CancelRequested = true
+		if err := s.store.Save(rec); err != nil {
+			return nil, unavailable("saving machine %s: %v", rec.Ref.ID, err)
+		}
+	}
+	// A frozen VMM (past Complete) answers nothing, and could not cancel.
+	if st, err := s.cfg.Launcher.Status(ctx, rec.Ref.ID); err == nil && st.Frozen {
+		return &machinev1alpha1.CancelMigrationResponse{Migration: migrationStatus(m)}, nil
+	}
+	if err := s.client(rec.Ref.ID).CancelMigration(ctx); err != nil {
+		s.log.Info("cancel-migration", "id", rec.Ref.ID, "error", err)
 	}
 	return &machinev1alpha1.CancelMigrationResponse{Migration: migrationStatus(m)}, nil
+}
+
+// msgTombstone is the message of an attempt CancelMigration cancelled
+// before it started.
+const msgTombstone = "cancelled by CancelMigration before it started"
+
+// checkAttempt checks a migration attempt id: 1 to 64 letters, digits and
+// dashes.
+func checkAttempt(id string) error {
+	if id == "" || len(id) > 64 || strings.Trim(id, "-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
+		return status.Errorf(codes.InvalidArgument, "attempt_id %q must be 1 to 64 letters, digits and dashes", id)
+	}
+	return nil
+}
+
+// attemptStatus is the status of rec's attempt, if rec knows it (known),
+// checking that it is bound to rec and endpoint: an attempt of another
+// machine, or to another endpoint, is CONFLICT. The caller holds rec's
+// lock.
+func (s *Server) attemptStatus(rec *vmstate.Record, attempt, endpoint string) (st *machinev1alpha1.MigrationStatus, known bool, err error) {
+	if owner := s.attemptOwner(attempt); owner != "" && owner != rec.Ref.ID {
+		return nil, false, eristatus.Conflict("attempt %s is of another machine", attempt)
+	}
+	switch {
+	case rec.Migration != nil && rec.Migration.AttemptID == attempt:
+		st = migrationStatus(rec.Migration)
+	case rec.Attempts[attempt] != nil:
+		st = attemptStatus(attempt, rec.Attempts[attempt])
+	default:
+		return nil, false, nil
+	}
+	if st.GetTargetEndpoint() != endpoint {
+		return nil, true, eristatus.Conflict("attempt %s migrates machine %s to another endpoint", attempt, rec.Ref.ID)
+	}
+	return st, true, nil
+}
+
+// archive moves rec's latest attempt, which has ended, to its attempts, so
+// that a new one can start: its outcome stays the attempt's.
+func archive(rec *vmstate.Record) {
+	m := rec.Migration
+	if m == nil || m.AttemptID == "" {
+		return
+	}
+	if rec.Attempts == nil {
+		rec.Attempts = map[string]*vmstate.Attempt{}
+	}
+	rec.Attempts[m.AttemptID] = &vmstate.Attempt{Phase: m.Phase, TargetEndpoint: m.TargetEndpoint, Message: m.Message}
+}
+
+// attemptStatus is an attempt other than the latest as the wire's. A
+// SUCCEEDED one handed the machine over.
+func attemptStatus(id string, a *vmstate.Attempt) *machinev1alpha1.MigrationStatus {
+	return &machinev1alpha1.MigrationStatus{
+		Phase:           machinev1alpha1.MigrationPhase(machinev1alpha1.MigrationPhase_value[a.Phase]),
+		TargetEndpoint:  a.TargetEndpoint,
+		Message:         a.Message,
+		AttemptId:       id,
+		TransferStarted: a.Phase == phaseSucceeded,
+	}
+}
+
+// claimAttempt binds attempt to machine id in the server's index of
+// attempts, which adopt builds from the records: an attempt bound to
+// another machine is CONFLICT.
+func (s *Server) claimAttempt(attempt, id string) error {
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if owner, ok := s.attempts[attempt]; ok && owner != id {
+		return eristatus.Conflict("attempt %s is of another machine", attempt)
+	}
+	s.attempts[attempt] = id
+	return nil
+}
+
+// attemptOwner is the machine attempt is bound to, "" if none.
+func (s *Server) attemptOwner(attempt string) string {
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	return s.attempts[attempt]
+}
+
+// indexAttempts binds the attempts of rec in the server's index, as adopt
+// loads it.
+func (s *Server) indexAttempts(rec *vmstate.Record) {
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if m := rec.Migration; m != nil && m.AttemptID != "" {
+		s.attempts[m.AttemptID] = rec.Ref.ID
+	}
+	for attempt := range rec.Attempts {
+		s.attempts[attempt] = rec.Ref.ID
+	}
+}
+
+// forgetAttempts unbinds the attempts of machine id, which DeleteMachine
+// retires.
+func (s *Server) forgetAttempts(id string) {
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	for attempt, owner := range s.attempts {
+		if owner == id {
+			delete(s.attempts, attempt)
+		}
+	}
 }

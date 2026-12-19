@@ -515,10 +515,10 @@ func TestDeletePrunesTheMaps(t *testing.T) {
 	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: bad}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("PrepareMigration of an invalid id: %v, want InvalidArgument", err)
 	}
-	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: bad, TargetEndpoint: "x"}); status.Code(err) != codes.InvalidArgument {
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: bad, TargetEndpoint: "x", AttemptId: unique("attempt")}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("Migrate of an invalid id: %v, want InvalidArgument", err)
 	}
-	if _, err := h.client.CancelMigration(ctx, &machinev1alpha1.CancelMigrationRequest{Ref: bad}); status.Code(err) != codes.InvalidArgument {
+	if _, err := h.client.CancelMigration(ctx, &machinev1alpha1.CancelMigrationRequest{Ref: bad, AttemptId: "a1", TargetEndpoint: "x"}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("CancelMigration of an invalid id: %v, want InvalidArgument", err)
 	}
 	// The sessions and stops end asynchronously.

@@ -47,6 +47,8 @@ type pair struct {
 	src, dst   *host
 	sref, dref *machinev1alpha1.MachineRef
 	sspec      *machinev1alpha1.MachineSpec
+	// attempt and endpoint are the migration migrate started.
+	attempt, endpoint string
 }
 
 // newPair starts the machine of s on a new source host and creates its
@@ -81,8 +83,9 @@ func (p *pair) prepare(t *testing.T) string {
 
 func (p *pair) migrate(t *testing.T, endpoint string) {
 	t.Helper()
+	p.attempt, p.endpoint = unique("attempt"), endpoint
 	for range 2 {
-		resp, err := p.src.client.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: p.sref, TargetEndpoint: endpoint})
+		resp, err := p.src.client.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: p.sref, TargetEndpoint: endpoint, AttemptId: p.attempt})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,7 +100,8 @@ func (p *pair) outcome(t *testing.T) *machinev1alpha1.MigrationStatus {
 	t.Helper()
 	m := p.src.wait(t, p.sref.Id, "a terminal migration phase", func(m *machinev1alpha1.Machine) bool {
 		ph := m.GetMigration().GetPhase()
-		return ph != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_RUNNING && ph != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_UNSPECIFIED
+		return ph != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_RUNNING && ph != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_CANCEL_REQUESTED &&
+			ph != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_UNSPECIFIED
 	})
 	return m.GetMigration()
 }
@@ -127,7 +131,7 @@ func TestLiveMigrationCarriesTheGuest(t *testing.T) {
 		t.Fatalf("promoted mode %v", resp.GetMachine().GetMode())
 	}
 	// A cancel after the hand-off changes nothing.
-	c, err := p.src.client.CancelMigration(t.Context(), &machinev1alpha1.CancelMigrationRequest{Ref: p.sref})
+	c, err := p.src.client.CancelMigration(t.Context(), p.cancelReq())
 	if err != nil || c.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
 		t.Fatalf("CancelMigration after success: %v, %v", c, err)
 	}
@@ -158,7 +162,7 @@ func TestCancelBeforeTheHandOff(t *testing.T) {
 	p.migrate(t, endpoint)
 	time.Sleep(2 * time.Second)
 	for range 2 {
-		if _, err := p.src.client.CancelMigration(t.Context(), &machinev1alpha1.CancelMigrationRequest{Ref: p.sref}); err != nil {
+		if _, err := p.src.client.CancelMigration(t.Context(), p.cancelReq()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -190,18 +194,18 @@ func TestMigrateRefusals(t *testing.T) {
 	ctx := t.Context()
 	r := ref(unique("m"), unique("machine"), 1)
 	h.create(t, r, active, spec("", emptyDisk("scratch", 1<<20)))
-	_, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: r, TargetEndpoint: "ch-migrate://127.0.0.1:1/x"})
+	_, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: r, TargetEndpoint: "ch-migrate://127.0.0.1:1/x", AttemptId: unique("attempt")})
 	if eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "EmptyDisk") {
 		t.Errorf("Migrate of a machine with an EmptyDisk: %v, want UNSUPPORTED", err)
 	}
 	plain := ref(unique("m"), unique("machine"), 1)
 	h.create(t, plain, active, spec(""))
-	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: plain, TargetEndpoint: "fake://x"}); status.Code(err) != codes.InvalidArgument {
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: plain, TargetEndpoint: "fake://x", AttemptId: unique("attempt")}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("Migrate to a foreign endpoint: %v, want InvalidArgument", err)
 	}
 	tgt := ref(unique("m"), unique("machine"), 2)
 	h.create(t, tgt, target, spec(""))
-	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: tgt, TargetEndpoint: "ch-migrate://127.0.0.1:1/x"}); eristatus.Reason(err) != eristatus.ReasonModeConflict {
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: tgt, TargetEndpoint: "ch-migrate://127.0.0.1:1/x", AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonModeConflict {
 		t.Errorf("Migrate of a target: %v, want MODE_CONFLICT", err)
 	}
 	// A machine that is powered off, or whose VMM ended, moves offline only:
@@ -212,7 +216,7 @@ func TestMigrateRefusals(t *testing.T) {
 	offSpec.Power = machinev1alpha1.Power_POWER_OFF
 	h.create(t, off, active, offSpec)
 	h.wait(t, off.Id, "STOPPED", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
-	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: off, TargetEndpoint: "ch-migrate://127.0.0.1:1/x"}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "not running") {
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: off, TargetEndpoint: "ch-migrate://127.0.0.1:1/x", AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "not running") {
 		t.Errorf("Migrate of a stopped machine: %v, want UNSUPPORTED", err)
 	}
 	dead := ref(unique("m"), unique("machine"), 1)
@@ -222,14 +226,14 @@ func TestMigrateRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.wait(t, dead.Id, "TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
-	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: dead, TargetEndpoint: "ch-migrate://127.0.0.1:1/x"}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "not running") {
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: dead, TargetEndpoint: "ch-migrate://127.0.0.1:1/x", AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "not running") {
 		t.Errorf("Migrate of a machine whose VMM is gone: %v, want UNSUPPORTED", err)
 	}
 
 	// A target that refuses the token: the migration FAILED, the source
 	// runs on.
 	h.wait(t, plain.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: plain, TargetEndpoint: "ch-migrate://" + h.cfg.Migration.Advertise + "/unknown"}); err != nil {
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: plain, TargetEndpoint: "ch-migrate://" + h.cfg.Migration.Advertise + "/unknown", AttemptId: unique("attempt")}); err != nil {
 		t.Fatal(err)
 	}
 	m := h.wait(t, plain.Id, "a terminal phase", func(m *machinev1alpha1.Machine) bool {
@@ -488,3 +492,8 @@ const (
 	phFailed    = machinev1alpha1.MigrationPhase_MIGRATION_PHASE_FAILED
 	phCancelled = machinev1alpha1.MigrationPhase_MIGRATION_PHASE_CANCELLED
 )
+
+// cancelReq is the CancelMigration of the attempt migrate started.
+func (p *pair) cancelReq() *machinev1alpha1.CancelMigrationRequest {
+	return &machinev1alpha1.CancelMigrationRequest{Ref: p.sref, AttemptId: p.attempt, TargetEndpoint: p.endpoint}
+}

@@ -195,7 +195,7 @@ func TestLiveMigrationNeedsTheFreezer(t *testing.T) {
 	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: dst}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "freez") {
 		t.Fatalf("PrepareMigration without a freezer: %v, want UNSUPPORTED naming the freezer", err)
 	}
-	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: src, TargetEndpoint: "ch-relay://127.0.0.1:1/x"}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "freez") {
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: src, TargetEndpoint: "ch-relay://127.0.0.1:1/x", AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "freez") {
 		t.Fatalf("Migrate without a freezer: %v, want UNSUPPORTED naming the freezer", err)
 	}
 	if ids, err := real.List(ctx); err != nil || slices.Contains(launcher.IDs(ids), launcher.FreezerCheckID) {

@@ -83,14 +83,21 @@ type Record struct {
 	// Detaching are the VMM ids of the devices being hot-removed: the spec
 	// keeps each until the guest ejected it.
 	Detaching []string `json:"detaching,omitempty"`
-	// Migration is the source's migration.
+	// Migration is the source's latest migration attempt.
 	Migration *Migration `json:"migration,omitempty"`
+	// Attempts are the source's other migration attempts, by attempt id:
+	// the tombstones CancelMigration left for attempts it never started, and
+	// the attempts Migration held before (with their outcomes). They go with
+	// the record, at DeleteMachine: the source epoch is retired.
+	Attempts map[string]*Attempt `json:"attempts,omitempty"`
 	// Receive is the target's prepared migration.
 	Receive *Receive `json:"receive,omitempty"`
 }
 
-// Migration is a source's migration.
+// Migration is a source's migration attempt.
 type Migration struct {
+	// AttemptID names the attempt (MigrateRequest.attempt_id).
+	AttemptID string `json:"attemptID,omitempty"`
 	// Phase is a machinev1alpha1.MigrationPhase name.
 	Phase          string `json:"phase"`
 	TargetEndpoint string `json:"targetEndpoint"`
@@ -99,6 +106,16 @@ type Migration struct {
 	CancelRequested bool `json:"cancelRequested,omitempty"`
 	// EventsFrom is the number of events.json records before the send.
 	EventsFrom int `json:"eventsFrom"`
+}
+
+// Attempt is a source's migration attempt other than its latest: a
+// tombstone (Phase CANCELLED, never started), or an earlier attempt with
+// its outcome.
+type Attempt struct {
+	// Phase is a machinev1alpha1.MigrationPhase name: a terminal one.
+	Phase          string `json:"phase"`
+	TargetEndpoint string `json:"targetEndpoint"`
+	Message        string `json:"message,omitempty"`
 }
 
 // Receive is a target's prepared migration.

@@ -311,7 +311,7 @@ func TestTheCompleteWindow(t *testing.T) {
 		t.Fatal("the source's guest runs again")
 	}
 	// A cancel changes nothing past the switchover.
-	if _, err := p.src.client.CancelMigration(t.Context(), &machinev1alpha1.CancelMigrationRequest{Ref: p.sref}); err != nil {
+	if _, err := p.src.client.CancelMigration(t.Context(), p.cancelReq()); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(time.Second)

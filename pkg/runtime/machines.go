@@ -171,6 +171,9 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 	if err := s.store.Remove(ref.GetId()); err != nil {
 		return nil, unavailable("removing machine %s: %v", ref.GetId(), err)
 	}
+	// The source epoch is retired: its attempts' tombstones went with the
+	// record.
+	s.forgetAttempts(ref.GetId())
 	return &machinev1alpha1.DeleteMachineResponse{}, nil
 }
 

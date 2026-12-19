@@ -31,7 +31,11 @@ const (
 	ContractVersion          = "v1alpha1"
 	CapabilityLiveMigration  = "eri.ectobase.dev/live-migration"
 	CapabilityMigrationGroup = "eri.ectobase.dev/migration-group"
-	CapabilityDeviceKinds    = "eri.ectobase.dev/device-kinds"
+	// CapabilityMigrationDurableCancellation: the provider keeps every
+	// migration attempt's tombstone and outcome in its machine's record,
+	// saved before it answers, until DeleteMachine retires the source.
+	CapabilityMigrationDurableCancellation = "eri.ectobase.dev/migration-durable-cancellation"
+	CapabilityDeviceKinds                  = "eri.ectobase.dev/device-kinds"
 )
 
 // identity is the Identity service of the MachineRuntime endpoint.
@@ -59,8 +63,8 @@ func (s *Server) registerIdentity(g *grpc.Server) {
 }
 
 // Capabilities are the endpoint's capabilities: the network device kinds
-// it plugs and, with live migration enabled, live migration and the
-// migration group. A host whose cgroup freezer does not work reports
+// it plugs and, with live migration enabled, live migration, its durable
+// cancellation of attempts, and the migration group. A host whose cgroup freezer does not work reports
 // live migration "false" and no migration group.
 func (s *Server) Capabilities() map[string]string {
 	caps := map[string]string{
@@ -71,6 +75,7 @@ func (s *Server) Capabilities() map[string]string {
 		caps[CapabilityLiveMigration] = "false"
 	case s.cfg.Migration != nil:
 		caps[CapabilityLiveMigration] = "true"
+		caps[CapabilityMigrationDurableCancellation] = "true"
 		caps[CapabilityMigrationGroup] = s.group
 	}
 	return caps

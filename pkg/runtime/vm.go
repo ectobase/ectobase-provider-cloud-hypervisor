@@ -435,15 +435,24 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 	return m
 }
 
-// migrationStatus is a record's migration as the wire's.
+// migrationStatus is a record's latest migration attempt as the wire's: a
+// running one whose cancel was requested is CANCEL_REQUESTED, and only a
+// SUCCEEDED one handed the machine over (transfer_started): every FAILED
+// one ended before Complete reached the target (see sendOutcome).
 func migrationStatus(m *vmstate.Migration) *machinev1alpha1.MigrationStatus {
 	if m == nil {
 		return nil
 	}
+	phase := machinev1alpha1.MigrationPhase(machinev1alpha1.MigrationPhase_value[m.Phase])
+	if m.Phase == phaseRunning && m.CancelRequested {
+		phase = machinev1alpha1.MigrationPhase_MIGRATION_PHASE_CANCEL_REQUESTED
+	}
 	return &machinev1alpha1.MigrationStatus{
-		Phase:          machinev1alpha1.MigrationPhase(machinev1alpha1.MigrationPhase_value[m.Phase]),
-		TargetEndpoint: m.TargetEndpoint,
-		Message:        m.Message,
+		Phase:           phase,
+		TargetEndpoint:  m.TargetEndpoint,
+		Message:         m.Message,
+		AttemptId:       m.AttemptID,
+		TransferStarted: m.Phase == phaseSucceeded,
 	}
 }
 

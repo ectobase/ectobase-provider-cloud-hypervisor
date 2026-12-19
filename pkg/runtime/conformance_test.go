@@ -27,8 +27,11 @@ func TestConformance(t *testing.T) {
 	ca := certtest.NewCA(t)
 	src, dst := newHost(t, ca), newHost(t, ca)
 	conformance.MachineRuntime(t, conformance.MachineFixture{
-		Source: eritest.Dialer(src.conn),
+		// The source's clients outlive its restart (liveConn).
+		Source: eritest.Dialer(liveConn{src}),
 		Target: eritest.Dialer(dst.conn),
+		// Restarted under the whole test: a row's cleanups would stop it.
+		Restart: func(*testing.T) { src.restart(t) },
 		NewInterface: func(t *testing.T, name string) *machinev1alpha1.Interface {
 			return tapInterface(name)
 		},

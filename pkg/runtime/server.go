@@ -169,6 +169,11 @@ type Server struct {
 	// exited are the machines whose VMM's end was logged.
 	exitedMu sync.Mutex
 	exited   map[string]bool
+	// attempts binds every migration attempt the records hold, tombstones
+	// included, to its source machine's id (see claimAttempt). Lock order:
+	// a machine's lock, then attemptsMu.
+	attemptsMu sync.Mutex
+	attempts   map[string]string
 	// noFreezer, when set, is why the cgroup freezer does not work for
 	// this host's units: live migration, enabled, is unavailable then,
 	// until a retried check succeeds (retryFreezer). Guarded by freezerMu.
@@ -178,6 +183,10 @@ type Server struct {
 	group string
 	// relayTest are the source relays' test hooks (tests).
 	relayTest migration.RelayTest
+	// migrateHook, when set, runs in Migrate of a new attempt under the
+	// machine's lock, between its tombstone check and the relay's start
+	// (tests).
+	migrateHook func()
 	// relayUnsandboxed runs the relays without a sandbox (tests: a
 	// sandboxed unit of a user manager gets a user namespace of its own,
 	// from which the relay cannot enter the tests' network namespace).
@@ -275,7 +284,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	sctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
-		tracker: tracker, locks: map[string]*machineLock{}, bg: map[string]*task{}, exited: map[string]bool{},
+		tracker: tracker, locks: map[string]*machineLock{}, bg: map[string]*task{}, exited: map[string]bool{}, attempts: map[string]string{},
 		execs:         map[string]context.CancelCauseFunc{},
 		stateLock:     lock,
 		group:         group,
@@ -534,6 +543,7 @@ func (s *Server) adopt(ctx context.Context) error {
 			s.log.Error("skipping a machine whose record does not load", "id", id, "error", err)
 			continue
 		}
+		s.indexAttempts(rec)
 		spec, err := rec.MachineSpec()
 		if err != nil {
 			s.log.Error("skipping a machine whose spec does not load", "id", id, "error", err)

@@ -467,7 +467,8 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	}
 	before := conA.counter(t)
 	start := time.Now()
-	if _, err := a.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m1, TargetEndpoint: prep.GetEndpoint()}); err != nil {
+	endpoint1 := prep.GetEndpoint()
+	if _, err := a.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m1, TargetEndpoint: prep.GetEndpoint(), AttemptId: "e2e-attempt-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if m := a.wait(t, m1.Id, "a terminal phase", terminal); m.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
@@ -484,7 +485,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		t.Fatal(err)
 	}
 	// After the hand-off a cancel changes nothing: core rolls forward.
-	if c, err := a.mr.CancelMigration(ctx, &machinev1alpha1.CancelMigrationRequest{Ref: m1}); err != nil || c.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
+	if c, err := a.mr.CancelMigration(ctx, &machinev1alpha1.CancelMigrationRequest{Ref: m1, AttemptId: "e2e-attempt-1", TargetEndpoint: endpoint1}); err != nil || c.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
 		t.Fatalf("CancelMigration after the hand-off: %v, %v", c, err)
 	}
 	if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m1}); err != nil {
@@ -515,7 +516,8 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m2, TargetEndpoint: prep.GetEndpoint()}); err != nil {
+	endpoint2 := prep.GetEndpoint()
+	if _, err := b.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m2, TargetEndpoint: prep.GetEndpoint(), AttemptId: "e2e-attempt-2"}); err != nil {
 		t.Fatal(err)
 	}
 	// The stream is under way: it reached the target relay on hostA, where
@@ -533,7 +535,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	if m := b.wait(t, m2.Id, "the migration", func(*machinev1alpha1.Machine) bool { return true }); m.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_RUNNING {
 		t.Fatalf("the migration back, under way: %v, want RUNNING", m.GetMigration())
 	}
-	if _, err := b.mr.CancelMigration(ctx, &machinev1alpha1.CancelMigrationRequest{Ref: m2}); err != nil {
+	if _, err := b.mr.CancelMigration(ctx, &machinev1alpha1.CancelMigrationRequest{Ref: m2, AttemptId: "e2e-attempt-2", TargetEndpoint: endpoint2}); err != nil {
 		t.Fatal(err)
 	}
 	if m := b.wait(t, m2.Id, "a terminal phase", terminal); m.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_CANCELLED {

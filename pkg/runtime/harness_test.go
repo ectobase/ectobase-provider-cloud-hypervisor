@@ -75,6 +75,12 @@ type host struct {
 // newHost starts a provider. ca enables live migration.
 func newHost(t *testing.T, ca *certtest.CA) *host {
 	t.Helper()
+	return newHostWith(t, ca, nil)
+}
+
+// newHostWith starts a provider whose Config mod changes first, if not nil.
+func newHostWith(t *testing.T, ca *certtest.CA, mod func(*Config)) *host {
+	t.Helper()
 	env := chtest.Require(t)
 	chtest.RequireSystemd(t)
 	// Hosts on one manager are distinct: a prefix and a slice of their own
@@ -120,6 +126,9 @@ func newHost(t *testing.T, ca *certtest.CA) *host {
 			Listener: ln, Advertise: ln.Addr().String(),
 			CA: hc.CA, Cert: hc.Cert, Key: hc.Key, Relay: relayCommand(t),
 		}
+	}
+	if mod != nil {
+		mod(&h.cfg)
 	}
 	h.start(t)
 	return h

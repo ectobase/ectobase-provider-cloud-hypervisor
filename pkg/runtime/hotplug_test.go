@@ -4,7 +4,10 @@
 package runtime
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 )
 
@@ -284,4 +288,100 @@ func TestHotPlugOfATargetIsModeConflict(t *testing.T) {
 		t.Fatalf("the receiver's unit is %v after PrepareMigration", st.State)
 	}
 	check("that receives")
+}
+
+// TestHotplugWaitsForTheMigration checks that a machine's devices are fixed
+// for its whole live migration, not only during the Migrate call: while the
+// asynchronous send runs, an attach or detach that would change the VMM's
+// devices is FAILED_PRECONDITION (transient, no ERI reason), and repeats of
+// what is done already answer as before; GetMachine and CancelMigration go
+// on. Once the attempt ended, hot-plug works again; and a detach the guest
+// has not completed keeps a new Migrate from starting.
+func TestHotplugWaitsForTheMigration(t *testing.T) {
+	// The guest's counter workload touches its memory: the send of 1 GiB at
+	// 20 MB/s (slowly) runs for most of a minute.
+	s := counterSpec(t, 1<<30)
+	s.Volumes = append(s.Volumes, blockVolume("data", blockFile(t, 16<<20)))
+	p := newPair(t, s)
+	p.slowly()
+	p.src.exec(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
+	// The mitigation of the early-boot deadlock (uptime.go), so the slow
+	// send does not overlap the firmware's PCI setup.
+	p.src.srv.cfg.Migration.MinUptime = 3 * time.Second
+	ctx := t.Context()
+	endpoint := p.prepare(t)
+	p.attempt, p.endpoint = unique("attempt"), endpoint
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		_, err := p.src.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: p.sref, TargetEndpoint: endpoint, AttemptId: p.attempt})
+		if err == nil {
+			break
+		}
+		if !notEligible(err) || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+	}
+	deferred := func(what string, err error) {
+		t.Helper()
+		if status.Code(err) != codes.FailedPrecondition || eristatus.Reason(err) != "" || !strings.Contains(err.Error(), "is migrating") {
+			t.Fatalf("%s during the migration: %v, want a transient FAILED_PRECONDITION", what, err)
+		}
+	}
+	data2 := blockVolume("data2", blockFile(t, 16<<20))
+	nic := tapInterface("eth1")
+	// The migration runs for most of a minute; each call is made while it does.
+	for range 2 {
+		_, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: data2})
+		deferred("AttachVolume", err)
+		_, err = p.src.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: p.sref, Name: "data"})
+		deferred("DetachVolume", err)
+		_, err = p.src.client.AttachInterface(ctx, &machinev1alpha1.AttachInterfaceRequest{Ref: p.sref, Interface: nic})
+		deferred("AttachInterface", err)
+		_, err = p.src.client.DetachInterface(ctx, &machinev1alpha1.DetachInterfaceRequest{Ref: p.sref, Name: "eth0"})
+		deferred("DetachInterface", err)
+		// What is done already: as before.
+		if _, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: s.GetVolumes()[1]}); err != nil {
+			t.Fatalf("a repeated AttachVolume of an attached volume during the migration: %v", err)
+		}
+		if _, err := p.src.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: p.sref, Name: "none"}); err != nil {
+			t.Fatalf("DetachVolume of an unknown volume during the migration: %v", err)
+		}
+		m, err := p.src.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: p.sref.Id})
+		if err != nil || m.GetMachine().GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_RUNNING {
+			t.Fatalf("GetMachine during the migration: %v, %v; want it RUNNING", m, err)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if _, err := p.src.client.CancelMigration(ctx, p.cancelReq()); err != nil {
+		t.Fatal(err)
+	}
+	if st := p.outcome(t); st.GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_CANCELLED {
+		t.Fatalf("migration %v, want CANCELLED", st)
+	}
+
+	// Ended: hot-plug works again.
+	if _, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: data2}); err != nil {
+		t.Fatalf("AttachVolume after the migration: %v", err)
+	}
+	// A detach the guest has not completed (the firmware ejects nothing)
+	// keeps the device set open: a new Migrate is refused, transiently.
+	if _, err := p.src.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: p.sref, Name: "data2"}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("DetachVolume of a device the guest keeps: %v, want UNAVAILABLE", err)
+	}
+	_, err := p.src.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: p.sref, TargetEndpoint: endpoint, AttemptId: unique("attempt")})
+	if status.Code(err) != codes.FailedPrecondition || eristatus.Reason(err) != "" || !strings.Contains(err.Error(), "being hot-unplugged") {
+		t.Fatalf("Migrate during a pending detach: %v, want a transient FAILED_PRECONDITION", err)
+	}
+}
+
+// blockFile is a sparse file of size bytes for a block_path volume.
+func blockFile(t *testing.T, size int64) string {
+	t.Helper()
+	path := filepath.Join(chtest.ShortDir(t, "blk-"), "disk.raw")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, size); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

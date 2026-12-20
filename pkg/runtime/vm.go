@@ -241,6 +241,8 @@ func (s *Server) prepareDir(ctx context.Context, rec *vmstate.Record, spec *mach
 // leftover unit (exited, or one whose VMM a crash left behind) is
 // replaced.
 func (s *Server) startUnit(ctx context.Context, id string, spec *machinev1alpha1.MachineSpec) error {
+	// A new VMM, a new monitor clock (uptime.go).
+	s.forgetClock(id)
 	start := func() error {
 		return s.cfg.Launcher.Start(ctx, id, launcher.Spec{
 			Argv:   argv(s.cfg.CloudHypervisor),
@@ -265,13 +267,16 @@ func (s *Server) startUnit(ctx context.Context, id string, spec *machinev1alpha1
 	return s.waitPing(ctx, id)
 }
 
-// waitPing waits up to 10 s for machine id's VMM to answer.
+// waitPing waits up to 10 s for machine id's VMM to answer. A VMM that
+// answered had started its event monitor: the time bounds its clock
+// (uptime.go).
 func (s *Server) waitPing(ctx context.Context, id string) error {
 	c := s.client(id)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		_, err := c.Ping(ctx)
 		if err == nil {
+			s.boundClock(id, time.Now())
 			return nil
 		}
 		if time.Now().After(deadline) {

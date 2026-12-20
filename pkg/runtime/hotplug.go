@@ -180,6 +180,8 @@ func (s *Server) volumeFileIs(id string, v *machinev1alpha1.Volume) bool {
 // volume of the same name is CONFLICT, and one still being detached
 // UNAVAILABLE. A volume the VMM has but the record lacks (a crash between
 // the two) is recorded when it is the same.
+// While a live migration runs, an attach that is not done already is
+// FAILED_PRECONDITION (refuseWhileMigrating).
 func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVolumeRequest) (*machinev1alpha1.AttachVolumeResponse, error) {
 	vol := req.GetVolume()
 	if err := validateVolume(vol); err != nil {
@@ -195,6 +197,11 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 		return nil, err
 	}
 	id := volumeID(vol.GetName())
+	if slices.Contains(rec.Detaching, id) || !slices.ContainsFunc(spec.GetVolumes(), func(v *machinev1alpha1.Volume) bool { return v.GetName() == vol.GetName() }) {
+		if err := refuseWhileMigrating(rec, "attaching volume "+vol.GetName()); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.settle(ctx, rec, spec, id, "volume "+vol.GetName(), live); err != nil {
 		return nil, err
 	}
@@ -243,6 +250,8 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 // GetMachine, and DetachVolume is UNAVAILABLE, so the caller retries and
 // unstages only once the guest let go of the disk. An unknown volume is no
 // error; the boot volume is FAILED_PRECONDITION.
+// While a live migration runs, so is the detach of a known volume
+// (refuseWhileMigrating).
 func (s *Server) DetachVolume(ctx context.Context, req *machinev1alpha1.DetachVolumeRequest) (*machinev1alpha1.DetachVolumeResponse, error) {
 	if err := checkRef(req.GetRef()); err != nil {
 		return nil, err
@@ -259,6 +268,9 @@ func (s *Server) DetachVolume(ctx context.Context, req *machinev1alpha1.DetachVo
 	if req.GetName() == rec.Boot {
 		return nil, failedPrecondition("volume %s is the boot volume of machine %s", req.GetName(), rec.Ref.ID)
 	}
+	if err := refuseWhileMigrating(rec, "detaching volume "+req.GetName()); err != nil {
+		return nil, err
+	}
 	done, err := s.detach(ctx, rec, spec, volumeID(req.GetName()), live)
 	if err != nil {
 		return nil, err
@@ -274,6 +286,8 @@ func (s *Server) DetachVolume(ctx context.Context, req *machinev1alpha1.DetachVo
 // CONFLICT, and one still being detached UNAVAILABLE. An interface the VMM
 // has but the record lacks (a crash between the two) is recorded when it
 // is the same.
+// While a live migration runs, an attach that is not done already is
+// FAILED_PRECONDITION (refuseWhileMigrating).
 func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.AttachInterfaceRequest) (*machinev1alpha1.AttachInterfaceResponse, error) {
 	iface := req.GetInterface()
 	if err := validateInterface(iface); err != nil {
@@ -289,6 +303,11 @@ func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.Attac
 		return nil, err
 	}
 	id, dir := interfaceID(iface.GetName()), s.store.Dir(rec.Ref.ID)
+	if slices.Contains(rec.Detaching, id) || !slices.ContainsFunc(spec.GetInterfaces(), func(n *machinev1alpha1.Interface) bool { return n.GetName() == iface.GetName() }) {
+		if err := refuseWhileMigrating(rec, "attaching interface "+iface.GetName()); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.settle(ctx, rec, spec, id, "interface "+iface.GetName(), live); err != nil {
 		return nil, err
 	}
@@ -345,6 +364,8 @@ func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.Attac
 // DetachInterface unplugs an interface; like DetachVolume, it is
 // UNAVAILABLE until the guest ejected it. An unknown interface is no
 // error.
+// While a live migration runs, the detach of a known interface is
+// FAILED_PRECONDITION (refuseWhileMigrating).
 func (s *Server) DetachInterface(ctx context.Context, req *machinev1alpha1.DetachInterfaceRequest) (*machinev1alpha1.DetachInterfaceResponse, error) {
 	if err := checkRef(req.GetRef()); err != nil {
 		return nil, err
@@ -357,6 +378,9 @@ func (s *Server) DetachInterface(ctx context.Context, req *machinev1alpha1.Detac
 	}
 	if !slices.ContainsFunc(spec.GetInterfaces(), func(n *machinev1alpha1.Interface) bool { return n.GetName() == req.GetName() }) {
 		return &machinev1alpha1.DetachInterfaceResponse{}, nil
+	}
+	if err := refuseWhileMigrating(rec, "detaching interface "+req.GetName()); err != nil {
+		return nil, err
 	}
 	done, err := s.detach(ctx, rec, spec, interfaceID(req.GetName()), live)
 	if err != nil {

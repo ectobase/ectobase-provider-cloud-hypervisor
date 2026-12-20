@@ -159,8 +159,9 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 // which core's computelet takes as this attempt's definitive answer and
 // reports Failed (computelet.Classify). A plain FAILED_PRECONDITION, or
 // UNAVAILABLE, it would retry as transient: those are for a machine still
-// being created, a paused guest (a failed send resumes it), and a VMM or
-// manager that does not answer.
+// being created, a paused guest (a failed send resumes it), a device whose
+// hot-unplug is pending, a guest that has not yet run MinUptime since its
+// latest start (checkUptime), and a VMM or manager that does not answer.
 func (s *Server) checkRunning(ctx context.Context, rec *vmstate.Record) error {
 	id := rec.Ref.ID
 	if !rec.Created {
@@ -183,6 +184,26 @@ func (s *Server) checkRunning(ctx context.Context, rec *vmstate.Record) error {
 		return eristatus.Unsupported("machine %s is not running: it is powered off; it can move offline only", id)
 	case info.State != chapi.StateRunning:
 		return failedPrecondition("machine %s is %s, not running", id, info.State)
+	}
+	// The devices are fixed while the migration runs (refuseWhileMigrating):
+	// a hot-unplug that the guest may still complete would remove a device
+	// during the send.
+	for _, d := range rec.Detaching {
+		if info.Has(d) {
+			return failedPrecondition("machine %s: device %s is being hot-unplugged and the guest has not ejected it yet; migrate it once the detach is done", id, d)
+		}
+	}
+	return s.checkUptime(id)
+}
+
+// refuseWhileMigrating refuses what would change rec's devices while its
+// live migration runs, from Migrate until the attempt's outcome is
+// recorded: the migration carries the device set it started with. It is
+// FAILED_PRECONDITION, transient: the call is repeated once the migration
+// ended.
+func refuseWhileMigrating(rec *vmstate.Record, what string) error {
+	if m := rec.Migration; m != nil && m.Phase == phaseRunning {
+		return failedPrecondition("machine %s is migrating (attempt %s): %s waits until the migration ended; retry", rec.Ref.ID, m.AttemptID, what)
 	}
 	return nil
 }

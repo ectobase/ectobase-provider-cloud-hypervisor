@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"time"
 )
 
 // The events of the event monitor (--event-monitor path=FILE) the provider
@@ -23,8 +24,23 @@ const (
 
 // Event is one event monitor record.
 type Event struct {
-	Source string `json:"source"`
-	Event  string `json:"event"`
+	Timestamp Timestamp `json:"timestamp"`
+	Source    string    `json:"source"`
+	Event     string    `json:"event"`
+}
+
+// Timestamp is an event's time on the VMM's event-monitor clock: the time
+// since the monitor started, early in the VMM's process, before its API
+// answers. It is Rust's Instant: the host's CLOCK_MONOTONIC, as Go's
+// monotonic clock.
+type Timestamp struct {
+	Secs  uint64 `json:"secs"`
+	Nanos uint32 `json:"nanos"`
+}
+
+// Since is the time since the monitor started.
+func (t Timestamp) Since() time.Duration {
+	return time.Duration(t.Secs)*time.Second + time.Duration(t.Nanos)
 }
 
 // ReadEvents reads the event monitor file at path: a stream of JSON

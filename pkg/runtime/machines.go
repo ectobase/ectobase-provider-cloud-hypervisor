@@ -153,6 +153,7 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 	s.exitedMu.Lock()
 	delete(s.exited, ref.GetId())
 	s.exitedMu.Unlock()
+	s.forgetClock(ref.GetId())
 	if rec != nil {
 		s.withdrawReceive(rec)
 	}

@@ -44,6 +44,10 @@ const (
 	DefaultMemoryOverhead      = 64 << 20
 	DefaultCallTimeout         = 10 * time.Second
 	DefaultTokenTTL            = 10 * time.Minute
+	// DefaultMinUptime is MigrationConfig.MinUptime's default for the
+	// daemon (--live-migration-min-uptime), from the measurements in
+	// docs/operations.md.
+	DefaultMinUptime = 10 * time.Second
 	// DefaultScratchReserve is the least ScratchReserve keeps by default.
 	DefaultScratchReserve = 64 << 20
 )
@@ -111,6 +115,11 @@ type MigrationConfig struct {
 	Relay []string
 	// TokenTTL is how long a prepared target admits its source.
 	TokenTTL time.Duration
+	// MinUptime: Migrate refuses a new attempt, transiently, while the
+	// guest has run less than this since its latest start (uptime.go): a
+	// temporary mitigation of a cloud-hypervisor deadlock during the
+	// guest's early boot. 0 turns it off.
+	MinUptime time.Duration
 }
 
 func (c Config) withDefaults() Config {
@@ -174,6 +183,11 @@ type Server struct {
 	// a machine's lock, then attemptsMu.
 	attemptsMu sync.Mutex
 	attempts   map[string]string
+	// clocks are, by machine, an upper bound of the origin of its VMM's
+	// event-monitor clock (uptime.go). Lock order: a machine's lock, then
+	// clockMu.
+	clockMu sync.Mutex
+	clocks  map[string]time.Time
 	// noFreezer, when set, is why the cgroup freezer does not work for
 	// this host's units: live migration, enabled, is unavailable then,
 	// until a retried check succeeds (retryFreezer). Guarded by freezerMu.
@@ -284,7 +298,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	sctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
-		tracker: tracker, locks: map[string]*machineLock{}, bg: map[string]*task{}, exited: map[string]bool{}, attempts: map[string]string{},
+		tracker: tracker, locks: map[string]*machineLock{}, bg: map[string]*task{}, exited: map[string]bool{}, attempts: map[string]string{}, clocks: map[string]time.Time{},
 		execs:         map[string]context.CancelCauseFunc{},
 		stateLock:     lock,
 		group:         group,
@@ -568,6 +582,11 @@ func (s *Server) adopt(ctx context.Context) error {
 				s.noteExit(id, st)
 				if st.State == launcher.Running {
 					s.startBackground("firmware/"+id, func(ctx context.Context) { s.checkFirmware(ctx, id) })
+					// The clock bound of its VMM was lost with the server that
+					// started it: bounded again from its events (uptime.go).
+					if _, err := s.uptime(id); err != nil {
+						s.log.Warn("reading the event monitor", "id", id, "error", err)
+					}
 				}
 			}
 		}

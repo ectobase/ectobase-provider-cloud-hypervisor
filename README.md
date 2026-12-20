@@ -8,7 +8,9 @@ its own. It supports:
 - create, delete and power;
 - interface and volume hot-plug;
 - the serial console through `Exec`;
-- live migration over an mTLS relay that outlives the daemon;
+- live migration over an mTLS relay that outlives the daemon: off by
+  default and not qualified, because of a cloud-hypervisor 55 deadlock
+  (docs/operations.md, "Known issue: the device_tree deadlock");
 - offline migration (core's stop, Fence and advance).
 
 It passes core's MachineRuntime conformance suite against real

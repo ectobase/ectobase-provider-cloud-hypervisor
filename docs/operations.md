@@ -33,7 +33,8 @@ Run one per host, next to core's computelet: the computelet's
 | `--migration-ca` | (required) | PEM: the migration CA |
 | `--migration-cert`, `--migration-key` | (required) | PEM: this host's certificate and key, for both TLS server and client use |
 | `--migration-token-ttl` | `10m` | how long a prepared target admits its source |
-| `--disable-live-migration` | false | report no live migration and refuse PrepareMigration and Migrate; the `--migration-*` flags and `--relay` are then not needed |
+| `--disable-live-migration` | true | report no live migration and refuse PrepareMigration and Migrate; the `--migration-*` flags and `--relay` are then not needed, and a `--migration-*` flag given anyway is an error. True by default until live migration is qualified (see *Known issue: the device_tree deadlock*); qualification and reproduction environments pass `--disable-live-migration=false` |
+| `--live-migration-min-uptime` | `10s` | Migrate refuses a new attempt, transiently (`FAILED_PRECONDITION`, which the computelet retries), while the guest has run less than this since its latest boot or reboot: a mitigation of the deadlock, not a fix (see *Known issue: the device_tree deadlock*). `0` turns it off |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
 
 `--help` prints every flag with its help and default. The `roll-forward`
@@ -453,6 +454,22 @@ answered OK; the computelet does exactly that. A guest that never ejects
 `UNAVAILABLE`. A Detach of a stopped machine succeeds at once. The boot
 volume cannot be detached (`FAILED_PRECONDITION`).
 
+**During a live migration the devices are fixed.** From Migrate until the
+attempt's outcome is recorded (SUCCEEDED, FAILED or CANCELLED), for the
+whole asynchronous send and not only the Migrate call, an Attach or Detach
+that would change the VMM's devices answers `FAILED_PRECONDITION` without
+an ERI reason (`… is migrating (attempt …): … waits until the migration
+ended; retry`), which the computelet retries. A repeated Attach of a
+device already attached, or a Detach of a device the machine does not
+have, answers as before. GetMachine, CancelMigration and a repeated
+Migrate of the attempt still answer. The reverse holds too: while a Detach
+is pending (the guest has not ejected the device yet), Migrate of a new
+attempt answers `FAILED_PRECONDITION`, because the guest could complete
+the eject during the send. The provider has no CPU or memory hot-plug
+(it never calls `vm.resize`). What it cannot hold back is a guest that
+ejects a device on its own initiative; see *Known issue: the device_tree
+deadlock*.
+
 ## Restart behaviour
 
 VMs and relay units survive a stop, restart or upgrade of the daemon. A
@@ -802,3 +819,133 @@ Core live-migrates only between hosts of one group. It is strict: any
 difference in CPU flags, the cloud-hypervisor version, the relay protocol
 or the firmware splits the group. Hosts of different groups still migrate offline.
 `eri.ectobase.dev/device-kinds` is `DEVICE_KIND_TAP,DEVICE_KIND_VHOST_USER`.
+
+### Known issue: the device_tree deadlock
+
+**Status: live migration on cloud-hypervisor 55 is not qualified, and is
+off by default** (`--disable-live-migration` defaults to true; the chart's
+`machineruntime.flags.disable-live-migration` too). Turn it on only in
+qualification and reproduction environments. The mitigation below makes
+the deadlock rarer. It does not remove it, and it does not qualify live
+migration.
+
+**The deadlock.** cloud-hypervisor 55 takes two locks in opposite orders
+(upstream: cloud-hypervisor#9463):
+- **vCPU.** A guest moves a PCI BAR. The vCPU holds the device's lock and
+  waits for the VMM's `device_tree` (`config_space_write` → `move_bar` →
+  `update_device_tree`).
+- **Migration worker.** The send holds `device_tree` while it locks each
+  device. This happens at the migration's start
+  (`notify_started_migration`, `start_dirty_log`) and in every dirty-log
+  collection (`dirty_log`).
+
+When the two overlap, both threads block for good.
+
+**Symptoms:**
+- The guest hangs (its vCPU is blocked).
+- The source VMM emits neither `migration-finished` nor
+  `migration-failed`, and the attempt stays `RUNNING`.
+- `CancelMigration` does not end it: the worker never reaches a
+  cancellation point.
+- A stack dump of the source VMM (gdb) shows a `vcpu*` thread in
+  `AddressManager::move_bar` and the `migration-worker` thread in
+  `Mutex<dyn Migratable>::lock`, under `notify_started_migration`,
+  `do_memory_migration` or `dirty_log`.
+
+The only recovery is to kill the source VMM. The guest is then lost on
+this host. The target never received Complete, so recover the machine as
+in *A machine whose VMM is gone*.
+
+**When guests move BARs.** The firmware (OVMF `CLOUDHV.fd`) programs every
+virtio device's BAR about 0.22–0.28 s after `vm.boot`:
+- 80 of 80 boots on an idle host, firmware alone or booting Linux.
+- Under CPU and I/O pressure the program ran up to 3.0 s after boot
+  (20 boots, load ≈ 50 on 16 CPUs).
+- The Linux test guest moved none afterwards.
+
+Any guest can move a BAR at any later time, for example by writing its
+PCI config space. A migration that overlaps such a write deadlocks,
+however long the guest has run.
+
+**The mitigation: `--live-migration-min-uptime`** (default `10s`).
+Migrate refuses a new attempt while the guest has run less than this since
+its latest boot, reboot, restore or arrival by live migration:
+- The refusal is `FAILED_PRECONDITION` without an ERI reason, which the
+  computelet retries. Its message gives the uptime and the time left
+  (`… is not yet eligible for live migration: its guest has run 1.2s
+  since its latest boot, less than --live-migration-min-uptime 10s …;
+  retry in 8.8s`).
+- A repeated Migrate of an attempt that already started is answered as
+  before.
+- Nothing is ever turned into an offline migration.
+
+**How the uptime is measured.** It comes from the VMM's event monitor:
+the timestamp of its latest `booted`, `rebooted`, `restored` or
+`migration-receive-finished` event. An event in progress (`booting`,
+`rebooting`, `restoring`) counts as uptime 0.
+
+The timestamps are on the VMM's monotonic clock, counted from its start.
+The daemon bounds that clock's origin from above, on its own monotonic
+clock:
+- the VMM answered a ping at time t, so its monitor had started by t;
+- an event read at time t was written by t.
+
+The result is a lower bound of the uptime. A wall-clock step does not
+move it.
+
+**After a restart.** The bound lives in memory, per VMM process: a new
+VMM forgets it. A restarted daemon has lost it. It bounds the origin
+again from each VMM's events when it adopts the VMs, so the window
+restarts conservatively from the VMM's latest event. A guest that booted
+long ago may then be refused for up to the period once after a daemon
+restart.
+
+**Measurements** (the workspace's `chlm-repro.sh`; stock cloud-hypervisor
+55.0, firmware alone, 1 vCPU, 256 MiB; a local receiver; migration
+started at the delay plus 0–100 ms):
+
+| Migration start after the latest boot | Conditions | Attempts | Deadlocks |
+|---|---|---|---|
+| 170–230 ms (the BAR window) | idle host | 100 + 100 | 10 + 14 |
+| 0–100 ms (immediate) | idle host | 100 | 0 |
+| 0.5 s, 1 s, 2 s, 5 s, 10 s | idle host | 100 each | 0 each |
+| 10 s | CPU and I/O pressure: stress-ng in a capped scope, 4 runs in parallel, a core test suite running too (load 50–60 on 16 CPUs) | 200 | 0 (195 finished; 5 runs passed the 30 s timeout without an outcome event, but the source VMM had exited by the stack dump: not the deadlock signature, cause unknown) |
+| 10 s after a `vm.reboot` | idle host | 99 | 0 |
+| 10 s, `vm.reboot` 0–300 ms after the send started (an API reboot; CH appears to hold it back while the send owns the VM, so this is not a guest-initiated reset) | idle host | 100 | 0 |
+| 10 s, with a guest rewriting a BAR in a loop | idle host | 51 | 51 (all, at the send's start, `notify_started_migration`) |
+
+**Reading the numbers:**
+- An immediate migration of a small guest finished before the firmware
+  reached its BARs. The hazard is an overlap with the BAR writes, not an
+  early start as such. A larger guest's longer send, or a slower host,
+  widens the overlap.
+- No deadlock at any period ≥ 0.5 s is not proof. 0 of n bounds the
+  rate below about 3/n (95 %, one-sided): 3 % for 100 runs, 1.5 % for
+  200, and only under the conditions measured.
+- The period has to cover the firmware's BAR writes on a loaded host:
+  3.0 s was the longest seen, and `10s` leaves a margin over it.
+- A guest that moves BARs later is not covered at all (the last row).
+
+**What the mitigation does not cover:**
+- BAR moves after the window: a guest that reprograms PCI config space,
+  maliciously or otherwise, can hang its own migration and its guest at
+  any time.
+- A reboot or reset that the guest starts during a send.
+- Hosts much slower than measured.
+
+The send-side signature is a migration that stays `RUNNING` without
+progress: watch for it. Core's planned migration watchdog is to report it
+as stalled.
+
+**Removal plan.** The flag and the default-off are temporary. Once
+cloud-hypervisor fixes the lock order upstream (#9463):
+1. Pin the first release with the fix.
+2. Re-run the qualification (the workspace's
+   `docs/records/2026-12-20-ch-patch-qualification.md` lists the
+   acceptance table).
+3. Default `--disable-live-migration` back to false.
+4. Remove `--live-migration-min-uptime` (or default it to 0 for a
+   release, then remove it).
+
+A downstream patch (branch `qual/ch-device-tree-lock-order`) is deferred
+until it passes the same qualification and has its own removal plan.

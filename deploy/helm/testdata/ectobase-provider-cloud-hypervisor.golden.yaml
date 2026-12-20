@@ -102,6 +102,7 @@ spec:
             - "--disable-live-migration=false"
             - "--endpoint=unix:///run/ectobase/eri/machine.sock"
             - "--graceful-stop-timeout=1m"
+            - "--live-migration-min-uptime=10s"
             - "--log-level=info"
             - "--memory-overhead=67108864"
             - "--migration-advertise=$(HOST_IP):7461"

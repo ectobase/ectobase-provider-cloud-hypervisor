@@ -79,7 +79,7 @@ func TestParseFlags(t *testing.T) {
 	// The relay defaults to ectobase-ch-relay next to the daemon.
 	bin := t.TempDir()
 	besideThisBinary(t, bin)
-	live := []string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor,
+	live := []string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration=false",
 		"--migration-listen=:7461", "--migration-advertise=h:7461", "--migration-ca=/ca", "--migration-cert=/c", "--migration-key=/k"}
 	if _, err := parseFlags(live); err == nil || !strings.Contains(err.Error(), "--relay") {
 		t.Fatalf("parseFlags without a relay binary: %v, want a --relay error", err)
@@ -97,7 +97,11 @@ func TestParseFlags(t *testing.T) {
 		want string
 	}{
 		{[]string{"--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration"}, "--firmware is required"},
-		{[]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor}, "is required unless --disable-live-migration"},
+		{[]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--disable-live-migration=false"}, "is required unless --disable-live-migration"},
+		// Live migration is off by default: migration flags without
+		// --disable-live-migration=false are a mistake, not a silent no.
+		{[]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--migration-listen=:7461"}, "live migration is disabled"},
+		{append(live, "--live-migration-min-uptime=-1s"), "negative"},
 		{[]string{"--firmware=/fw", "--cloud-hypervisor=/nonexistent/ch", "--disable-live-migration"}, "--cloud-hypervisor"},
 		{[]string{"--firmware=/fw", "--endpoint=tcp://x", "--disable-live-migration"}, "must be a unix socket"},
 		{[]string{"--firmware=/fw", "--state-dir=rel", "--disable-live-migration"}, "must be absolute"},
@@ -127,7 +131,7 @@ func TestRun(t *testing.T) {
 		"--endpoint=" + endpoint, "--state-dir=" + filepath.Join(dir, "state"),
 		"--firmware=" + env.Firmware, "--cloud-hypervisor=" + env.CloudHypervisor,
 		"--systemd-user", "--unit-prefix=ectobase-cmdtest-" + tag + "-", "--slice=" + chtest.UserSlice(t),
-		"--migration-listen=127.0.0.1:0", "--migration-advertise=127.0.0.1:1",
+		"--disable-live-migration=false", "--migration-listen=127.0.0.1:0", "--migration-advertise=127.0.0.1:1",
 		"--migration-ca=" + h.CA, "--migration-cert=" + h.Cert, "--migration-key=" + h.Key,
 		"--relay=" + fakeRelay(t, dir),
 	})

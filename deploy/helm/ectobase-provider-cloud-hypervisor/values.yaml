@@ -22,7 +22,7 @@ machineruntime:
   migrationPort: 7461
   # The migration certificates: a Secret with ca.pem, and per node
   # <node>.pem and <node>-key.pem, or host.pem and host-key.pem for all.
-  # Required unless flags.disable-live-migration.
+  # Required with flags.disable-live-migration false.
   migrationTLSSecret: ""
   # The flags of ectobase-ch-machineruntime, by name, with its defaults.
   # cloud-hypervisor, firmware and relay "" are the image's (its host
@@ -31,10 +31,15 @@ machineruntime:
   # name (core's default is unix:///run/ectobase/machine-runtime.sock).
   flags:
     cloud-hypervisor: ""
-    disable-live-migration: false
+    # Live migration stays off in the supported configuration until it is
+    # qualified on cloud-hypervisor (docs/operations.md, "Known issue: the
+    # device_tree deadlock"); qualification and reproduction environments
+    # set it to false, with migrationTLSSecret.
+    disable-live-migration: true
     endpoint: unix:///run/ectobase/eri/machine.sock
     firmware: ""
     graceful-stop-timeout: 1m
+    live-migration-min-uptime: 10s
     log-level: info
     memory-overhead: 67108864
     migration-advertise: ""

@@ -47,6 +47,7 @@ type config struct {
 	// relayFlag is --relay as given.
 	relayFlag string
 	tokenTTL  time.Duration
+	minUptime time.Duration
 
 	level slog.Level
 }
@@ -88,7 +89,7 @@ func newFlagSet() (*flag.FlagSet, *config) {
 	fs.BoolVar(&c.systemd.Private, "systemd-private", false, "Reach the system manager over systemd's private socket (/run/systemd/private, root only) instead of the D-Bus system bus: for a host without a D-Bus broker, such as a kind node.")
 	fs.StringVar(&c.systemd.Prefix, "unit-prefix", launcher.DefaultPrefix, "Prefix of the VM and relay units' names. Two providers on one manager need distinct prefixes and slices.")
 	fs.StringVar(&c.systemd.Slice, "slice", launcher.DefaultSlice, "Slice of the VM and relay units. Two providers on one manager need distinct slices.")
-	fs.BoolVar(&c.disableLive, "disable-live-migration", false, "Report no live migration, and refuse PrepareMigration and Migrate.")
+	fs.BoolVar(&c.disableLive, "disable-live-migration", true, "Report no live migration, and refuse PrepareMigration and Migrate. The default until live migration on cloud-hypervisor is qualified (docs/operations.md, \"Known issue: the device_tree deadlock\"): qualification and reproduction environments pass --disable-live-migration=false.")
 	fs.StringVar(&c.listen, "migration-listen", "", "host:port of the live-migration router: the one port incoming migrations use. Required unless --disable-live-migration.")
 	fs.StringVar(&c.advertise, "migration-advertise", "", "host:port other hosts dial for the router: the host of PrepareMigration's endpoints. It must be in this host's certificate; a bare IPv6 host (fd00::1:7461, as $(HOST_IP):<port> renders) is bracketed. Required unless --disable-live-migration.")
 	fs.StringVar(&c.ca, "migration-ca", "", "PEM CA of the hosts' migration certificates. Required unless --disable-live-migration.")
@@ -96,6 +97,7 @@ func newFlagSet() (*flag.FlagSet, *config) {
 	fs.StringVar(&c.key, "migration-key", "", "PEM key of --migration-cert. Required unless --disable-live-migration.")
 	fs.StringVar(&c.relayFlag, "relay", defaultRelay(), "The ectobase-ch-relay binary, an absolute path, run in a unit of its own per migration. Default: next to this binary.")
 	fs.DurationVar(&c.tokenTTL, "migration-token-ttl", runtime.DefaultTokenTTL, "How long a prepared target admits its source.")
+	fs.DurationVar(&c.minUptime, "live-migration-min-uptime", runtime.DefaultMinUptime, "Migrate refuses a new attempt (FAILED_PRECONDITION, which the computelet retries) while the guest has run less than this since its latest boot or reboot: a temporary mitigation of a cloud-hypervisor deadlock during the guest's early boot, which it makes rarer and does not remove (docs/operations.md). 0 turns it off.")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
 	return fs, c
 }
@@ -128,7 +130,20 @@ func parseFlags(args []string) (*config, error) {
 	if c.runtime.CloudHypervisor, err = filepath.Abs(bin); err != nil {
 		return nil, err
 	}
+	if c.minUptime < 0 {
+		return nil, fmt.Errorf("--live-migration-min-uptime %v is negative", c.minUptime)
+	}
 	if c.disableLive {
+		// A host configured for live migration whose flag was left at its
+		// default would silently not migrate.
+		for _, f := range []struct{ name, v string }{
+			{"--migration-listen", c.listen}, {"--migration-advertise", c.advertise},
+			{"--migration-ca", c.ca}, {"--migration-cert", c.cert}, {"--migration-key", c.key},
+		} {
+			if f.v != "" {
+				return nil, fmt.Errorf("%s is set, but live migration is disabled (--disable-live-migration defaults to true until it is qualified): pass --disable-live-migration=false to enable it", f.name)
+			}
+		}
 		return c, nil
 	}
 	for _, f := range []struct{ name, v string }{

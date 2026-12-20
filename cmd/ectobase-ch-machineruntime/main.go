@@ -77,9 +77,9 @@ func run(ctx context.Context, c *config, log *slog.Logger) error {
 		cfg.Migration = &runtime.MigrationConfig{
 			Listener: ln, Advertise: c.advertise,
 			CA: c.ca, Cert: c.cert, Key: c.key,
-			Relay: c.relay, TokenTTL: c.tokenTTL,
+			Relay: c.relay, TokenTTL: c.tokenTTL, MinUptime: c.minUptime,
 		}
-		log.Info("migration router listening", "address", ln.Addr().String(), "advertise", c.advertise, "relay", c.relay[0])
+		log.Info("migration router listening", "address", ln.Addr().String(), "advertise", c.advertise, "relay", c.relay[0], "min-uptime", c.minUptime)
 	}
 	// A second daemon on this endpoint stops here, before it touches a unit.
 	// The socket itself comes once the server is up, so it answers at once.

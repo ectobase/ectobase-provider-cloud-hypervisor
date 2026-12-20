@@ -6,7 +6,7 @@
 {{- $live := not (get $flags "disable-live-migration") }}
 {{- $tlsDir := "/etc/ectobase/migration" }}
 {{- if $live }}
-{{- $_ := required "machineruntime.migrationTLSSecret is required unless flags.disable-live-migration" $v.migrationTLSSecret }}
+{{- $_ := required "machineruntime.migrationTLSSecret is required with flags.disable-live-migration false" $v.migrationTLSSecret }}
 {{- if eq (toString (get $flags "migration-listen")) "" }}
 {{- /* Every address of either family: the node may be IPv6. */}}
 {{- $_ := set $flags "migration-listen" (printf ":%d" (int $v.migrationPort)) }}

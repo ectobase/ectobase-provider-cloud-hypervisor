@@ -55,6 +55,9 @@ for h in hosts:
     h.succeed(f"{run} --unit=machineruntime /usr/local/bin/ectobase-ch-machineruntime "
               "--firmware=$ECTOBASE_CH_FIRMWARE --cloud-hypervisor=/run/current-system/sw/bin/cloud-hypervisor "
               "--relay=/usr/local/bin/ectobase-ch-relay "
+              # A qualification environment: live migration on, without the
+              # min-uptime mitigation, so the deadlock stays visible.
+              "--disable-live-migration=false --live-migration-min-uptime=0 "
               f"--migration-listen=0.0.0.0:7461 --migration-advertise={ip[h.name]}:7461 "
               f"--migration-ca=/etc/ectobase/migration/ca.pem --migration-cert=/etc/ectobase/migration/{h.name}.pem "
               f"--migration-key=/etc/ectobase/migration/{h.name}-key.pem")

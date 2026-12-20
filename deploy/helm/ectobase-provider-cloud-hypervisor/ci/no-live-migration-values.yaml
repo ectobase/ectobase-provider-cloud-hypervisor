@@ -1,4 +1,5 @@
-# A host on the D-Bus system bus, without live migration (no TLS Secret).
+# A host on the D-Bus system bus, without live migration (no TLS Secret):
+# the supported configuration, spelled out.
 machineruntime:
   flags:
     disable-live-migration: true

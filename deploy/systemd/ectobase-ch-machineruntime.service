@@ -56,16 +56,21 @@ Wants=network-online.target
 AssertControlGroupController=v2
 
 [Service]
+# Live migration is off (--disable-live-migration defaults to true) until it
+# is qualified on cloud-hypervisor (docs/operations.md, "Known issue: the
+# device_tree deadlock"). A qualification or reproduction host turns it on
+# by adding:
+#   --disable-live-migration=false \
+#   --relay=/usr/bin/ectobase-ch-relay \
+#   --migration-listen=:7461 \
+#   --migration-advertise=%H:7461 \
+#   --migration-ca=/etc/ectobase/migration/ca.pem \
+#   --migration-cert=/etc/ectobase/migration/host.pem \
+#   --migration-key=/etc/ectobase/migration/host-key.pem
 ExecStart=/usr/bin/ectobase-ch-machineruntime \
   --firmware=/usr/share/cloud-hypervisor/CLOUDHV.fd \
   --cloud-hypervisor=/usr/bin/cloud-hypervisor \
-  --state-dir=/var/lib/ectobase-ch \
-  --relay=/usr/bin/ectobase-ch-relay \
-  --migration-listen=:7461 \
-  --migration-advertise=%H:7461 \
-  --migration-ca=/etc/ectobase/migration/ca.pem \
-  --migration-cert=/etc/ectobase/migration/host.pem \
-  --migration-key=/etc/ectobase/migration/host-key.pem
+  --state-dir=/var/lib/ectobase-ch
 User=root
 KillMode=process
 Restart=on-failure

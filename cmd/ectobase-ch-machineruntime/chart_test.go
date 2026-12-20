@@ -100,7 +100,7 @@ func TestParseFlagsBracketsAnIPv6Advertise(t *testing.T) {
 	live := []string{
 		"--cloud-hypervisor=" + fakeExecutable(t, "cloud-hypervisor"),
 		"--firmware=/fw",
-		"--relay=" + fakeExecutable(t, "ectobase-ch-relay"),
+		"--relay=" + fakeExecutable(t, "ectobase-ch-relay"), "--disable-live-migration=false",
 		"--migration-listen=:7461", "--migration-ca=ca", "--migration-cert=c", "--migration-key=k",
 	}
 	for in, want := range map[string]string{
@@ -125,7 +125,8 @@ func TestParseFlagsBracketsAnIPv6Advertise(t *testing.T) {
 // DaemonSet's pod spec.
 func podSpec(t *testing.T, args ...string) map[string]any {
 	t.Helper()
-	objs := charttest.Render(t, chart, append([]string{"--set", "machineruntime.migrationTLSSecret=migration-tls"}, args...)...)
+	objs := charttest.Render(t, chart, append([]string{"--set", "machineruntime.migrationTLSSecret=migration-tls",
+		"--set", "machineruntime.flags.disable-live-migration=false"}, args...)...)
 	ds := charttest.Find(t, objs, "DaemonSet", charttest.Release+"-machineruntime")
 	spec := ds
 	for _, k := range []string{"spec", "template", "spec"} {
@@ -222,7 +223,7 @@ func TestChartResourcesAndSeccomp(t *testing.T) {
 
 // The router listens on every address of either family.
 func TestChartMigrationListenIsDualStack(t *testing.T) {
-	objs := charttest.Render(t, chart, "--set", "machineruntime.migrationTLSSecret=migration-tls")
+	objs := charttest.Render(t, chart, "--set", "machineruntime.migrationTLSSecret=migration-tls", "--set", "machineruntime.flags.disable-live-migration=false")
 	args := charttest.ContainerArgs(t, charttest.Find(t, objs, "DaemonSet", charttest.Release+"-machineruntime"), "machineruntime")
 	if !slices.Contains(args, "--migration-listen=:7461") {
 		t.Fatalf("args %v, want --migration-listen=:7461", args)

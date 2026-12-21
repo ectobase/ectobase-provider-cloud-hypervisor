@@ -39,6 +39,7 @@ func TestHotPlug(t *testing.T) {
 
 	// A disk and a NIC, twice: Attach is idempotent.
 	data, nic := emptyDisk("data", 16<<20), tapInterface("eth0")
+	data.AttachmentId, nic.AttachmentId = "va-data", "nic-eth0"
 	for range 2 {
 		if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data}); err != nil {
 			t.Fatal(err)
@@ -66,6 +67,22 @@ func TestHotPlug(t *testing.T) {
 	if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "root"}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("detaching the boot volume: %v, want FailedPrecondition", err)
 	}
+	// GetMachine reports each device's attachment_id, and a Detach naming
+	// another attachment of the name is CONFLICT: the device stays.
+	if v := m.GetVolumes()[1]; v.GetAttachmentId() != "va-data" {
+		t.Fatalf("volume data's attachment_id = %q, want va-data", v.GetAttachmentId())
+	}
+	if i := m.GetInterfaces()[0]; i.GetAttachmentId() != "nic-eth0" {
+		t.Fatalf("interface eth0's attachment_id = %q, want nic-eth0", i.GetAttachmentId())
+	}
+	if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data", AttachmentId: "va-other"}); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("detaching volume data of another attachment: %v, want CONFLICT", err)
+	}
+	if _, err := h.client.DetachInterface(ctx, &machinev1alpha1.DetachInterfaceRequest{Ref: r, Name: "eth0", AttachmentId: "nic-other"}); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("detaching interface eth0 of another attachment: %v, want CONFLICT", err)
+	}
+	assertPlugged(t, h, r.Id, volumeID("data"))
+	assertPlugged(t, h, r.Id, interfaceID("eth0"))
 	// Detach answers Unavailable until the guest has ejected the device,
 	// and GetMachine shows the device meanwhile: once Detach succeeds, the
 	// device is gone from the VMM and from the guest, so the computelet may
@@ -89,13 +106,13 @@ func TestHotPlug(t *testing.T) {
 		}
 	}
 	detached("volume data", func(m *machinev1alpha1.Machine) bool { return slices.Contains(names(m.GetVolumes()), "data") }, func() error {
-		_, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data"})
+		_, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data", AttachmentId: "va-data"})
 		return err
 	})
 	assertUnplugged(t, h, r.Id, volumeID("data"))
 	guestLacks(t, con, "ls /sys/block", "vdc")
 	detached("interface eth0", func(m *machinev1alpha1.Machine) bool { return slices.Contains(names(m.GetInterfaces()), "eth0") }, func() error {
-		_, err := h.client.DetachInterface(ctx, &machinev1alpha1.DetachInterfaceRequest{Ref: r, Name: "eth0"})
+		_, err := h.client.DetachInterface(ctx, &machinev1alpha1.DetachInterfaceRequest{Ref: r, Name: "eth0", AttachmentId: "nic-eth0"})
 		return err
 	})
 	assertUnplugged(t, h, r.Id, interfaceID("eth0"))
@@ -148,6 +165,18 @@ func assertUnplugged(t *testing.T, h *host, id, devID string) {
 	}
 	if info.Has(devID) {
 		t.Fatalf("the VMM still has device %s: %+v", devID, info)
+	}
+}
+
+// assertPlugged checks that machine id's VMM has device devID.
+func assertPlugged(t *testing.T, h *host, id, devID string) {
+	t.Helper()
+	info, err := h.srv.client(id).Info(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Has(devID) {
+		t.Fatalf("the VMM lacks device %s: %+v", devID, info)
 	}
 }
 
@@ -212,6 +241,7 @@ func TestAttachAfterACrashBeforeTheRecord(t *testing.T) {
 	c := h.srv.client(r.Id)
 
 	data, nic := emptyDisk("data", 16<<20), tapInterface("eth0")
+	data.AttachmentId, nic.AttachmentId = "va-data", "nic-eth0"
 	if err := h.srv.prepareVolume(r.Id, data); err != nil {
 		t.Fatal(err)
 	}

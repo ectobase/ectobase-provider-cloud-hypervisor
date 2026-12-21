@@ -249,7 +249,9 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 // it asynchronously: until it has, the volume stays in the record and in
 // GetMachine, and DetachVolume is UNAVAILABLE, so the caller retries and
 // unstages only once the guest let go of the disk. An unknown volume is no
-// error; the boot volume is FAILED_PRECONDITION.
+// error; the boot volume is FAILED_PRECONDITION. A request naming an
+// attachment_id releases only the volume of that attachment: one of
+// another attachment_id is CONFLICT, and stays.
 // While a live migration runs, so is the detach of a known volume
 // (refuseWhileMigrating).
 func (s *Server) DetachVolume(ctx context.Context, req *machinev1alpha1.DetachVolumeRequest) (*machinev1alpha1.DetachVolumeResponse, error) {
@@ -262,8 +264,12 @@ func (s *Server) DetachVolume(ctx context.Context, req *machinev1alpha1.DetachVo
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(spec.GetVolumes(), func(v *machinev1alpha1.Volume) bool { return v.GetName() == req.GetName() }) {
+	i := slices.IndexFunc(spec.GetVolumes(), func(v *machinev1alpha1.Volume) bool { return v.GetName() == req.GetName() })
+	if i < 0 {
 		return &machinev1alpha1.DetachVolumeResponse{}, nil
+	}
+	if a := req.GetAttachmentId(); a != "" && spec.GetVolumes()[i].GetAttachmentId() != a {
+		return nil, eristatus.Conflict("machine %s has volume %s of another attachment than %s", rec.Ref.ID, req.GetName(), a)
 	}
 	if req.GetName() == rec.Boot {
 		return nil, failedPrecondition("volume %s is the boot volume of machine %s", req.GetName(), rec.Ref.ID)
@@ -363,7 +369,8 @@ func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.Attac
 
 // DetachInterface unplugs an interface; like DetachVolume, it is
 // UNAVAILABLE until the guest ejected it. An unknown interface is no
-// error.
+// error; a request naming an attachment_id releases only the interface of
+// that attachment, and one of another attachment_id is CONFLICT, and stays.
 // While a live migration runs, the detach of a known interface is
 // FAILED_PRECONDITION (refuseWhileMigrating).
 func (s *Server) DetachInterface(ctx context.Context, req *machinev1alpha1.DetachInterfaceRequest) (*machinev1alpha1.DetachInterfaceResponse, error) {
@@ -376,8 +383,12 @@ func (s *Server) DetachInterface(ctx context.Context, req *machinev1alpha1.Detac
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(spec.GetInterfaces(), func(n *machinev1alpha1.Interface) bool { return n.GetName() == req.GetName() }) {
+	i := slices.IndexFunc(spec.GetInterfaces(), func(n *machinev1alpha1.Interface) bool { return n.GetName() == req.GetName() })
+	if i < 0 {
 		return &machinev1alpha1.DetachInterfaceResponse{}, nil
+	}
+	if a := req.GetAttachmentId(); a != "" && spec.GetInterfaces()[i].GetAttachmentId() != a {
+		return nil, eristatus.Conflict("machine %s has interface %s of another attachment than %s", rec.Ref.ID, req.GetName(), a)
 	}
 	if err := refuseWhileMigrating(rec, "detaching interface "+req.GetName()); err != nil {
 		return nil, err

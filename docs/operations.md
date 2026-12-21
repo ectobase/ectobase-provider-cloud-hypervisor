@@ -454,6 +454,12 @@ answered OK; the computelet does exactly that. A guest that never ejects
 `UNAVAILABLE`. A Detach of a stopped machine succeeds at once. The boot
 volume cannot be detached (`FAILED_PRECONDITION`).
 
+**A device keeps the `attachment_id` it was attached with**, and GetMachine
+reports it. A Detach naming an `attachment_id` releases only the device of
+that attachment: a device of the name with another `attachment_id` (or
+none) is `CONFLICT`, and stays. The provider lists no operation in
+`eri.ectobase.dev/safe-retry`, and ignores UpdatePower's `generation`.
+
 **During a live migration the devices are fixed.** From Migrate until the
 attempt's outcome is recorded (SUCCEEDED, FAILED or CANCELLED), for the
 whole asynchronous send and not only the Migrate call, an Attach or Detach
@@ -537,6 +543,16 @@ deletes the old epoch's machine. See core's terminated-recovery spec
 (§1).
 
 ## Live migration
+
+**Core does not start a live migration to or from this provider.** Core
+live-migrates only between MachineRuntimes that advertise
+`eri.ectobase.dev/live-migration`, `eri.ectobase.dev/migration-durable-cancellation`
+and `eri.ectobase.dev/migration-paused-receive`. This provider does not
+advertise paused receive: it does not hold a received guest paused
+until a Promote. With `--disable-live-migration=false` it
+serves the migration calls below to a caller that makes them (its
+conformance suite and the qualification environments), and core
+migrates its machines offline only.
 
 ### The relay units and the router port
 

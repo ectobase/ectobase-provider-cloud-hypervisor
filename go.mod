@@ -6,7 +6,7 @@ require (
 	github.com/ceph/go-ceph v0.42.1
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/ectobase/ectobase-provider-ceph v0.0.0-20261217173333-8e4bc2e78d5b
-	github.com/ectobase/ectobase/eri v0.0.0-20261220091840-a9ceb77e1e26
+	github.com/ectobase/ectobase/eri v0.0.0-20261221084523-4953fa3d721f
 	github.com/godbus/dbus/v5 v5.2.4
 	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.85.1

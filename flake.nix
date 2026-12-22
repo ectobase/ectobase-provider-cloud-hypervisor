@@ -39,6 +39,14 @@
           name = "e2e";
           testScript = builtins.readFile ./nix/vmtest/e2e.py;
         };
+        # The paused receive across two hosts (test/pausedreceive): a guest
+        # of four vCPUs, so the hosts get four cores.
+        checks.vm-paused-receive = vmtest.mkTest {
+          name = "paused-receive";
+          withCeph = false;
+          hostModule = { virtualisation.cores = lib.mkForce 4; };
+          testScript = builtins.readFile ./nix/vmtest/paused-receive.py;
+        };
         # The DaemonSet's init container (hack/install-host.sh).
         checks.install-host = pkgs.callPackage ./nix/install-host-check.nix {
           inherit (built) ectobase-ch-install-host;

@@ -7,16 +7,18 @@
 # the VMs run as the user's processes, and nested KVM lets the hosts run
 # cloud-hypervisor.
 #
-# mkTest { name; hosts ? [ "hostA" "hostB" ]; hostModule ? {}; testScript; }
-# returns pkgs.testers.runNixOSTest's result; its `.driver` runs outside the
-# Nix sandbox (make test-vm), where copy_from_host can hand the VMs Go test
+# mkTest { name; hosts ? [ "hostA" "hostB" ]; hostModule ? {}; withCeph ? true; testScript; }
+# returns pkgs.testers.runNixOSTest's result (withCeph false: the hosts
+# alone, without the Ceph node); its `.driver` runs outside the Nix
+# sandbox (make test-vm), where copy_from_host can hand the VMs Go test
 # binaries built in the dev shell (the store is shared with the VMs).
 #
-# The script's prelude (prelude.py, ch.py) defines ceph_ready(), the
-# cloud-hypervisor helpers and more. ceph-test-bootstrap.sh is a copy of
-# provider-ceph's hack/ceph-test/ceph-test-bootstrap.sh, and the Ceph
-# node and prelude.py match provider-ceph's nix/vmtest: a flake cannot
-# take the sibling checkout as an input.
+# The script's prelude (prelude.py; ceph.py with the Ceph node; ch.py)
+# defines ceph_ready(), the cloud-hypervisor helpers and more.
+# ceph-test-bootstrap.sh is a copy of provider-ceph's
+# hack/ceph-test/ceph-test-bootstrap.sh, and the Ceph node and prelude.py
+# with ceph.py match provider-ceph's nix/vmtest: a flake cannot take the
+# sibling checkout as an input.
 { pkgs, testGuest ? null }:
 let
   lib = pkgs.lib;
@@ -63,10 +65,11 @@ let
 in
 {
   inherit cephBootstrap;
-  mkTest = { name, hosts ? [ "hostA" "hostB" ], hostModule ? { }, testScript }:
+  mkTest = { name, hosts ? [ "hostA" "hostB" ], hostModule ? { }, withCeph ? true, testScript }:
     pkgs.testers.runNixOSTest {
       inherit name;
-      nodes = { ceph = cephNode; } // lib.genAttrs hosts (_: hostNode hostModule);
-      testScript = builtins.readFile ./prelude.py + "\n" + builtins.readFile ./ch.py + "\n" + testScript;
+      nodes = lib.optionalAttrs withCeph { ceph = cephNode; } // lib.genAttrs hosts (_: hostNode hostModule);
+      testScript = builtins.readFile ./prelude.py + "\n" + lib.optionalString withCeph (builtins.readFile ./ceph.py + "\n")
+        + builtins.readFile ./ch.py + "\n" + testScript;
     };
 }

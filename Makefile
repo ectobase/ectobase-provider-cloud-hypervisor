@@ -67,6 +67,16 @@ test-vm: ## Run the two-host end-to-end test with provider-ceph's krbd VolumePlu
 		cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" \
 		"$$driver/bin/nixos-test-driver"
 
+.PHONY: test-vm-paused-receive
+test-vm-paused-receive: ## Run the paused receive across two hosts (test/pausedreceive) in NixOS VMs (needs /dev/kvm, no root)
+	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
+	$(GO) test -c -tags e2e -o $(VMTEST_BIN)/pausedreceive.test ./test/pausedreceive
+	$(GO) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime ./cmd/ectobase-ch-relay
+	rt="$$(mktemp -d /tmp/vmt.XXXX)" && trap 'rm -rf "$$rt"' EXIT && \
+		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-paused-receive.driver)" && \
+		cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" \
+		"$$driver/bin/nixos-test-driver"
+
 .PHONY: spike
 spike: ## The vhost-user-blk live-migration spike (plan Task 2, recorded: it fails)
 	hack/spike/vhost-user-blk-migration.sh

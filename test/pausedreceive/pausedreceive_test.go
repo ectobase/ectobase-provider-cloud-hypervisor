@@ -260,6 +260,19 @@ func (h *host) wait(t *testing.T, id, what string, cond func(*machinev1alpha1.Ma
 	}
 }
 
+// instanceID is the instance_id of h's daemon process.
+func (h *host) instanceID(t *testing.T) string {
+	t.Helper()
+	info, err := h.id.GetInfo(t.Context(), &identityv1alpha1.GetInfoRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.GetInstanceId() == "" {
+		t.Fatalf("%s reports no instance_id", h.name)
+	}
+	return info.GetInstanceId()
+}
+
 func isState(st machinev1alpha1.MachineState) func(*machinev1alpha1.Machine) bool {
 	return func(m *machinev1alpha1.Machine) bool { return m.GetState() == st }
 }
@@ -412,7 +425,11 @@ func TestPausedReceiveAcrossHosts(t *testing.T) {
 
 	// A restart of hostB's daemon observes only. The console went with the
 	// old daemon; the vCPU threads' time covers the gap.
+	before := b.instanceID(t)
 	b.restartDaemon(t)
+	if again := b.instanceID(t); again == before {
+		t.Fatalf("hostB's daemon has the instance_id %q before and after its restart", again)
+	}
 	b.wait(t, dst.Id, "the target after the restart", receivedPaused(attempt))
 	conB = b.exec(t, dst)
 	time.Sleep(stillFor)

@@ -66,8 +66,13 @@ func TestProbeOfABlockedLauncherIsNotReadyWithinTheDeadline(t *testing.T) {
 		}
 		return resp
 	}
-	if probe().GetReady() {
+	resp := probe()
+	if resp.GetReady() {
 		t.Fatal("a blocked launcher is ready")
+	}
+	// Not ready, the answer still names the process (identity.proto).
+	if resp.GetInstanceId() == "" || resp.GetInstanceId() != i.instanceID {
+		t.Fatalf("instance_id of a Probe that is not ready: %q, want %q", resp.GetInstanceId(), i.instanceID)
 	}
 	before := runtime.NumGoroutine()
 	for range 20 {

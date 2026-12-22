@@ -4,6 +4,8 @@
 package runtime
 
 import (
+	"bytes"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,6 +51,55 @@ func TestGetInfo(t *testing.T) {
 	other := newHost(t, certtest.NewCA(t))
 	if live.srv.Capabilities()[CapabilityMigrationGroup] != other.srv.Capabilities()[CapabilityMigrationGroup] {
 		t.Fatal("two providers of one host report different migration groups")
+	}
+}
+
+// instanceID is the instance_id h's endpoint reports, the same in GetInfo
+// and Probe.
+func (h *host) instanceID(t *testing.T) string {
+	t.Helper()
+	c := identityv1alpha1.NewIdentityClient(h.conn)
+	info, err := c.GetInfo(t.Context(), &identityv1alpha1.GetInfoRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := c.Probe(t.Context(), &identityv1alpha1.ProbeRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.GetInstanceId() == "" || probe.GetInstanceId() != info.GetInstanceId() {
+		t.Fatalf("instance_id: GetInfo %q, Probe %q; want one, not empty", info.GetInstanceId(), probe.GetInstanceId())
+	}
+	return info.GetInstanceId()
+}
+
+// The instance_id names one process: every start has another, and none is
+// in the state directory, where a later process could take it for its own.
+func TestInstanceIDIsNeverStored(t *testing.T) {
+	h := newHost(t, nil)
+	h.create(t, ref(unique("m"), unique("machine"), 1), active, spec(""))
+	first := h.instanceID(t)
+	h.restart(t)
+	second := h.instanceID(t)
+	if first == second {
+		t.Fatalf("a restart kept the instance_id %q", first)
+	}
+	if err := filepath.WalkDir(h.cfg.StateDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, id := range []string{first, second} {
+			if bytes.Contains(data, []byte(id)) {
+				t.Errorf("%s holds the instance_id %q", path, id)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -6,6 +6,7 @@ package runtime
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -48,6 +49,9 @@ type identity struct {
 	s *Server
 	// readyDeadline bounds Probe's launcher check.
 	readyDeadline time.Duration
+	// instanceID names this process of the daemon: random at every start,
+	// and never stored (identity.proto, GetInfoResponse.instance_id).
+	instanceID string
 
 	// mu guards running, the launcher check in flight.
 	mu      sync.Mutex
@@ -59,7 +63,7 @@ type identity struct {
 const ProbeReadyDeadline = 2 * time.Second
 
 func newIdentity(s *Server) *identity {
-	return &identity{s: s, readyDeadline: ProbeReadyDeadline}
+	return &identity{s: s, readyDeadline: ProbeReadyDeadline, instanceID: rand.Text()}
 }
 
 func (s *Server) registerIdentity(g *grpc.Server) {
@@ -97,6 +101,7 @@ func (i *identity) GetInfo(context.Context, *identityv1alpha1.GetInfoRequest) (*
 		},
 		Capabilities:    i.s.Capabilities(),
 		ContractVersion: ContractVersion,
+		InstanceId:      i.instanceID,
 	}, nil
 }
 
@@ -113,11 +118,11 @@ func (i *identity) Probe(ctx context.Context, _ *identityv1alpha1.ProbeRequest) 
 	defer timer.Stop()
 	select {
 	case <-c.done:
-		return &identityv1alpha1.ProbeResponse{Ready: c.ok}, nil
+		return &identityv1alpha1.ProbeResponse{Ready: c.ok, InstanceId: i.instanceID}, nil
 	case <-timer.C:
 	case <-ctx.Done():
 	}
-	return &identityv1alpha1.ProbeResponse{Ready: false}, nil
+	return &identityv1alpha1.ProbeResponse{Ready: false, InstanceId: i.instanceID}, nil
 }
 
 // check is one launcher check: ok is set before done is closed.

@@ -494,6 +494,12 @@ restarted daemon:
   and its relay unit runs. A claimed token is never routed again, so it
   stays single-use across restarts.
 
+A restart changes the `instance_id` that Identity's GetInfo and Probe
+report: it names one process of the daemon, is random at every start, and is
+never stored. Nothing else changes with it. Every VM runs on with its
+interfaces and volumes, each still of the `attachment_id` it was attached
+with, and repeated calls are answered as before.
+
 A restart never cuts a migration's stream: the stream runs between the two
 relay units, not through the daemon.
 

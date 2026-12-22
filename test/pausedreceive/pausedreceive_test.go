@@ -316,8 +316,8 @@ func TestPausedReceiveAcrossHosts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if caps := info.GetCapabilities(); caps[capability.LiveMigration] != "true" {
-			t.Fatalf("%s does not live-migrate: %v", h.name, caps)
+		if caps := info.GetCapabilities(); !capability.LiveMigrationEligible(caps) {
+			t.Fatalf("%s is not eligible for live migration: %v", h.name, caps)
 		}
 	}
 	spec := func() *machinev1alpha1.MachineSpec {

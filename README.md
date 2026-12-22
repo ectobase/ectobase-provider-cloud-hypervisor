@@ -92,7 +92,12 @@ CA.
 The source relay reads cloud-hypervisor's migration framing. Before it
 forwards `Complete` it freezes the source VMM (cgroup v2 freezer) and
 records the switchover in marker files. So neither a dying relay nor a
-restarted daemon can let both hosts run the guest. Outcomes come from
+restarted daemon can let both hosts run the guest. The target relay
+validates the stream, fails closed on anything it cannot follow, and
+forwards the source's `Complete` as `CompletePaused`: the target receives
+the guest paused, records that before the source hears of it, and runs it
+only when a `Promote` of its attempt resumes it (paused receive,
+experimental, for cloud-hypervisor v55.0.0 only). Outcomes come from
 positive evidence only: the markers and the VMM's events, never an exit
 status.
 
@@ -122,6 +127,7 @@ nix develop -c make build vet lint
 nix develop -c make test               # every test; the KVM and systemd ones skip, saying why, where those are missing
 nix develop -c make test-integration   # the same, but fails instead of skipping without KVM or a user systemd manager
 nix develop -c make test-vm            # the end-to-end test: two hosts, Ceph and krbd in NixOS VMs
+nix develop -c make test-vm-paused-receive  # the paused receive across two hosts in NixOS VMs
 nix develop -c make spike-krbd         # the gating spike: live migration with krbd disks in NixOS VMs
 nix develop -c make spike              # the vhost-user-blk live-migration spike (recorded: it fails)
 ```

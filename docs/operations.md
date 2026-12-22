@@ -544,38 +544,49 @@ deletes the old epoch's machine. See core's terminated-recovery spec
 
 ## Live migration
 
-**Core does not start a live migration to or from this provider.** Core
-live-migrates only between MachineRuntimes that advertise
-`eri.ectobase.dev/live-migration`, `eri.ectobase.dev/migration-durable-cancellation`
-and `eri.ectobase.dev/migration-paused-receive`. This provider does not
-advertise paused receive: it does not hold a received guest paused
-until a Promote. With `--disable-live-migration=false` it
-serves the migration calls below to a caller that makes them (its
-conformance suite and the qualification environments), and core
-migrates its machines offline only.
+**Live migration is experimental and off by default**
+(`--disable-live-migration`, default true). Core live-migrates only between
+MachineRuntimes that advertise `eri.ectobase.dev/live-migration`,
+`eri.ectobase.dev/migration-durable-cancellation` and
+`eri.ectobase.dev/migration-paused-receive`. With
+`--disable-live-migration=false`, a working cgroup freezer and the pinned
+VMM, **cloud-hypervisor v55.0.0** (its `--version` line), this provider
+advertises all three: it receives a migration paused, and only a validated
+`Promote` resumes the guest (*Paused receive and Promote*, below). A host
+running any other cloud-hypervisor version advertises live migration
+`"false"`, answers `PrepareMigration` and `Migrate` `UNSUPPORTED`, and
+keeps offline migration: the relays' paused receive speaks the pinned
+version's migration protocol, and nothing else is tested. Keep
+`--live-migration-min-uptime` at its default (10 s): it mitigates the
+device_tree deadlock (*Known issue*, below), which paused receive does not
+change.
 
 ### The relay units and the router port
 
 A migration's two halves each run in a relay unit
 (`<prefix><id>:relay.service`):
 
-1. **Target, PrepareMigration.** The daemon starts the target VMM receiving
-   on `migrate.sock`. It mints a one-time token, starts the target relay
+1. **Target, PrepareMigration** of an attempt (`attempt_id`, required).
+   The daemon starts the target VMM receiving on `migrate.sock` and checks
+   that it is the pinned version. It binds the receive to the attempt
+   (`receive-attempt`), mints a one-time token, starts the target relay
    unit listening on `handoff.sock`, and registers the token's SHA-256 with
    its router. The endpoint is `ch-migrate://<--migration-advertise>/<token>`.
 2. **Source, Migrate.** The daemon starts the source relay unit listening
    on `relay.sock` and calls the VMM's `vm.send-migration` to it. The relay
    first accepts the VMM, then dials the target.
 3. **The router** is the daemon's listener on `--migration-listen`. The
-   source sends one line in the clear, `ECTOBASE-CH-MIGRATE/2 <sha256 of
+   source sends one line in the clear, `ECTOBASE-CH-MIGRATE/3 <sha256 of
    the token>`. The router looks up the hash and passes the TCP
    connection's descriptor to that machine's target relay; it keeps nothing.
    It is the only port a host needs, and it must be reachable from the
    other hosts of the migration group. The VMMs themselves listen only on
    unix sockets.
 4. **The target relay** serves TLS 1.3 on the handed-over connection,
-   checks the token inside it, records the claim (`relay-claimed`), and
-   splices the stream to `migrate.sock`.
+   checks the token and the attempt inside it, records the claim
+   (`relay-claimed`), and carries the stream to `migrate.sock`, reading
+   and validating cloud-hypervisor's framing: the VMM receives the guest
+   paused (*Paused receive and Promote*).
 
 ### mTLS and the CA
 
@@ -593,10 +604,11 @@ A token admits one source for one machine, once, within
 `--migration-token-ttl` (10 min by default):
 - only its hash travels in the clear, and it admits nobody without a CA
   certificate and the token itself;
-- the token goes only inside TLS, as `TOKEN <token> <machine id>`, and is
-  compared in constant time;
-- a wrong token is refused and spends nothing; an expired one, or one for
-  another machine, burns it (the relay ends);
+- the token goes only inside TLS, as `TOKEN <token> <machine id>
+  <attempt>`, and is compared in constant time;
+- a wrong token is refused and spends nothing, and so is a source of
+  another attempt than the one the receive is bound to; an expired token,
+  or one for another machine, burns it (the relay ends);
 - a claim is recorded durably, so it is never admitted twice, not even
   across a restart.
 
@@ -610,29 +622,33 @@ certificate of the migration CA: the CA, not the token, keeps other
 parties out. Keep `--migration-token-ttl` short, and the CA's keys on the
 hosts.
 
-A repeated PrepareMigration returns the same endpoint while the receive is
-waiting or under way. It replaces a receiver only once its VMM is gone, its
-receive failed, its token expired unclaimed, or its relay is gone.
+A repeated PrepareMigration of the attempt returns the same endpoint while
+the receive is waiting, under way or received. One of another attempt
+binds a waiting receive (unclaimed) to it anew, at the same endpoint, and
+is `CONFLICT` once a source claimed the receive or the guest arrived. It
+replaces a receiver only once its VMM is gone, its receive failed, its
+token expired unclaimed, or its relay is gone, and never one that received
+the guest.
 
 ### The switchover: markers and the freeze
 
 The source relay reads cloud-hypervisor's migration framing. Anything it
 cannot follow before `Complete` (MemoryFd, PageFault, an unknown command)
-ends both sides. That is safe, because the target resumes only on
-`Complete`. At `Complete` it does this, in order:
+ends both sides. That is safe, because the target holds the guest only
+after the completion. At `Complete` it does this, in order:
 
 1. **Freeze** the source VMM's unit (systemd `FreezeUnit`, within 10 s).
    If that fails, it thaws the VMM and sends nothing more; the source runs
    on and the migration is FAILED.
 2. Record **`complete-forwarded`** (written durably), then forward
-   `Complete`. From here on the target may run the guest.
+   `Complete`. From here on the target may hold the guest (paused).
 3. On the target's OK, record **`complete-acked`**, and write the OK into
    the frozen VMM's connection.
 4. Record **`complete-delivered`**, and thaw the VMM. It reads the OK,
    finishes and exits.
 
-An Error answer to `Complete` is not passed on: the target may have
-resumed in part.
+An Error answer to `Complete` is not passed on: the target may hold the
+guest in part.
 
 **The freeze past Complete** is what keeps a single guest. cloud-hypervisor
 resumes the source when its connection breaks after `Complete` (see
@@ -643,9 +659,10 @@ VMM cannot resume, whatever happens to the relay. Also:
   `OOMScoreAdjust=-1000`.
 - Once `Complete` has been forwarded, it never closes the VMM's side on its
   own.
-- The target relay only half-closes its VMM's side when the source's side
-  ends. cloud-hypervisor writes its OK after resuming, and shuts the
-  received VM down if that write fails.
+- Once the target relay forwarded the completion, it reads the target
+  VMM's answer whatever becomes of the source: cloud-hypervisor writes its
+  OK after restoring the guest, and shuts the received VM down if that
+  write fails.
 
 The daemon thaws a frozen VMM in two cases:
 - on `complete-delivered` (a relay that died before its thaw);
@@ -655,6 +672,83 @@ If it finds the VMM thawed past `complete-forwarded` without
 `complete-acked`, it freezes it again. A VMM frozen past an unanswered
 `Complete` stays frozen until DeleteMachine, which kills it and only then
 thaws its unit. Never thaw it by hand.
+
+### Paused receive and Promote
+
+The received guest executes nothing on the target until a validated
+`Promote` (design §4.22.2). cloud-hypervisor needs no patch for it: its
+`CompletePaused` (command 8) finalizes a receive without resuming the
+guest, and the target relay sends it in place of the source's `Complete`
+(5).
+
+**The target relay** parses and validates every request before it reaches
+the VMM, and fails closed: the stream must open with a `Start` carrying
+the pinned VMM's migration protocol version (0), carry only `Config`,
+`Memory` and `State` with empty command headers, and end in a `Complete`
+without a payload after `State` (a `CompletePaused` from the source is
+forwarded as it is). Anything else (an unknown or malformed completion,
+another protocol version, MemoryFd, PageFault) aborts the receive: both
+connections close, the VMM gets no completion, and a `Complete` is never
+forwarded in its place. A source that already forwarded its `Complete`
+then hears no OK: its VMM stays frozen and the migration RUNNING
+(*A migration stuck RUNNING after Complete*). Once the VMM answers OK to
+the paused completion, the relay records **`received-paused`** (with the
+attempt) in the target's directory, and only then passes the OK on: the
+source never reports SUCCEEDED for a receive the target did not record.
+
+**The receive states** (`GetMachine`'s `receive`, from the record, the
+relay's markers and the VMM):
+
+| Receive | Machine state | Meaning |
+|---|---|---|
+| `PREPARING` | `AWAITING_MIGRATION` | PrepareMigration bound the receive to its attempt |
+| `RECEIVING` | `AWAITING_MIGRATION` | a source claimed it; the transfer runs |
+| `RECEIVED_PAUSED` | `PAUSED` | the VMM holds the guest, paused (`received-paused`, or its `migration-receive-finished`, which under the relay never means running) |
+| `PROMOTING` | `PAUSED`, or `RUNNING` once resumed | a Promote recorded its intent before the resume |
+| `PROMOTED` | `RUNNING`, mode `ACTIVE` | the guest runs here |
+| `LOST` | `TERMINATED` | the VMM ended (or holds no VM) before the promotion: the received guest is gone |
+
+**Nothing but Promote resumes it.** `GetMachine`, `ListMachines`, a
+restart of the daemon (which reads its records and observes only) and
+`DeleteMachine` (which discards it) never call `vm.resume`. `UpdatePower`,
+either value, of a `RECEIVED_PAUSED` or `PROMOTING` target is
+`FAILED_PRECONDITION` with reason `PROMOTION_REQUIRED`.
+
+**Promote** names the attempt (`attempt_id`, required) and the target's
+machine_id and epoch; another attempt, machine_id or epoch is `CONFLICT`.
+It is a durable state machine, so a repeated or ambiguous Promote is safe:
+
+1. `RECEIVED_PAUSED` is recorded `PROMOTING` before the resume;
+2. with the VM `Paused`, it calls `vm.resume` (the one authorized resume);
+   with the VM `Running`, an earlier Promote resumed it and its answer was
+   lost: it confirms without a second resume. cloud-hypervisor refuses a
+   second `vm.resume` (`InvalidStateTransition`), so Promote decides from
+   its record and the VM's state, never from that error;
+3. the machine turns `ACTIVE`, the receive `PROMOTED`, and the promotion's
+   evidence (machine_id, epoch, attempt) goes to
+   `<state-dir>/promotions.json`.
+
+A repeat of a `PROMOTED` machine answers OK without a resume while its VMM
+holds the VM. A target whose VMM ended or holds no VM is recorded `LOST`
+and answers `EXECUTION_STATE_LOST`, never OK; a VMM that does not answer,
+or is frozen, is `UNAVAILABLE`, which the computelet repeats. A machine
+without a record (deleted) is OK only with the evidence that this
+machine_id, epoch and attempt reached `PROMOTED`, and
+`EXECUTION_STATE_LOST` otherwise. A newer epoch's promotion of the same
+Machine retires an older epoch's evidence.
+
+**The VMM's death loses the guest.** Once the source exited, the only copy
+of the guest's memory and CPU state is in the target VMM: a target VMM
+that dies, before or after core's commit, is `LOST`, and core recovers
+the Machine from its volumes (design §4.22.2, *Live migration and a later
+destination failure*).
+
+`make test-vm-paused-receive` checks it across two NixOS VM hosts
+(`test/pausedreceive`): a guest of four vCPUs, each running a counter,
+migrates over TLS between the relays with the min-uptime mitigation on and
+no shared writable disk; until Promote no vCPU thread of the target VMM
+runs and no counter advances, also across a restart of the target's
+daemon; after it every counter goes on.
 
 ### Outcomes
 
@@ -677,9 +771,9 @@ cloud-hypervisor answers it from a copy taken when the send started.
 **CancelMigration** asks the VMM (`vm.cancel-migration`) and never cuts the
 relay. Before the switchover the source reports CANCELLED and runs on.
 Past it, the VMM completes, and the source reports SUCCEEDED; core then
-rolls forward. **Promote** on the target needs the target's
-`migration-receive-finished`; until then it is `FAILED_PRECONDITION`, which
-core retries.
+rolls forward. **Promote** on the target needs the received guest
+(`RECEIVED_PAUSED`); until then it is `FAILED_PRECONDITION`, which core
+retries.
 
 **Migrate of a machine that does not run** (powered off, no VM, or its
 VMM ended) is `UNSUPPORTED`: it can move offline only. The computelet takes
@@ -692,18 +786,20 @@ A machine still being created, or a paused guest, is a plain
 The source's MachineInstance shows `status.migration` with phase Running
 and one of these messages:
 - "Complete was forwarded to the target and its answer never came back:
-  the target may run the guest; the source VMM is frozen; resolve it: if
-  the target has migration-receive-finished and its VMM still runs, roll
-  it forward (ectobase-ch-machineruntime roll-forward); otherwise (also
-  when the target VMM died after the receive) kill the target VMM, then
-  resolve it with compute.ectobase.dev/recover";
-- "… the source VMM is gone (…): the target may run the guest; …";
+  the target may hold the guest, paused; the source VMM is frozen; resolve
+  it: if the target has migration-receive-finished and its VMM still
+  runs, roll it forward (ectobase-ch-machineruntime roll-forward);
+  otherwise (also when the target VMM died after the receive) kill the
+  target VMM, then resolve it with compute.ectobase.dev/recover";
+- "… the source VMM is gone (…): the target may hold the guest, paused;
+  …";
 - "… and the source resumed the guest: both hosts may have run it; the
   source VMM is frozen now; …".
 
 Core keeps waiting: the source's word is definitive, and neither time nor
-silence is an answer. The guest's memory may now be on the target alone.
-The source cannot tell whether the target resumed.
+silence is an answer. The guest's memory may now be on the target alone,
+paused: the target never resumes it without a Promote, and core promotes
+only after the source's SUCCEEDED.
 
 **What to check**, with `<id>` the machine's instance id:
 
@@ -719,9 +815,10 @@ The source cannot tell whether the target resumed.
    - `systemctl status 'ectobase-vm-<id>:relay.service'`: running
      (stranded: no answer came back) or gone (killed, OOM, crashed).
 3. On the target host, in the target machine's directory:
-   - `events.json`: `migration-receive-finished` means the target resumed
-     the guest and runs it. `migration-receive-failed` means its receive
-     failed, possibly after it resumed and wrote to the shared storage.
+   - `received-paused` and `events.json`'s `migration-receive-finished`
+     mean the target holds the guest, paused (`GetMachine` shows it
+     `PAUSED`, `RECEIVED_PAUSED`). `migration-receive-failed` means its
+     receive failed; the guest never ran there.
    - `relay-claimed`: the source's stream did reach this relay.
    - `systemctl status ectobase-vm-<target id>.service`: the target VMM
      must still be `active` for a roll forward. One that ended after
@@ -737,10 +834,10 @@ guest, and then both hosts run it on the same disks.
 There are two resolutions. Which one depends on the target (step 3).
 
 **The target has `migration-receive-finished` and its VMM still runs:
-roll forward.** The target runs the guest, with its memory and its disks:
-the migration did succeed, only its answer was lost. This loses nothing. Applies when the source
-VMM is frozen or gone and its guest never resumed (the first two
-messages). On the source host, run:
+roll forward.** The target holds the guest, paused, with its memory: the
+migration did succeed, only its answer was lost. This loses nothing.
+Applies when the source VMM is frozen or gone and its guest never resumed
+(the first two messages). On the source host, run:
 
 ```
 ectobase-ch-machineruntime roll-forward --state-dir=<state-dir> <id>
@@ -750,9 +847,9 @@ It records `complete-acked` in `<state-dir>/vm/<id>/`, as the source relay
 would have on the target's OK, and refuses a migration whose Complete was
 never forwarded. The daemon (running, or when it starts) then reports the
 migration SUCCEEDED, and core rolls forward and promotes the target as
-after any migration. The source VMM stays frozen until core's
-DeleteMachine of the source kills it. Writing `complete-acked` by hand
-(any content) does the same. Never roll forward without
+after any migration: its Promote resumes the guest. The source VMM stays
+frozen until core's DeleteMachine of the source kills it. Writing
+`complete-acked` by hand (any content) does the same. Never roll forward without
 `migration-receive-finished` on the target, nor when its VMM is gone: the
 marker is no guest, and a roll forward to it promotes nothing (core would
 then recover from the lost target, later).
@@ -762,9 +859,9 @@ then recover from the lost target, later).
 `migration-receive-finished` (Complete was delivered and its answer lost,
 then the target died: the source stays frozen and a cancel only gets
 CANCEL_REQUESTED, so without this the migration never ends), or the source
-guest resumed (the third message), or the target host cannot be reached. Recovery does not
-stop the target's VMM. Core's recovery fences, with the source's epoch,
-every burned epoch above it whose grants are still there, the target's
+guest resumed (the third message), or the target host cannot be reached.
+Recovery does not stop the target's VMM. Core's recovery fences, with the
+source's epoch, every burned epoch above it whose grants are still there, the target's
 included, so the storage refuses a target VMM that still runs (core's
 terminated-recovery spec, §2). The steps below stay, as defence in depth:
 they do not depend on the storage provider's fence, nor on the target's

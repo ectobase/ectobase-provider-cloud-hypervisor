@@ -16,6 +16,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -387,8 +388,10 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 
 	// stage publishes the volume to a new attachment and stages it on h,
 	// as core's volumeprovider and computelet do; it returns the machine's boot
-	// volume and the release (Unstage, Unpublish).
-	stage := func(h *host, epoch int64, mode corev1alpha1.GrantMode) (*machinev1alpha1.Volume, string, func()) {
+	// volume and the release (Unstage, then Unpublish). The release's
+	// holderReleased is core's holder_released: true only for a release
+	// after the holder's own Unstage, as the cell confirms it (LM5).
+	stage := func(h *host, epoch int64, mode corev1alpha1.GrantMode) (*machinev1alpha1.Volume, string, func(holderReleased bool)) {
 		t.Helper()
 		att := unique("att")
 		pub, err := vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode})
@@ -404,20 +407,25 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		}
 		t.Logf("epoch %d staged on %s as %s", epoch, h.name, st.GetDevice().GetBlockPath())
 		var once sync.Once
-		release := func() {
+		release := func(holderReleased bool) {
 			once.Do(func() {
 				deadline := time.Now().Add(time.Minute)
+				unstaged := false
 				for {
 					_, err := h.vn.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch})
-					if err == nil || time.Now().After(deadline) {
+					if unstaged = err == nil; unstaged || time.Now().After(deadline) {
 						break
 					}
 					time.Sleep(500 * time.Millisecond)
 				}
-				_, _ = vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch})
+				_, err := vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch,
+					HolderReleased: holderReleased && unstaged})
+				if holderReleased && (!unstaged || err != nil) {
+					t.Errorf("the release of %s on %s: unstaged %v, Unpublish %v", att, h.name, unstaged, err)
+				}
 			})
 		}
-		t.Cleanup(release)
+		t.Cleanup(func() { release(false) })
 		return &machinev1alpha1.Volume{Name: "root", Bus: "virtio", Device: st.GetDevice()}, att, release
 	}
 	spec := func(root *machinev1alpha1.Volume) *machinev1alpha1.MachineSpec {
@@ -444,7 +452,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 
 	// Epoch 1 on hostA; the guest counts.
 	m1 := ref(1)
-	root1, _, release1 := stage(a, 1, active)
+	root1, att1, release1 := stage(a, 1, active)
 	create(a, m1, active, spec(root1))
 	a.wait(t, m1.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	conA := a.exec(t, m1)
@@ -456,7 +464,12 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	// The counter writes on before the move.
 	conA.advances(t, conA.counter(t)+10)
 
-	// Live to hostB at epoch 2: dual hold, migrate, promote, retire.
+	// Live to hostB at epoch 2 (live-migration plan LM5): the target is
+	// staged read-only and receives paused; the storage handoff
+	// (VolumeRuntime.Promote, then VolumePlugin.Promote) precedes the
+	// runtime Promote, as core's computelet orders them; then the source
+	// is retired, and its writer-handoff fence released on core's
+	// holder_released.
 	m2 := ref(2)
 	root2, att2, _ := stage(b, 2, target)
 	create(b, m2, target, spec(root2))
@@ -474,35 +487,81 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	if m := a.wait(t, m1.Id, "a terminal phase", terminal); m.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
 		t.Fatalf("the live migration to hostB: %v", m.GetMigration())
 	}
-	t.Logf("live migration hostA -> hostB: SUCCEEDED after %v", time.Since(start).Round(time.Millisecond))
-	// hostB holds the guest paused until its Promote.
+	succeeded := time.Now()
+	t.Logf("live migration hostA -> hostB: SUCCEEDED after %v", succeeded.Sub(start).Round(time.Millisecond))
+	// hostB holds the guest paused until its Promote: the guest's
+	// counter, as the cluster holds it, stands still.
 	b.wait(t, m2.Id, "PAUSED", isState(machinev1alpha1.MachineState_MACHINE_STATE_PAUSED))
+	frozen := c.counter(t, vol)
+	if frozen < before {
+		t.Fatalf("the counter on the volume: %d, below the %d the guest wrote before the move", frozen, before)
+	}
+
+	// The storage handoff, before the runtime Promote.
+	if n := handoffObligations(t, rt, vol, att1); n != 0 {
+		t.Fatalf("%d writer-handoff obligations of the source before its handoff", n)
+	}
+	t0 := time.Now()
 	if _, err := vr.Promote(ctx, &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2}); err != nil {
 		t.Fatal(err)
 	}
+	runtimePromote := time.Since(t0)
+	fenced := handoffObligations(t, rt, vol, att1)
+	if fenced == 0 {
+		t.Fatal("no writer-handoff obligation cuts the source's client off after VolumeRuntime.Promote")
+	}
+	t0 = time.Now()
 	if _, err := b.vn.Promote(ctx, &volumepluginv1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2}); err != nil {
 		t.Fatal(err)
 	}
+	pluginPromote := time.Since(t0)
+	// Handed over, and still paused: nothing executed, nothing written.
+	time.Sleep(3 * time.Second)
+	if m := b.wait(t, m2.Id, "PAUSED", func(*machinev1alpha1.Machine) bool { return true }); m.GetState() != machinev1alpha1.MachineState_MACHINE_STATE_PAUSED {
+		t.Fatalf("the target after the storage handoff, before its Promote: %v, want PAUSED", m.GetState())
+	}
+	if n := c.counter(t, vol); n != frozen {
+		t.Fatalf("the counter moved from %d to %d while the target was paused", frozen, n)
+	}
+	t0 = time.Now()
 	if _, err := b.mr.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: m2, AttemptId: "e2e-attempt-1"}); err != nil {
 		t.Fatal(err)
 	}
+	machinePromote := time.Since(t0)
+	b.wait(t, m2.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	resumed := time.Now()
 	// After the hand-off a cancel changes nothing: core rolls forward.
 	if c, err := a.mr.CancelMigration(ctx, &machinev1alpha1.CancelMigrationRequest{Ref: m1, AttemptId: "e2e-attempt-1", TargetEndpoint: endpoint1}); err != nil || c.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
 		t.Fatalf("CancelMigration after the hand-off: %v, %v", c, err)
 	}
-	if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m1}); err != nil {
-		t.Fatal(err)
-	}
-	release1()
-	b.wait(t, m2.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	running(t, b, m2.Id, a, b)
 	conB := b.exec(t, m2)
 	after := conB.counter(t)
-	if after < before {
-		t.Fatalf("the counter on hostB: %d before the move, %d after", before, after)
+	if after < frozen {
+		t.Fatalf("the counter on hostB: %d frozen on the volume, %d after the resume", frozen, after)
 	}
 	later := conB.advances(t, after)
-	t.Logf("counter: %d on hostA before the move, %d on hostB after it, then %d", before, after, later)
+	t.Logf("counter: %d on hostA before the move, %d on the volume while paused, %d on hostB after the resume, then %d", before, frozen, after, later)
+	t.Logf("handoff: VolumeRuntime.Promote %v (%d obligations), VolumePlugin.Promote %v, MachineRuntime.Promote %v; paused %v from SUCCEEDED to RUNNING (with a 3 s hold)",
+		runtimePromote.Round(time.Millisecond), fenced, pluginPromote.Round(time.Millisecond), machinePromote.Round(time.Millisecond), resumed.Sub(succeeded).Round(time.Millisecond))
+
+	// The source retires: its machine goes, its staging is unstaged
+	// (unmapped), and core unpublishes it with holder_released, which
+	// releases its writer-handoff obligations.
+	if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m1}); err != nil {
+		t.Fatal(err)
+	}
+	release1(true)
+	if mapped := mappingsOf(t, vol); len(mapped) != 0 {
+		t.Fatalf("hostA still maps the volume after the source's Unstage: %v", mapped)
+	}
+	if n := handoffObligations(t, rt, vol, att1); n != 0 {
+		t.Fatalf("%d writer-handoff obligations of the retired source after its holder_released Unpublish", n)
+	}
+	t.Logf("the source retired: unmapped on hostA, %d writer-handoff obligations released on holder_released", fenced)
+	if later2 := conB.advances(t, later); later2 <= later {
+		t.Fatalf("the guest stopped writing after the source's release: %d, then %d", later, later2)
+	}
 
 	// Live back to hostA at epoch 3, cancelled before the hand-off: the
 	// migration stream is slowed by policing hostA's ingress to 40 Mbit/s.
@@ -549,7 +608,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m3}); err != nil {
 		t.Fatal(err)
 	}
-	release3()
+	release3(false)
 	b.wait(t, m2.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	running(t, b, m2.Id, a, b)
 	n1 := conB.counter(t)
@@ -581,4 +640,46 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	}
 	t.Logf("offline to hostA: STOPPED %s on hostB, VERIFIED %s on hostA", stopped, got[2])
 	running(t, a, m4.Id, a, b)
+}
+
+// handoffObligations counts the standing fence obligations a writer
+// handoff left for attachment att of volume vol (provider-ceph: holder
+// attachment/<att>, reason WriterHandoff).
+func handoffObligations(t *testing.T, rt *rbdruntime.Runtime, vol, att string) int {
+	t.Helper()
+	obs, _, err := rt.FenceObligations(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, o := range obs {
+		if o.Volume == vol && o.Holder == "attachment/"+att && o.Reason == "WriterHandoff" {
+			n++
+		}
+	}
+	return n
+}
+
+// mappingsOf lists this host's krbd mappings of volume vol (its RBD
+// namespace), as rbd showmapped reports them.
+func mappingsOf(t *testing.T, vol string) []string {
+	t.Helper()
+	out, err := exec.Command("rbd", "showmapped", "--format", "json").Output()
+	if err != nil {
+		t.Fatalf("rbd showmapped: %v", err)
+	}
+	var maps []struct {
+		Namespace string `json:"namespace"`
+		Device    string `json:"device"`
+	}
+	if err := json.Unmarshal(out, &maps); err != nil {
+		t.Fatalf("rbd showmapped: %v: %s", err, out)
+	}
+	var devs []string
+	for _, m := range maps {
+		if m.Namespace == vol {
+			devs = append(devs, m.Device)
+		}
+	}
+	return devs
 }

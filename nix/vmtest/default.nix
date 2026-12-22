@@ -53,10 +53,11 @@ let
     imports = [ extra ];
     virtualisation.memorySize = 2048;
     virtualisation.diskSize = 2048;
-    # Nested KVM for cloud-hypervisor; rbd for krbd; netem to slow a link.
-    boot.kernelModules = [ "kvm-amd" "kvm-intel" "rbd" "sch_netem" ];
+    # Nested KVM for cloud-hypervisor; rbd for krbd; device-mapper for
+    # provider-ceph's staging of a migration target; netem to slow a link.
+    boot.kernelModules = [ "kvm-amd" "kvm-intel" "rbd" "dm_mod" "sch_netem" ];
     environment.systemPackages = with pkgs; [
-      ceph cloud-hypervisor socat curl iproute2 dosfstools mtools util-linux jq openssl
+      ceph cloud-hypervisor socat curl iproute2 dosfstools mtools util-linux jq openssl keyutils lvm2
     ];
     environment.variables = {
       ECTOBASE_CH_FIRMWARE = pkgs.OVMF-cloud-hypervisor.firmware;

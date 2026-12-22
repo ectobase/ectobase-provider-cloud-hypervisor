@@ -84,6 +84,11 @@ type Record struct {
 	// Detaching are the VMM ids of the devices being hot-removed: the spec
 	// keeps each until the guest ejected it.
 	Detaching []string `json:"detaching,omitempty"`
+	// Attaching are the interfaces being hot-plugged: the attachment_id by
+	// the VMM id. Each is written before the device is plugged and goes once
+	// the spec has the interface: after a crash between the two, it says
+	// whose device the VMM has.
+	Attaching map[string]string `json:"attaching,omitempty"`
 	// Migration is the source's latest migration attempt.
 	Migration *Migration `json:"migration,omitempty"`
 	// Attempts are the source's other migration attempts, by attempt id:

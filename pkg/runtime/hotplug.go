@@ -142,9 +142,12 @@ func sameDisk(have, want chapi.DiskConfig) bool {
 		have.VhostUser == want.VhostUser && have.VhostSocket == want.VhostSocket
 }
 
-// sameNet reports whether the VMM's net have is the one want configures.
+// sameNet reports whether the VMM's net have is configured as want. It does
+// not say whose it is (vmstate.Record.Attaching does): two attachments may
+// have the same MAC address, and one without a MAC or an MTU leaves it to
+// the VMM.
 func sameNet(have, want chapi.NetConfig) bool {
-	return have.Mac == want.Mac && (want.Mtu == 0 || have.Mtu == want.Mtu) && have.NumQueues == want.NumQueues &&
+	return (want.Mac == "" || have.Mac == want.Mac) && (want.Mtu == 0 || have.Mtu == want.Mtu) && have.NumQueues == want.NumQueues &&
 		have.VhostUser == want.VhostUser && have.VhostSocket == want.VhostSocket
 }
 
@@ -287,11 +290,24 @@ func (s *Server) DetachVolume(ctx context.Context, req *machinev1alpha1.DetachVo
 	return &machinev1alpha1.DetachVolumeResponse{}, nil
 }
 
+// plugNet hot-plugs iface's device, once the record says whose it is
+// (vmstate.Record.Attaching).
+func (s *Server) plugNet(ctx context.Context, c *chapi.Client, rec *vmstate.Record, iface *machinev1alpha1.Interface) error {
+	if rec.Attaching == nil {
+		rec.Attaching = map[string]string{}
+	}
+	rec.Attaching[interfaceID(iface.GetName())] = iface.GetAttachmentId()
+	if err := s.store.Save(rec); err != nil {
+		return err
+	}
+	return s.addNet(ctx, c, iface)
+}
+
 // AttachInterface plugs an interface (vm.add-net, with the tap's
 // descriptors). It is idempotent; another interface of the same name is
 // CONFLICT, and one still being detached UNAVAILABLE. An interface the VMM
 // has but the record lacks (a crash between the two) is recorded when it
-// is the same.
+// is the same, of the same attachment_id.
 // While a live migration runs, an attach that is not done already is
 // FAILED_PRECONDITION (refuseWhileMigrating).
 func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.AttachInterfaceRequest) (*machinev1alpha1.AttachInterfaceResponse, error) {
@@ -342,7 +358,8 @@ func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.Attac
 		switch n := info.Net(id); {
 		case n != nil:
 			// Plugged before a crash, never recorded.
-			if !sameNet(*n, want) || (vu != nil && !linked(dir, interfaceFile(iface), vu.GetSocketPath())) {
+			att, ok := rec.Attaching[id]
+			if !ok || att != iface.GetAttachmentId() || !sameNet(*n, want) || (vu != nil && !linked(dir, interfaceFile(iface), vu.GetSocketPath())) {
 				return nil, eristatus.Conflict("machine %s already has a different interface %s", rec.Ref.ID, iface.GetName())
 			}
 		case info.Has(id):
@@ -351,7 +368,7 @@ func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.Attac
 			if err := relink(); err != nil {
 				return nil, err
 			}
-			if err := s.addNet(ctx, c, iface); err != nil {
+			if err := s.plugNet(ctx, c, rec, iface); err != nil {
 				return nil, unavailable("adding interface %s: %v", iface.GetName(), err)
 			}
 		}
@@ -360,6 +377,7 @@ func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.Attac
 	}
 	if i < 0 {
 		spec.Interfaces = append(spec.Interfaces, proto.CloneOf(iface))
+		delete(rec.Attaching, id)
 		if err := s.save(rec, spec); err != nil {
 			return nil, err
 		}

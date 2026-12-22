@@ -248,8 +248,21 @@ func TestAttachAfterACrashBeforeTheRecord(t *testing.T) {
 	if err := c.AddDisk(ctx, diskConfig(data)); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.srv.addNet(ctx, c, nic); err != nil {
+	// The provider chose no MAC: the VMM did, and it says nothing.
+	nic.Mac = ""
+	rec, err := h.srv.store.Load(r.Id)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := h.srv.plugNet(ctx, c, rec, nic); err != nil {
+		t.Fatal(err)
+	}
+	// The interface's next attachment, the same but for its id and tap: the
+	// VMM has the device of the one before.
+	next := proto.CloneOf(nic)
+	next.AttachmentId, next.Device = "nic-next", tapInterface("eth0").GetDevice()
+	if _, err := h.client.AttachInterface(ctx, &machinev1alpha1.AttachInterfaceRequest{Ref: r, Interface: next}); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("AttachInterface while the VMM has the device of another attachment: %v, want CONFLICT", err)
 	}
 	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data}); err != nil {
 		t.Fatalf("AttachVolume of a plugged, unrecorded volume: %v", err)
@@ -260,8 +273,11 @@ func TestAttachAfterACrashBeforeTheRecord(t *testing.T) {
 	m := h.wait(t, r.Id, "the recorded devices", func(m *machinev1alpha1.Machine) bool {
 		return slices.Contains(names(m.GetVolumes()), "data") && slices.Contains(names(m.GetInterfaces()), "eth0")
 	})
-	if !proto.Equal(m.GetVolumes()[0], data) {
-		t.Fatalf("volume %v, want %v", m.GetVolumes()[0], data)
+	if !proto.Equal(m.GetVolumes()[0], data) || !proto.Equal(m.GetInterfaces()[0], nic) {
+		t.Fatalf("volume %v, interface %v, want %v and %v", m.GetVolumes()[0], m.GetInterfaces()[0], data, nic)
+	}
+	if rec, err = h.srv.store.Load(r.Id); err != nil || len(rec.Attaching) != 0 {
+		t.Fatalf("the record after the attach: %+v, %v", rec, err)
 	}
 
 	ro := emptyDisk("ro", 8<<20)

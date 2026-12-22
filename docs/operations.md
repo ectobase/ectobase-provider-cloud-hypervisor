@@ -347,6 +347,9 @@ VM config names relatively:
   name, so a migration target passes its own tap's descriptors. Opening a
   tap that does not exist creates one that lives as long as the VM. With an
   `mtu`, the VMM sets the tap's MTU, which needs `CAP_NET_ADMIN`.
+- **An interface's `mac` and `mtu` are optional.** Without a `mac` the VMM
+  picks a random one for the device; GetMachine reports the interface as it
+  was given, without it.
 - **vhost-user-net** sockets are opened by the VMM, as root, through the
   link.
 - **`block_path` volumes** are what provider-ceph's krbd VolumePlugin stages:
@@ -457,7 +460,11 @@ volume cannot be detached (`FAILED_PRECONDITION`).
 **A device keeps the `attachment_id` it was attached with**, and GetMachine
 reports it. A Detach naming an `attachment_id` releases only the device of
 that attachment: a device of the name with another `attachment_id` (or
-none) is `CONFLICT`, and stays. The provider lists no operation in
+none) is `CONFLICT`, and stays. An Attach of the name with another
+`attachment_id` is `CONFLICT` too, even with the same MAC address. That
+holds after a crash in the middle of an AttachInterface: the record names
+the `attachment_id` before the VMM gets the device, so a repeated Attach
+finishes only its own. The provider lists no operation in
 `eri.ectobase.dev/safe-retry`, and ignores UpdatePower's `generation`.
 
 **During a live migration the devices are fixed.** From Migrate until the

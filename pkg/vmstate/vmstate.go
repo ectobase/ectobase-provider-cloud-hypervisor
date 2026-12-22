@@ -5,6 +5,7 @@
 // directory:
 //
 //	<root>/node.json              the epoch tracker: every subject's state
+//	<root>/promotions.json        the promoted migration targets' evidence
 //	<root>/lock                   the daemon's lock (runtime)
 //	<root>/vm/<id>/state.json     a machine's record
 //	<root>/vm/<id>/...            its VMM's working directory: sockets,
@@ -128,7 +129,30 @@ type Receive struct {
 	// Claimed: a source presented the token (the target relay recorded
 	// it), so it is spent; it is never routed again.
 	Claimed bool `json:"claimed,omitempty"`
+	// AttemptID is the migration attempt the receive is bound to
+	// (PrepareMigrationRequest.attempt_id): its relay admits a source of
+	// that attempt only, and Promote names it.
+	AttemptID string `json:"attemptID,omitempty"`
+	// State is the receive past its transfer: "" while it is prepared or
+	// receiving, then ReceivedPaused, Promoting, Promoted, or Lost.
+	State string `json:"state,omitempty"`
 }
+
+// The receive states (Receive.State), the ERI's MigrationReceiveState
+// past the transfer.
+const (
+	// ReceivedPaused: the VMM holds the received guest, paused (the target
+	// relay recorded it before the source heard so).
+	ReceivedPaused = "ReceivedPaused"
+	// Promoting: a Promote persisted its intent; the resume is issued or
+	// not yet.
+	Promoting = "Promoting"
+	// Promoted: the guest runs here; the machine is ACTIVE.
+	Promoted = "Promoted"
+	// Lost: the VMM ended before the promotion, and the received guest
+	// with it.
+	Lost = "Lost"
+)
 
 // MachineSpec decodes the record's spec.
 func (r *Record) MachineSpec() (*machinev1alpha1.MachineSpec, error) {
@@ -152,7 +176,7 @@ func (r *Record) SetMachineSpec(spec *machinev1alpha1.MachineSpec) error {
 // Store is the state directory.
 type Store struct {
 	root string
-	mu   sync.Mutex // node.json
+	mu   sync.Mutex // node.json and promotions.json
 }
 
 // Open opens (creating) the state directory at root.
@@ -354,4 +378,72 @@ func syncDir(dir string) error {
 	}
 	defer func() { _ = d.Close() }()
 	return d.Sync()
+}
+
+// Promotion is the durable evidence that a migration target reached
+// Promoted: Promote of its machine, epoch and attempt answers OK after
+// its record is gone (DeleteMachine) only with it.
+type Promotion struct {
+	MachineID string `json:"machineID"`
+	Epoch     int64  `json:"epoch"`
+	Attempt   string `json:"attempt"`
+}
+
+// promotionsFile is promotions.json: Promotion by machine id (instance).
+const promotionsFile = "promotions.json"
+
+func (s *Store) loadPromotions() (map[string]Promotion, error) {
+	data, err := os.ReadFile(filepath.Join(s.root, promotionsFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]Promotion{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	p := map[string]Promotion{}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return nil, fmt.Errorf("%s: %w", promotionsFile, err)
+	}
+	return p, nil
+}
+
+// SavePromotion records that machine id reached Promoted as p. A
+// promotion of the same Machine at an older epoch is retired by it, and
+// dropped.
+func (s *Store) SavePromotion(id string, p Promotion) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all, err := s.loadPromotions()
+	if err != nil {
+		return err
+	}
+	if all[id] == p {
+		return nil
+	}
+	for other, q := range all {
+		if q.MachineID == p.MachineID && q.Epoch < p.Epoch {
+			delete(all, other)
+		}
+	}
+	all[id] = p
+	data, err := json.MarshalIndent(all, "", "  ")
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(filepath.Join(s.root, promotionsFile), data)
+}
+
+// LoadPromotion is machine id's promotion evidence, if it has any.
+func (s *Store) LoadPromotion(id string) (Promotion, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all, err := s.loadPromotions()
+	if err != nil {
+		return Promotion{}, false, err
+	}
+	p, ok := all[id]
+	return p, ok, nil
 }

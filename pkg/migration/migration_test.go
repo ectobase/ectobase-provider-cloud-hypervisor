@@ -8,12 +8,14 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -92,11 +94,25 @@ func shortDir(t *testing.T) string {
 	return dir
 }
 
-// receiver is a unix socket standing in for the target VMM: it echoes.
-func receiver(t *testing.T) string {
+// testAttempt is the attempt the tests' targets are bound to.
+const testAttempt = "attempt-1"
+
+// fakeVMM stands in for a receiving target VMM on a unix socket: it
+// answers each request OK (a Memory request's ranges included), and sends
+// the commands it received, in order, on cmds once its connection ends.
+// answerDelay holds each answer to a completion.
+type fakeVMM struct {
+	path        string
+	cmds        chan []uint16
+	answerDelay time.Duration
+	// answered carries the error of its answer to the completion.
+	answered chan error
+}
+
+func newFakeVMM(t *testing.T) *fakeVMM {
 	t.Helper()
-	path := filepath.Join(shortDir(t), "migrate.sock")
-	ln, err := net.Listen("unix", path)
+	v := &fakeVMM{path: filepath.Join(shortDir(t), "migrate.sock"), cmds: make(chan []uint16, 8), answered: make(chan error, 8)}
+	ln, err := net.Listen("unix", v.path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,19 +123,60 @@ func receiver(t *testing.T) string {
 			if err != nil {
 				return
 			}
-			go func() { _, _ = io.Copy(c, c); _ = c.Close() }()
+			go v.serve(c)
 		}
 	}()
-	return path
+	return v
 }
 
+func (v *fakeVMM) serve(c net.Conn) {
+	defer func() { _ = c.Close() }()
+	var cmds []uint16
+	defer func() { v.cmds <- cmds }()
+	hdr := make([]byte, headerLen)
+	for {
+		if _, err := io.ReadFull(c, hdr); err != nil {
+			return
+		}
+		cmd, length := binary.LittleEndian.Uint16(hdr), binary.LittleEndian.Uint64(hdr[8:])
+		cmds = append(cmds, cmd)
+		n := length
+		if cmd == cmdMemory {
+			table := make([]byte, length)
+			if _, err := io.ReadFull(c, table); err != nil {
+				return
+			}
+			n = 0
+			for i := 0; i < len(table); i += 16 {
+				n += binary.LittleEndian.Uint64(table[i+8:])
+			}
+		}
+		if _, err := io.CopyN(io.Discard, c, int64(n)); err != nil {
+			return
+		}
+		if cmd == cmdComplete || cmd == cmdCompletePaused {
+			time.Sleep(v.answerDelay)
+			_, err := c.Write(respOK)
+			v.answered <- err
+			return
+		}
+		if _, err := c.Write(respOK); err != nil {
+			return
+		}
+	}
+}
+
+// receiver is a fakeVMM's socket.
+func receiver(t *testing.T) string { return newFakeVMM(t).path }
+
 // target is a prepared migration target: its relay serving a handoff
-// socket, registered with the router.
+// socket, registered with the router, bound to testAttempt.
 type target struct {
-	token   string
-	done    chan error
-	claimed atomic.Bool
-	cancel  context.CancelFunc
+	token          string
+	done           chan error
+	claimed        atomic.Bool
+	receivedPaused atomic.Bool
+	cancel         context.CancelFunc
 }
 
 // prepare starts a target relay for machine m whose VMM receives on
@@ -137,7 +194,14 @@ func (h *hostRelay) prepare(t *testing.T, m, socket string, expires time.Time) *
 	cfg := TargetConfig{
 		TokenHash: HashToken(tok), MachineID: m, Expires: expires, Socket: socket,
 		TLS: h.sconf, Log: h.log,
-		Claimed: func() error { tg.claimed.Store(true); return nil },
+		Claimed: func(attempt string) error {
+			if attempt != testAttempt {
+				return ErrOtherAttempt
+			}
+			tg.claimed.Store(true)
+			return nil
+		},
+		ReceivedPaused: func() error { tg.receivedPaused.Store(true); return nil },
 	}
 	go func() { tg.done <- ServeTarget(ctx, ln, cfg) }()
 	t.Cleanup(cancel)
@@ -147,11 +211,26 @@ func (h *hostRelay) prepare(t *testing.T, m, socket string, expires time.Time) *
 
 func (h *hostRelay) endpoint(tok string) string { return FormatEndpoint(h.l.Addr().String(), tok) }
 
+// roundTrip writes req on c and reads one response header.
+func roundTrip(t *testing.T, c net.Conn, req []byte) []byte {
+	t.Helper()
+	if _, err := c.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	resp := make([]byte, headerLen)
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(c, resp); err != nil {
+		t.Fatalf("the response to command %d: %v", binary.LittleEndian.Uint16(req), err)
+	}
+	return resp
+}
+
 func TestRelayCarriesTheStreamOnce(t *testing.T) {
 	h := relay(t)
-	tg := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
+	vmm := newFakeVMM(t)
+	tg := h.prepare(t, "m", vmm.path, time.Now().Add(time.Minute))
 
-	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", h.cconf)
+	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, h.cconf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,12 +238,21 @@ func TestRelayCarriesTheStreamOnce(t *testing.T) {
 		t.Fatal("the claim was not recorded before the OK")
 	}
 	payload := bytes.Repeat([]byte("migration"), 100000)
-	go func() { _, _ = c.Write(payload) }()
-	got := make([]byte, len(payload))
-	if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, payload) {
-		t.Fatalf("echo through the relay: %v", err)
+	for _, req := range [][]byte{frame(cmdStart, 0), frame(cmdConfig, uint64(len(payload)), payload), memoryFrame(payload), frame(cmdState, 2, []byte("{}"))} {
+		if resp := roundTrip(t, c, req); !bytes.Equal(resp, respOK) {
+			t.Fatalf("response %x", resp)
+		}
+	}
+	if tg.receivedPaused.Load() {
+		t.Fatal("received-paused before the completion")
+	}
+	if resp := roundTrip(t, c, frame(cmdComplete, 0)); !bytes.Equal(resp, respOK) || !tg.receivedPaused.Load() {
+		t.Fatalf("the completion's response %x, received-paused %v", resp, tg.receivedPaused.Load())
 	}
 	_ = c.Close()
+	if got := <-vmm.cmds; !slices.Equal(got, []uint16{cmdStart, cmdConfig, cmdMemory, cmdState, cmdCompletePaused}) {
+		t.Fatalf("the VMM received %v: Complete must arrive as CompletePaused", got)
+	}
 	select {
 	case err := <-tg.done:
 		if err != nil {
@@ -174,9 +262,27 @@ func TestRelayCarriesTheStreamOnce(t *testing.T) {
 		t.Fatal("ServeTarget did not end with its stream")
 	}
 
-	if _, err := Dial(t.Context(), h.endpoint(tg.token), "m", h.cconf); err == nil || !strings.Contains(err.Error(), "unknown token") {
+	if _, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, h.cconf); err == nil || !strings.Contains(err.Error(), "unknown token") {
 		t.Fatalf("second use of a token: %v", err)
 	}
+}
+
+// A source of another attempt is refused, and the token stays for the
+// attempt the receive is bound to.
+func TestRelayRefusesAnotherAttempt(t *testing.T) {
+	h := relay(t)
+	tg := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
+	if _, err := Dial(t.Context(), h.endpoint(tg.token), "m", "attempt-2", h.cconf); err == nil || !strings.Contains(err.Error(), ErrOtherAttempt.Error()) {
+		t.Fatalf("a source of another attempt: %v", err)
+	}
+	if tg.claimed.Load() {
+		t.Fatal("a source of another attempt claimed the receive")
+	}
+	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, h.cconf)
+	if err != nil {
+		t.Fatalf("the bound attempt after another: %v", err)
+	}
+	_ = c.Close()
 }
 
 // The stream runs in the target relay, not in the router: closing the
@@ -184,7 +290,7 @@ func TestRelayCarriesTheStreamOnce(t *testing.T) {
 func TestTheStreamOutlivesTheRouter(t *testing.T) {
 	h := relay(t)
 	tg := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
-	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", h.cconf)
+	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, h.cconf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,74 +298,55 @@ func TestTheStreamOutlivesTheRouter(t *testing.T) {
 	if err := h.l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 3 {
-		msg := []byte{byte('a' + i)}
-		if _, err := c.Write(msg); err != nil {
-			t.Fatal(err)
-		}
-		got := make([]byte, 1)
-		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-		if _, err := io.ReadFull(c, got); err != nil || got[0] != msg[0] {
-			t.Fatalf("the stream after the router closed: %q, %v", got, err)
+	for _, req := range [][]byte{frame(cmdStart, 0), frame(cmdConfig, 1, []byte("a")), frame(cmdConfig, 1, []byte("b"))} {
+		if resp := roundTrip(t, c, req); !bytes.Equal(resp, respOK) {
+			t.Fatalf("the stream after the router closed: %x", resp)
 		}
 	}
 }
 
 // After the source's side ends, the target VMM may still answer (its OK
-// to Complete): the relay takes the answer instead of failing the VMM's
-// write, which would make cloud-hypervisor shut the received VM down.
+// to the completion): the relay takes the answer instead of failing the
+// VMM's write, which would make cloud-hypervisor shut the received VM
+// down, and records the guest received.
 func TestTargetTakesTheVMMsAnswerAfterTheSourceEnded(t *testing.T) {
 	h := relay(t)
-	path := filepath.Join(shortDir(t), "migrate.sock")
-	ln, err := net.Listen("unix", path)
+	vmm := newFakeVMM(t)
+	vmm.answerDelay = 300 * time.Millisecond // the source is gone by then
+	tg := h.prepare(t, "m", vmm.path, time.Now().Add(time.Minute))
+	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, h.cconf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = ln.Close() }()
-	answered := make(chan error, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			answered <- err
-			return
-		}
-		defer func() { _ = c.Close() }()
-		if _, err := io.ReadFull(c, make([]byte, 4)); err != nil {
-			answered <- err
-			return
-		}
-		time.Sleep(300 * time.Millisecond) // the source is gone by now
-		_, err = c.Write([]byte("OK.."))
-		answered <- err
-	}()
-	tg := h.prepare(t, "m", path, time.Now().Add(time.Minute))
-	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", h.cconf)
-	if err != nil {
-		t.Fatal(err)
+	for _, req := range [][]byte{frame(cmdStart, 0), frame(cmdState, 1, []byte("s"))} {
+		roundTrip(t, c, req)
 	}
-	if _, err := c.Write([]byte("DONE")); err != nil {
+	if _, err := c.Write(frame(cmdComplete, 0)); err != nil {
 		t.Fatal(err)
 	}
 	_ = c.Close()
 	select {
-	case err := <-answered:
+	case err := <-vmm.answered:
 		if err != nil {
 			t.Fatalf("the VMM's answer after the source ended: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the VMM never answered")
 	}
+	if err := <-tg.done; err != nil || !tg.receivedPaused.Load() {
+		t.Fatalf("ServeTarget: %v, received-paused %v", err, tg.receivedPaused.Load())
+	}
 }
 
 func TestRelayRefuses(t *testing.T) {
 	h := relay(t)
 	expired := h.prepare(t, "m", receiver(t), time.Now().Add(-time.Second))
-	if _, err := Dial(t.Context(), h.endpoint(expired.token), "m", h.cconf); err == nil || !strings.Contains(err.Error(), "expired") {
+	if _, err := Dial(t.Context(), h.endpoint(expired.token), "m", testAttempt, h.cconf); err == nil || !strings.Contains(err.Error(), "expired") {
 		t.Fatalf("expired token: %v", err)
 	}
 	withdrawn := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
 	h.l.Unregister(HashToken(withdrawn.token))
-	if _, err := Dial(t.Context(), h.endpoint(withdrawn.token), "m", h.cconf); err == nil {
+	if _, err := Dial(t.Context(), h.endpoint(withdrawn.token), "m", testAttempt, h.cconf); err == nil {
 		t.Fatal("a withdrawn token was admitted")
 	}
 
@@ -271,11 +358,11 @@ func TestRelayRefuses(t *testing.T) {
 	}
 	oconf.RootCAs = h.cconf.RootCAs // trusts the target, is not trusted by it
 	tg := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
-	if _, err := Dial(t.Context(), h.endpoint(tg.token), "m", oconf); err == nil {
+	if _, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, oconf); err == nil {
 		t.Fatal("a client of another CA was admitted")
 	}
 	// ...and did not burn the token.
-	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", h.cconf)
+	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, h.cconf)
 	if err != nil {
 		t.Fatalf("the token after a refused client: %v", err)
 	}
@@ -283,7 +370,7 @@ func TestRelayRefuses(t *testing.T) {
 
 	// A client without a certificate is refused too.
 	tg2 := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
-	if _, err := Dial(t.Context(), h.endpoint(tg2.token), "m", &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: h.cconf.RootCAs}); err == nil {
+	if _, err := Dial(t.Context(), h.endpoint(tg2.token), "m", testAttempt, &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: h.cconf.RootCAs}); err == nil {
 		t.Fatal("a client without a certificate was admitted")
 	}
 
@@ -291,10 +378,10 @@ func TestRelayRefuses(t *testing.T) {
 	// and the right one still works.
 	tg3 := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
 	forged, _ := NewToken()
-	if _, err := dialRouted(t.Context(), h.l.Addr().String(), HashToken(tg3.token), forged, "m", h.cconf); err == nil || !strings.Contains(err.Error(), "unknown token") {
+	if _, err := dialRouted(t.Context(), h.l.Addr().String(), HashToken(tg3.token), forged, "m", testAttempt, h.cconf); err == nil || !strings.Contains(err.Error(), "unknown token") {
 		t.Fatalf("a forged token: %v", err)
 	}
-	c, err = Dial(t.Context(), h.endpoint(tg3.token), "m", h.cconf)
+	c, err = Dial(t.Context(), h.endpoint(tg3.token), "m", testAttempt, h.cconf)
 	if err != nil {
 		t.Fatalf("the token after a forged one: %v", err)
 	}
@@ -398,7 +485,7 @@ func TestDialSendsTheTokenOnlyToTheTarget(t *testing.T) {
 			}
 			addr, seen := spy(t, host)
 			tok, _ := NewToken()
-			_, err := Dial(t.Context(), FormatEndpoint(addr, tok), "m", conf)
+			_, err := Dial(t.Context(), FormatEndpoint(addr, tok), "m", testAttempt, conf)
 			if err == nil {
 				t.Fatal("Dial succeeded")
 			}
@@ -418,10 +505,10 @@ func TestRelayRefusesTLS12(t *testing.T) {
 	tg := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
 	old := h.cconf.Clone()
 	old.MinVersion, old.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
-	if _, err := Dial(t.Context(), h.endpoint(tg.token), "m", old); err == nil {
+	if _, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, old); err == nil {
 		t.Fatal("a TLS 1.2 client was admitted")
 	}
-	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", h.cconf)
+	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, h.cconf)
 	if err != nil {
 		t.Fatalf("a refused TLS 1.2 client burned the token: %v", err)
 	}
@@ -502,7 +589,7 @@ func TestConcurrentDialsOfOneToken(t *testing.T) {
 	var ok atomic.Int32
 	for range n {
 		wg.Go(func() {
-			c, err := Dial(t.Context(), h.endpoint(tg.token), "m", h.cconf)
+			c, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, h.cconf)
 			if err != nil {
 				return
 			}
@@ -546,7 +633,7 @@ func TestHandshakesAreBounded(t *testing.T) {
 	tg := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		c, err := Dial(t.Context(), h.endpoint(tg.token), "m", h.cconf)
+		c, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, h.cconf)
 		if err == nil {
 			_ = c.Close()
 			break
@@ -561,7 +648,7 @@ func TestHandshakesAreBounded(t *testing.T) {
 func TestMachineMismatchIsRefused(t *testing.T) {
 	h := relay(t)
 	tg := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
-	if _, err := Dial(t.Context(), h.endpoint(tg.token), "n", h.cconf); err == nil || !strings.Contains(err.Error(), "machine") {
+	if _, err := Dial(t.Context(), h.endpoint(tg.token), "n", testAttempt, h.cconf); err == nil || !strings.Contains(err.Error(), "machine") {
 		t.Fatalf("Dial for another machine: %v", err)
 	}
 	// The token is burned: the target relay ends.
@@ -573,10 +660,10 @@ func TestMachineMismatchIsRefused(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("ServeTarget goes on after a burned token")
 	}
-	if _, err := Dial(t.Context(), h.endpoint(tg.token), "m", h.cconf); err == nil {
+	if _, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, h.cconf); err == nil {
 		t.Fatal("a burned token was admitted")
 	}
-	if _, err := Dial(t.Context(), h.endpoint("x"), "", h.cconf); err == nil {
+	if _, err := Dial(t.Context(), h.endpoint("x"), "", testAttempt, h.cconf); err == nil {
 		t.Fatal("Dial without a machine succeeded")
 	}
 }
@@ -640,7 +727,7 @@ func TestRefusedHandshakesLogAtDebug(t *testing.T) {
 	h := relayLog(t, slog.New(countHandler{&mu, &n}))
 	for range 5 {
 		tok, _ := NewToken()
-		_, _ = Dial(t.Context(), h.endpoint(tok), "m", h.cconf)
+		_, _ = Dial(t.Context(), h.endpoint(tok), "m", testAttempt, h.cconf)
 	}
 	raw, err := net.Dial("tcp", h.l.Addr().String())
 	if err != nil {
@@ -652,7 +739,7 @@ func TestRefusedHandshakesLogAtDebug(t *testing.T) {
 	// Refusals inside the target relay too: a forged token.
 	tg := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
 	forged, _ := NewToken()
-	_, _ = dialRouted(t.Context(), h.l.Addr().String(), HashToken(tg.token), forged, "m", h.cconf)
+	_, _ = dialRouted(t.Context(), h.l.Addr().String(), HashToken(tg.token), forged, "m", testAttempt, h.cconf)
 	mu.Lock()
 	defer mu.Unlock()
 	if n != 0 {

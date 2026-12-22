@@ -416,3 +416,224 @@ func TestRelaySourceFailureDuringTheCommit(t *testing.T) {
 		t.Fatal("the VMM's connection ended after Complete was recorded")
 	}
 }
+
+// targetPair runs RelayTarget between two pipes: the test plays the
+// source on src and the target VMM on vmm. received records
+// ReceivedPaused; gate, when set, holds it until closed; failWith fails it.
+type targetMarkers struct {
+	received atomic.Bool
+	gate     chan struct{}
+	failWith error
+}
+
+func targetPair(t *testing.T, m *targetMarkers) (src, vmm net.Conn, done <-chan TargetResult) {
+	t.Helper()
+	srcSide, relaySrc := net.Pipe()
+	relayVMM, vmmSide := net.Pipe()
+	ch := make(chan TargetResult, 1)
+	go func() {
+		ch <- RelayTarget(relaySrc, relayVMM, TargetMarkers{ReceivedPaused: func() error {
+			if m.gate != nil {
+				<-m.gate
+			}
+			if m.failWith != nil {
+				return m.failWith
+			}
+			m.received.Store(true)
+			return nil
+		}})
+	}()
+	t.Cleanup(func() {
+		_ = srcSide.Close()
+		_ = vmmSide.Close()
+		_ = relaySrc.Close()
+		_ = relayVMM.Close()
+	})
+	return srcSide, vmmSide, ch
+}
+
+func targetResult(t *testing.T, done <-chan TargetResult) TargetResult {
+	t.Helper()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(5 * time.Second):
+		t.Fatal("RelayTarget did not return")
+		return TargetResult{}
+	}
+}
+
+// startFrame is Start with protocol version v in its command headers.
+func startFrame(v uint16) []byte {
+	b := frame(cmdStart, 0)
+	binary.LittleEndian.PutUint16(b[2:], v)
+	return b
+}
+
+// withHeaders is req with its command headers' byte i set.
+func withHeaders(req []byte, i int) []byte {
+	b := bytes.Clone(req)
+	b[2+i] = 0xff
+	return b
+}
+
+func TestRelayTargetRewritesCompleteToCompletePaused(t *testing.T) {
+	for _, complete := range []uint16{cmdComplete, cmdCompletePaused} {
+		m := &targetMarkers{gate: make(chan struct{})}
+		src, vmm, done := targetPair(t, m)
+		precopy(t, src, vmm)
+		go func() { _, _ = src.Write(frame(complete, 0)) }()
+		got := make([]byte, headerLen)
+		if _, err := io.ReadFull(vmm, got); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, frame(cmdCompletePaused, 0)) {
+			t.Fatalf("command %d reached the VMM as %x, want CompletePaused", complete, got)
+		}
+		go func() { _, _ = vmm.Write(respOK) }()
+		// The OK reaches the source only once ReceivedPaused is recorded.
+		if !stillOpen(src, 300*time.Millisecond) {
+			t.Fatal("the source heard the OK before received-paused was recorded")
+		}
+		close(m.gate)
+		ans := make([]byte, headerLen)
+		if _, err := io.ReadFull(src, ans); err != nil || !bytes.Equal(ans, respOK) || !m.received.Load() {
+			t.Fatalf("the source got %x, %v; received-paused %v", ans, err, m.received.Load())
+		}
+		_ = vmm.Close() // the VMM is done
+		if r := targetResult(t, done); !r.Completed || !r.ReceivedPaused || r.Err != nil {
+			t.Fatalf("result %+v", r)
+		}
+	}
+}
+
+// Spec #63: anything the relay cannot validate aborts the receive before a
+// completion reaches the VMM; nothing is recorded, and the source hears no
+// OK (its relay, past its own Complete, is stranded: the source stays
+// frozen).
+func TestRelayTargetFailsClosed(t *testing.T) {
+	for name, tt := range map[string]struct {
+		// pre are the requests the VMM receives and answers first.
+		pre [][]byte
+		req []byte
+		// partial: the request's start may reach the VMM before the relay
+		// finds the error (never a completion).
+		partial bool
+	}{
+		"an unknown completion command":       {pre: precopyReqs(), req: frame(6, 0)},
+		"Complete with a payload":             {pre: precopyReqs(), req: frame(cmdComplete, 1, []byte("x"))},
+		"Complete with command headers":       {pre: precopyReqs(), req: withHeaders(frame(cmdComplete, 0), 3)},
+		"CompletePaused with a payload":       {pre: precopyReqs(), req: frame(cmdCompletePaused, 2, []byte("xy"))},
+		"Complete before State":               {pre: [][]byte{frame(cmdStart, 0)}, req: frame(cmdComplete, 0)},
+		"Complete before Start":               {req: frame(cmdComplete, 0)},
+		"another protocol version":            {req: startFrame(1)},
+		"Start with trailing command headers": {req: withHeaders(frame(cmdStart, 0), 4)},
+		"a second Start":                      {pre: [][]byte{frame(cmdStart, 0)}, req: frame(cmdStart, 0)},
+		"Config with command headers":         {pre: [][]byte{frame(cmdStart, 0)}, req: withHeaders(frame(cmdConfig, 1, []byte("c")), 0)},
+		"MemoryFd":                            {pre: [][]byte{frame(cmdStart, 0)}, req: frame(cmdMemoryFd, 4, []byte("slot"))},
+		"PageFault":                           {pre: [][]byte{frame(cmdStart, 0)}, req: frame(cmdPageFault, 16, make([]byte, 16))},
+		"Invalid":                             {pre: [][]byte{frame(cmdStart, 0)}, req: frame(0, 0)},
+		"a ragged table":                      {pre: [][]byte{frame(cmdStart, 0)}, req: frame(cmdMemory, 15, make([]byte, 15))},
+		"a huge memory run":                   {pre: [][]byte{frame(cmdStart, 0)}, req: frame(cmdMemory, 16, binary.LittleEndian.AppendUint64(make([]byte, 8), 1<<62)), partial: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &targetMarkers{}
+			src, vmm, done := targetPair(t, m)
+			for _, req := range tt.pre {
+				exchange(t, src, vmm, req, respOK)
+			}
+			go func() { _, _ = src.Write(tt.req) }()
+			got, _ := io.ReadAll(vmm)
+			if (len(got) != 0 && !tt.partial) || len(got) >= len(tt.req) {
+				t.Fatalf("the VMM got %x", got)
+			}
+			for i := 0; i+2 <= len(got); i += headerLen {
+				if c := binary.LittleEndian.Uint16(got[i:]); c == cmdComplete || c == cmdCompletePaused {
+					t.Fatalf("a completion reached the VMM: %x", got)
+				}
+			}
+			r := targetResult(t, done)
+			if r.Completed || r.ReceivedPaused || r.Err == nil || m.received.Load() {
+				t.Fatalf("result %+v, received-paused %v", r, m.received.Load())
+			}
+			if _, err := src.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("the source's connection: %v, want its end", err)
+			}
+		})
+	}
+}
+
+// precopyReqs are precopy's requests.
+func precopyReqs() [][]byte {
+	return [][]byte{
+		frame(cmdStart, 0), frame(cmdConfig, 5, []byte("conf!")),
+		memoryFrame(bytes.Repeat([]byte("a"), 70000), []byte("bc")), frame(cmdState, 3, []byte("sta")),
+	}
+}
+
+func TestRelayTargetKeepsTheOKWhenTheRecordFails(t *testing.T) {
+	m := &targetMarkers{failWith: errors.New("disk full")}
+	src, vmm, done := targetPair(t, m)
+	precopy(t, src, vmm)
+	go func() { _, _ = src.Write(frame(cmdComplete, 0)) }()
+	if _, err := io.ReadFull(vmm, make([]byte, headerLen)); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = vmm.Write(respOK) }()
+	if n, err := io.ReadAll(src); len(n) != 0 {
+		t.Fatalf("the source got %x, %v: an OK without received-paused", n, err)
+	}
+	if r := targetResult(t, done); !r.Completed || r.ReceivedPaused || r.Err == nil {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+func TestRelayTargetPassesARefusedCompletionOn(t *testing.T) {
+	m := &targetMarkers{}
+	src, vmm, done := targetPair(t, m)
+	precopy(t, src, vmm)
+	go func() { _, _ = src.Write(frame(cmdComplete, 0)) }()
+	if _, err := io.ReadFull(vmm, make([]byte, headerLen)); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = vmm.Write(respErr); _ = vmm.Close() }()
+	ans := make([]byte, headerLen)
+	if _, err := io.ReadFull(src, ans); err != nil || !bytes.Equal(ans, respErr) {
+		t.Fatalf("the source got %x, %v", ans, err)
+	}
+	if r := targetResult(t, done); !r.Completed || r.ReceivedPaused || r.Err == nil || m.received.Load() {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+// A source that sends its completion before State's answer arrived: the
+// relay matches each answer to its request, so State's OK is not taken for
+// the completion's.
+func TestRelayTargetMatchesAnswersToRequests(t *testing.T) {
+	m := &targetMarkers{}
+	src, vmm, done := targetPair(t, m)
+	exchange(t, src, vmm, frame(cmdStart, 0), respOK)
+	go func() {
+		_, _ = src.Write(frame(cmdState, 1, []byte("s")))
+		_, _ = src.Write(frame(cmdComplete, 0))
+	}()
+	got := make([]byte, 2*headerLen+1)
+	if _, err := io.ReadFull(vmm, got); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = vmm.Write(respOK) }() // State's
+	if _, err := io.ReadFull(src, make([]byte, headerLen)); err != nil {
+		t.Fatal(err)
+	}
+	if m.received.Load() {
+		t.Fatal("State's OK was taken for the completion's")
+	}
+	go func() { _, _ = vmm.Write(respOK) }() // the completion's
+	if _, err := io.ReadFull(src, make([]byte, headerLen)); err != nil || !m.received.Load() {
+		t.Fatalf("the completion's OK: %v, received-paused %v", err, m.received.Load())
+	}
+	_ = vmm.Close()
+	if r := targetResult(t, done); !r.ReceivedPaused || r.Err != nil {
+		t.Fatalf("result %+v", r)
+	}
+}

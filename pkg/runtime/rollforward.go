@@ -16,8 +16,8 @@ import (
 
 // RollForward is the operator's resolution of a source migration stuck
 // after Complete (complete-forwarded without complete-acked) whose target
-// received the guest: the operator checked that the target's event monitor
-// has migration-receive-finished. It records complete-acked in the
+// received the guest (paused): the operator checked that the target's event
+// monitor has migration-receive-finished. It records complete-acked in the
 // source's VM directory under stateDir, as the relay would have on the
 // target's OK, and the daemon (running or started later) then reports the
 // migration SUCCEEDED. The source VMM stays frozen until DeleteMachine
@@ -25,7 +25,8 @@ import (
 // is; one whose Complete was never forwarded is refused: it ends by itself.
 //
 // Never roll forward without migration-receive-finished on the target: a
-// target that did not receive the guest leaves no copy that runs it.
+// target that did not receive the guest holds no copy that a Promote could
+// resume.
 func RollForward(stateDir, id string) error {
 	if !vmstate.ValidID(id) {
 		return fmt.Errorf("%q is not a machine id", id)

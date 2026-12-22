@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -44,6 +45,15 @@ const (
 	DeliveredFile = "complete-delivered"
 	// ClaimedFile is recorded when a target relay admitted its source.
 	ClaimedFile = "relay-claimed"
+	// AttemptFile is the attempt a target's receive is bound to
+	// (BindAttempt): its relay admits a source of that attempt only.
+	AttemptFile = "receive-attempt"
+	// ReceivedPausedFile is recorded by a target relay once its VMM holds
+	// the received guest, paused, and before the source hears so. It holds
+	// the attempt.
+	ReceivedPausedFile = "received-paused"
+	// receiveLockFile serializes BindAttempt with a relay's claim.
+	receiveLockFile = "receive.lock"
 	// StatusFile is the relay's last word (RelayStatus).
 	StatusFile = "relay-status"
 )
@@ -67,6 +77,9 @@ type RelayConfig struct {
 	Socket string `json:"socket"`
 	// Endpoint is the source's target endpoint, token and all.
 	Endpoint string `json:"endpoint,omitempty"`
+	// Attempt is the migration attempt a source relay presents to the
+	// target. A target relay reads its bound attempt from AttemptFile.
+	Attempt string `json:"attempt,omitempty"`
 	// AcceptTimeout bounds the source's wait for its VMM.
 	AcceptTimeout time.Duration `json:"acceptTimeout,omitempty"`
 	// TokenHash and Expires are the target's token.
@@ -216,7 +229,8 @@ func runTarget(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logge
 	return ServeTarget(ctx, ln, TargetConfig{
 		TokenHash: cfg.TokenHash, MachineID: cfg.MachineID, Epoch: cfg.Epoch, Expires: cfg.Expires,
 		Socket: filepath.Join(dir, cfg.Socket), TLS: conf, Log: log,
-		Claimed: func() error { return mark(dir, ClaimedFile) },
+		Claimed:        func(attempt string) error { return claimAttempt(dir, attempt) },
+		ReceivedPaused: func() error { return markReceivedPaused(dir) },
 	})
 }
 
@@ -323,7 +337,7 @@ func runSource(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logge
 	if err != nil {
 		return fmt.Errorf("migration relay: the VMM did not connect: %w", err)
 	}
-	remote, err := Dial(ctx, cfg.Endpoint, cfg.MachineID, conf)
+	remote, err := Dial(ctx, cfg.Endpoint, cfg.MachineID, cfg.Attempt, conf)
 	if err != nil {
 		_ = vmm.Close()
 		return err
@@ -439,4 +453,89 @@ func (c *dropAfterComplete) Read(b []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	return n, err
+}
+
+// ErrClaimed refuses BindAttempt of a receive a source claimed already.
+var ErrClaimed = errors.New("migration relay: a source claimed the receive")
+
+// withReceiveLock runs fn holding dir's receive lock, which serializes
+// BindAttempt with a target relay's claim.
+func withReceiveLock(dir string, fn func() error) error {
+	f, err := os.OpenFile(filepath.Join(dir, receiveLockFile), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }() // and the lock with it
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	return fn()
+}
+
+// BindAttempt binds the receive in dir to attempt: its target relay admits
+// a source of that attempt only. A receive a source claimed keeps its
+// attempt: ErrClaimed.
+func BindAttempt(dir, attempt string) error {
+	return withReceiveLock(dir, func() error {
+		switch _, err := os.Stat(filepath.Join(dir, ClaimedFile)); {
+		case err == nil:
+			return ErrClaimed
+		case !errors.Is(err, os.ErrNotExist):
+			return err
+		}
+		return vmstate.WriteFileAtomic(filepath.Join(dir, AttemptFile), []byte(attempt+"\n"))
+	})
+}
+
+// ReadAttempt is the attempt the receive in dir is bound to.
+func ReadAttempt(dir string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(dir, AttemptFile))
+	if err != nil {
+		return "", err
+	}
+	a := strings.TrimSpace(string(data))
+	if a == "" {
+		return "", fmt.Errorf("%s is empty", AttemptFile)
+	}
+	return a, nil
+}
+
+// claimAttempt admits a source of attempt to the receive in dir: the
+// attempt must be the bound one (ErrOtherAttempt otherwise), and the claim
+// is recorded under the receive lock, so a BindAttempt never rebinds a
+// claimed receive.
+func claimAttempt(dir, attempt string) error {
+	return withReceiveLock(dir, func() error {
+		bound, err := ReadAttempt(dir)
+		if err != nil {
+			return err
+		}
+		if bound != attempt {
+			return ErrOtherAttempt
+		}
+		return mark(dir, ClaimedFile)
+	})
+}
+
+// markReceivedPaused records ReceivedPausedFile in dir, with the bound
+// attempt.
+func markReceivedPaused(dir string) error {
+	attempt, err := ReadAttempt(dir)
+	if err != nil {
+		return err
+	}
+	return vmstate.WriteFileAtomic(filepath.Join(dir, ReceivedPausedFile), []byte(attempt+"\n"))
+}
+
+// ReadReceivedPaused reports whether the target relay in dir recorded its
+// VMM holding the received guest, paused, and for which attempt.
+func ReadReceivedPaused(dir string) (attempt string, ok bool, err error) {
+	data, err := os.ReadFile(filepath.Join(dir, ReceivedPausedFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return strings.TrimSpace(string(data)), true, nil
 }

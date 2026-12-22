@@ -127,16 +127,49 @@ func startSlowly(t *testing.T, memory int64) (*pair, string) {
 	return p, endpoint
 }
 
-// settledAtTarget checks a migration that handed the guest over: the
-// source's VM is gone, the target's runs, and its guest answers.
-func (p *pair) settledAtTarget(t *testing.T) {
+// receivedAtTarget checks a target that received the guest: PAUSED,
+// RECEIVED_PAUSED of p's attempt, its guest not running; and that the
+// guest runs nowhere else.
+func (p *pair) receivedAtTarget(t *testing.T) {
 	t.Helper()
+	p.dst.wait(t, p.dref.Id, "the target PAUSED", func(m *machinev1alpha1.Machine) bool {
+		return m.GetState() == machinev1alpha1.MachineState_MACHINE_STATE_PAUSED &&
+			m.GetReceive().GetState() == machinev1alpha1.MigrationReceiveState_MIGRATION_RECEIVE_STATE_RECEIVED_PAUSED && m.GetReceive().GetAttemptId() == p.attempt
+	})
+	if n := p.guests(); n != 0 {
+		t.Fatalf("%d guests run before the Promote, want none", n)
+	}
+}
+
+// promote promotes p's target, and checks that its guest runs and
+// answers, and runs nowhere else. It returns the console session it
+// opened on the guest (one at a time).
+func (p *pair) promote(t *testing.T) *session {
+	t.Helper()
+	resp, err := p.dst.client.Promote(t.Context(), p.promoteReq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetMachine().GetMode() != active {
+		t.Fatalf("promoted mode %v", resp.GetMachine().GetMode())
+	}
 	p.dst.wait(t, p.dref.Id, "the target RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-	p.src.wait(t, p.sref.Id, "the source TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
-	guestHas(t, p.dst.exec(t, p.dref), "echo alive", "alive")
+	con := p.dst.exec(t, p.dref)
+	guestHas(t, con, "echo alive", "alive")
 	if n := p.guests(); n != 1 {
 		t.Fatalf("%d guests run, want 1", n)
 	}
+	return con
+}
+
+// settledAtTarget checks a migration that handed the guest over: the
+// source's VM is gone, the target holds the guest paused until its
+// Promote, and then runs it.
+func (p *pair) settledAtTarget(t *testing.T) {
+	t.Helper()
+	p.src.wait(t, p.sref.Id, "the source TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
+	p.receivedAtTarget(t)
+	p.promote(t)
 }
 
 func TestSIGKILLOfTheSourceVMMDuringTheSend(t *testing.T) {
@@ -215,7 +248,7 @@ func TestRestartOfTheTargetDuringAReceive(t *testing.T) {
 		t.Fatalf("migration %v, want SUCCEEDED", st)
 	}
 	p.settledAtTarget(t)
-	if _, err := p.dst.client.Promote(t.Context(), &machinev1alpha1.PromoteRequest{Ref: p.dref}); err != nil {
+	if _, err := p.dst.client.Promote(t.Context(), p.promoteReq()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -227,7 +260,7 @@ func TestPrepareAndPromoteDuringAReceive(t *testing.T) {
 		t.Fatalf("PrepareMigration during the receive: %q, want %q", again, endpoint)
 	}
 	// Nothing was received yet: no Promote.
-	_, err := p.dst.client.Promote(t.Context(), &machinev1alpha1.PromoteRequest{Ref: p.dref})
+	_, err := p.dst.client.Promote(t.Context(), p.promoteReq())
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("Promote during the receive: %v, want FAILED_PRECONDITION", err)
 	}
@@ -235,12 +268,17 @@ func TestPrepareAndPromoteDuringAReceive(t *testing.T) {
 	if st.GetPhase() != phSucceeded {
 		t.Fatalf("migration %v, want SUCCEEDED", st)
 	}
-	p.settledAtTarget(t)
+	p.receivedAtTarget(t)
 	if again := p.prepare(t); again != endpoint {
 		t.Fatalf("PrepareMigration after the receive: %q, want %q", again, endpoint)
 	}
+	// The target holds this attempt's guest: another is CONFLICT.
+	if _, err := p.dst.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: p.dref, AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("PrepareMigration of another attempt after the receive: %v, want CONFLICT", err)
+	}
+	p.receivedAtTarget(t)
 	for i := range 2 {
-		resp, err := p.dst.client.Promote(t.Context(), &machinev1alpha1.PromoteRequest{Ref: p.dref})
+		resp, err := p.dst.client.Promote(t.Context(), p.promoteReq())
 		if err != nil || resp.GetMachine().GetMode() != active || resp.GetMachine().GetState() != machinev1alpha1.MachineState_MACHINE_STATE_RUNNING {
 			t.Fatalf("Promote #%d: %v, %v", i+1, resp, err)
 		}
@@ -252,14 +290,25 @@ func TestPromoteOfATargetNotReceived(t *testing.T) {
 	ctx := t.Context()
 	r := ref(unique("m"), unique("machine"), 2)
 	h.create(t, r, target, spec("", guestVolume(t)))
-	if _, err := h.client.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: r}); status.Code(err) != codes.FailedPrecondition {
+	attempt := unique("attempt")
+	promote := &machinev1alpha1.PromoteRequest{Ref: r, AttemptId: attempt}
+	if _, err := h.client.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: r}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Promote without an attempt: %v, want INVALID_ARGUMENT", err)
+	}
+	if _, err := h.client.Promote(ctx, promote); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("Promote of an unprepared target: %v, want FAILED_PRECONDITION", err)
 	}
-	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r}); err != nil {
+	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("PrepareMigration without an attempt: %v, want INVALID_ARGUMENT", err)
+	}
+	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r, AttemptId: attempt}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.client.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: r}); status.Code(err) != codes.FailedPrecondition {
+	if _, err := h.client.Promote(ctx, promote); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("Promote of a waiting target: %v, want FAILED_PRECONDITION", err)
+	}
+	if _, err := h.client.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: r, AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("Promote naming another attempt: %v, want CONFLICT", err)
 	}
 	// Deleted (a rollback releases the target): never promoted after.
 	if _, err := h.client.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: r}); err != nil {
@@ -270,8 +319,8 @@ func TestPromoteOfATargetNotReceived(t *testing.T) {
 			t.Fatalf("unit %s is %v after Delete", unit, st.State)
 		}
 	}
-	if _, err := h.client.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: r}); eristatus.Reason(err) != eristatus.ReasonModeConflict {
-		t.Fatalf("Promote after Delete: %v, want MODE_CONFLICT", err)
+	if _, err := h.client.Promote(ctx, promote); eristatus.Reason(err) != eristatus.ReasonExecutionStateLost {
+		t.Fatalf("Promote after Delete: %v, want EXECUTION_STATE_LOST", err)
 	}
 	if _, err := h.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: r.Id}); status.Code(err) != codes.NotFound {
 		t.Fatalf("GetMachine after Promote after Delete: %v", err)
@@ -279,9 +328,10 @@ func TestPromoteOfATargetNotReceived(t *testing.T) {
 }
 
 // TestTheCompleteWindow cuts the stream right after the source relay
-// forwarded Complete: the target resumes the guest, its OK never comes
-// back. The source must stay paused, and the migration RUNNING for the
-// operator; the guest never runs twice.
+// forwarded Complete: the target receives the guest paused, its OK never
+// comes back. The source must stay paused, and the migration RUNNING for
+// the operator; the guest runs nowhere until the target's Promote, and
+// never twice.
 func TestTheCompleteWindow(t *testing.T) {
 	p := newPair(t, counterSpec(t, 256<<20))
 	p.src.srv.relayTest.DropAfterComplete = true
@@ -292,9 +342,7 @@ func TestTheCompleteWindow(t *testing.T) {
 		return strings.Contains(m.GetMigration().GetMessage(), "compute.ectobase.dev/recover")
 	})
 	t.Logf("the source: %v %q", m.GetMigration().GetPhase(), m.GetMigration().GetMessage())
-	p.dst.wait(t, p.dref.Id, "the target RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-	dcon := p.dst.exec(t, p.dref)
-	guestHas(t, dcon, "echo alive", "alive")
+	p.receivedAtTarget(t)
 	if !p.src.marker(p.sref.Id, migration.ForwardedFile) || p.src.marker(p.sref.Id, migration.AckedFile) {
 		t.Fatal("the markers of an unanswered Complete")
 	}
@@ -318,8 +366,8 @@ func TestTheCompleteWindow(t *testing.T) {
 	if p.src.guestRuns(p.sref.Id) {
 		t.Fatal("the source's guest runs again after a cancel")
 	}
-	if n := p.guests(); n != 1 {
-		t.Fatalf("%d guests run, want 1", n)
+	if n := p.guests(); n != 0 {
+		t.Fatalf("%d guests run, want none", n)
 	}
 	// The operator's resolution: the source goes; its relay goes after
 	// its VMM.
@@ -331,7 +379,8 @@ func TestTheCompleteWindow(t *testing.T) {
 			t.Fatalf("unit %s is %v after Delete", unit, st.State)
 		}
 	}
-	guestHas(t, dcon, "echo still-alive", "still-alive")
+	// Central rolls forward: the target is promoted, and runs the guest.
+	p.promote(t)
 }
 
 func TestDeleteOfAMachineWhoseRecordDoesNotLoad(t *testing.T) {
@@ -448,7 +497,7 @@ func TestAStrandedRelayThatDies(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	p.dst.wait(t, p.dref.Id, "the target RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	p.receivedAtTarget(t)
 	if st, _ := p.src.cfg.Launcher.Status(t.Context(), p.sref.Id); !st.Frozen {
 		t.Fatalf("the stranded source VMM is not frozen: %+v", st)
 	}
@@ -492,14 +541,54 @@ func TestAStrandedRelayThatDies(t *testing.T) {
 	if mig.GetPhase() != phRunning || !strings.Contains(mig.GetMessage(), "frozen") || !strings.Contains(mig.GetMessage(), "compute.ectobase.dev/recover") {
 		t.Fatalf("migration %v", mig)
 	}
-	if p.src.guestRuns(p.sref.Id) || p.guests() != 1 {
-		t.Fatalf("the source's guest runs: %d guests", p.guests())
+	if p.src.guestRuns(p.sref.Id) || p.guests() != 0 {
+		t.Fatalf("a guest runs before the Promote: %d guests", p.guests())
 	}
-	// The source goes (the operator's resolution); the target runs on.
+	// The source goes (the operator's resolution); the target, promoted,
+	// runs the guest.
 	if _, err := p.src.client.DeleteMachine(t.Context(), &machinev1alpha1.DeleteMachineRequest{Ref: p.sref}); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := p.src.cfg.Launcher.Status(t.Context(), p.sref.Id); st.State != launcher.Unknown {
 		t.Fatalf("the frozen VMM's unit after Delete: %+v", st)
+	}
+	p.promote(t)
+}
+
+// TestARestartReconcilesTheReceivedTarget: a restart of the target's
+// daemon observes only: a received guest stays paused, and nothing but
+// Promote resumes it; a received guest whose VMM ended while no daemon ran
+// is recorded LOST, and its Promote is EXECUTION_STATE_LOST, never OK.
+func TestARestartReconcilesTheReceivedTarget(t *testing.T) {
+	p := newPair(t, spec("", guestVolume(t)))
+	p.migrate(t, p.prepare(t))
+	if st := p.outcome(t); st.GetPhase() != phSucceeded {
+		t.Fatalf("migration %v, want SUCCEEDED", st)
+	}
+	p.receivedAtTarget(t)
+	p.dst.restart(t)
+	p.receivedAtTarget(t)
+
+	// The VMM dies while no daemon runs.
+	p.dst.grpc.Stop()
+	p.dst.srv.Close()
+	if err := p.dst.cfg.Launcher.Kill(t.Context(), p.dref.Id); err != nil {
+		t.Fatal(err)
+	}
+	p.dst.start(t)
+	rec, err := p.dst.srv.store.Load(p.dref.Id)
+	if err != nil || rec.Receive.State != vmstate.Lost {
+		t.Fatalf("the record after the restart: %+v, %v; want the receive Lost", rec.Receive, err)
+	}
+	m := p.dst.wait(t, p.dref.Id, "LOST", func(m *machinev1alpha1.Machine) bool {
+		return m.GetReceive().GetState() == machinev1alpha1.MigrationReceiveState_MIGRATION_RECEIVE_STATE_LOST
+	})
+	if m.GetState() != machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED || m.GetExecutionState() != machinev1alpha1.ExecutionState_EXECUTION_STATE_LOST {
+		t.Fatalf("the lost target: %v", m)
+	}
+	for range 2 {
+		if _, err := p.dst.client.Promote(t.Context(), p.promoteReq()); eristatus.Reason(err) != eristatus.ReasonExecutionStateLost {
+			t.Fatalf("Promote of the lost target: %v, want EXECUTION_STATE_LOST", err)
+		}
 	}
 }

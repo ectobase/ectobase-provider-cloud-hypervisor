@@ -195,6 +195,14 @@ type Server struct {
 	noFreezer string
 	// group is the migration group, with live migration enabled.
 	group string
+	// vmmVersion is the VMM's --version line: live migration needs
+	// PinnedVMM.
+	vmmVersion string
+	// promoteHook, when set, runs in Promote of a received target once it
+	// persisted Promoting, before (resumed false) and after (true) the
+	// resume: an error ends the Promote there, as the provider's crash
+	// would (tests).
+	promoteHook func(id string, resumed bool) error
 	// relayTest are the source relays' test hooks (tests).
 	relayTest migration.RelayTest
 	// migrateHook, when set, runs in Migrate of a new attempt under the
@@ -302,9 +310,13 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		execs:         map[string]context.CancelCauseFunc{},
 		stateLock:     lock,
 		group:         group,
+		vmmVersion:    strings.TrimSpace(string(out)),
 		scratchShared: shared,
 	}
 	ok = true // s.Close lets go of the lock from here on
+	if cfg.Migration != nil && s.vmmVersion != PinnedVMM {
+		s.log.Warn("live migration is unavailable: the paused receive is implemented for the pinned VMM only (live-migration is advertised \"false\"; PrepareMigration and Migrate are UNSUPPORTED)", "vmm", s.vmmVersion, "pinned", PinnedVMM)
+	}
 	if shared {
 		_, reserve, err := s.scratchRoom()
 		if err != nil {

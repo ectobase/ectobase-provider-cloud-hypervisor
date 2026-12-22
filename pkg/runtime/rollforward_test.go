@@ -34,8 +34,8 @@ func TestRollForward(t *testing.T) {
 	p.src.wait(t, p.sref.Id, "the operator's message", func(m *machinev1alpha1.Machine) bool {
 		return strings.Contains(m.GetMigration().GetMessage(), "compute.ectobase.dev/recover")
 	})
-	// The operator checked: the target received the guest and runs it.
-	p.dst.wait(t, p.dref.Id, "the target RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	// The operator checked: the target received the guest, paused.
+	p.receivedAtTarget(t)
 	if p.dst.srv.receiveOutcome(p.dref.Id) != "migration-receive-finished" {
 		t.Fatal("the target has no migration-receive-finished")
 	}
@@ -56,14 +56,12 @@ func TestRollForward(t *testing.T) {
 		t.Fatalf("a repeated RollForward: %v", err)
 	}
 	time.Sleep(2 * time.Second)
-	if p.src.guestRuns(p.sref.Id) || p.guests() != 1 {
-		t.Fatalf("after the roll forward: the source runs %v, %d guests", p.src.guestRuns(p.sref.Id), p.guests())
+	if p.src.guestRuns(p.sref.Id) || p.guests() != 0 {
+		t.Fatalf("after the roll forward, before the Promote: the source runs %v, %d guests", p.src.guestRuns(p.sref.Id), p.guests())
 	}
-	if _, err := p.dst.client.Promote(t.Context(), &machinev1alpha1.PromoteRequest{Ref: p.dref}); err != nil {
-		t.Fatal(err)
-	}
+	dcon := p.promote(t)
 	if _, err := p.src.client.DeleteMachine(t.Context(), &machinev1alpha1.DeleteMachineRequest{Ref: p.sref}); err != nil {
 		t.Fatal(err)
 	}
-	guestHas(t, p.dst.exec(t, p.dref), "echo rolled-$((6*7))", "rolled-42")
+	guestHas(t, dcon, "echo rolled-$((6*7))", "rolled-42")
 }

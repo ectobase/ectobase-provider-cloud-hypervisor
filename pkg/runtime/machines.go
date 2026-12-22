@@ -220,7 +220,8 @@ func (s *Server) ListMachines(ctx context.Context, _ *machinev1alpha1.ListMachin
 // vm.boot for POWER_ON; for POWER_OFF the ACPI power button, then
 // vm.shutdown after the graceful timeout, in the background; a repeated
 // POWER_OFF joins the stop in progress and keeps its deadline. The VMM
-// stays either way.
+// stays either way. A received migration target, either value, is
+// PROMOTION_REQUIRED: only Promote resumes it.
 func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePowerRequest) (*machinev1alpha1.UpdatePowerResponse, error) {
 	power := req.GetPower()
 	if power != machinev1alpha1.Power_POWER_ON && power != machinev1alpha1.Power_POWER_OFF {
@@ -234,6 +235,9 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 	defer unlock()
 	rec, err := s.use(ref)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.refusePromotionRequired(rec); err != nil {
 		return nil, err
 	}
 	spec, err := rec.MachineSpec()

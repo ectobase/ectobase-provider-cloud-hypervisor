@@ -35,7 +35,11 @@ const (
 	// migration attempt's tombstone and outcome in its machine's record,
 	// saved before it answers, until DeleteMachine retires the source.
 	CapabilityMigrationDurableCancellation = "eri.ectobase.dev/migration-durable-cancellation"
-	CapabilityDeviceKinds                  = "eri.ectobase.dev/device-kinds"
+	// CapabilityMigrationPausedReceive: the provider receives a migration
+	// paused (the relay's paused completion) and resumes it only on a
+	// validated Promote, for PinnedVMM only (ERI MachineRuntime.Promote).
+	CapabilityMigrationPausedReceive = "eri.ectobase.dev/migration-paused-receive"
+	CapabilityDeviceKinds            = "eri.ectobase.dev/device-kinds"
 )
 
 // identity is the Identity service of the MachineRuntime endpoint.
@@ -64,14 +68,15 @@ func (s *Server) registerIdentity(g *grpc.Server) {
 
 // Capabilities are the endpoint's capabilities: the network device kinds
 // it plugs and, with live migration enabled, live migration, its durable
-// cancellation of attempts, and the migration group. A host whose cgroup freezer does not work reports
-// live migration "false" and no migration group.
+// cancellation of attempts, and the migration group. A host whose cgroup
+// freezer does not work, or whose VMM is not PinnedVMM, reports live
+// migration "false" and no migration group.
 func (s *Server) Capabilities() map[string]string {
 	caps := map[string]string{
 		CapabilityDeviceKinds: corev1alpha1.DeviceKind_DEVICE_KIND_TAP.String() + "," + corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER.String(),
 	}
 	switch {
-	case s.cfg.Migration != nil && s.freezerProblem() != "":
+	case s.cfg.Migration != nil && (s.freezerProblem() != "" || s.vmmVersion != PinnedVMM):
 		caps[CapabilityLiveMigration] = "false"
 	case s.cfg.Migration != nil:
 		caps[CapabilityLiveMigration] = "true"

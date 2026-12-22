@@ -461,7 +461,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	root2, att2, _ := stage(b, 2, target)
 	create(b, m2, target, spec(root2))
 	b.wait(t, m2.Id, "AWAITING_MIGRATION", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
-	prep, err := b.mr.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: m2})
+	prep, err := b.mr.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: m2, AttemptId: "e2e-attempt-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,13 +475,15 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		t.Fatalf("the live migration to hostB: %v", m.GetMigration())
 	}
 	t.Logf("live migration hostA -> hostB: SUCCEEDED after %v", time.Since(start).Round(time.Millisecond))
+	// hostB holds the guest paused until its Promote.
+	b.wait(t, m2.Id, "PAUSED", isState(machinev1alpha1.MachineState_MACHINE_STATE_PAUSED))
 	if _, err := vr.Promote(ctx, &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.vn.Promote(ctx, &volumepluginv1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.mr.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: m2}); err != nil {
+	if _, err := b.mr.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: m2, AttemptId: "e2e-attempt-1"}); err != nil {
 		t.Fatal(err)
 	}
 	// After the hand-off a cancel changes nothing: core rolls forward.
@@ -512,7 +514,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	root3, _, release3 := stage(a, 3, target)
 	create(a, m3, target, spec(root3))
 	a.wait(t, m3.Id, "AWAITING_MIGRATION", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
-	prep, err = a.mr.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: m3})
+	prep, err = a.mr.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: m3, AttemptId: "e2e-attempt-2"})
 	if err != nil {
 		t.Fatal(err)
 	}

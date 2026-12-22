@@ -47,7 +47,8 @@ type pair struct {
 	src, dst   *host
 	sref, dref *machinev1alpha1.MachineRef
 	sspec      *machinev1alpha1.MachineSpec
-	// attempt and endpoint are the migration migrate started.
+	// attempt is the migration's attempt, which prepare binds the target
+	// to; endpoint is the one migrate sent to.
 	attempt, endpoint string
 }
 
@@ -56,7 +57,7 @@ type pair struct {
 func newPair(t *testing.T, s *machinev1alpha1.MachineSpec) *pair {
 	t.Helper()
 	ca := certtest.NewCA(t)
-	p := &pair{src: newHost(t, ca), dst: newHost(t, ca), sspec: s}
+	p := &pair{src: newHost(t, ca), dst: newHost(t, ca), sspec: s, attempt: unique("attempt")}
 	mid := unique("machine")
 	p.sref, p.dref = ref(unique("m"), mid, 1), ref(unique("m"), mid, 2)
 	s.Interfaces = []*machinev1alpha1.Interface{tapInterface("eth0")}
@@ -71,7 +72,7 @@ func newPair(t *testing.T, s *machinev1alpha1.MachineSpec) *pair {
 
 func (p *pair) prepare(t *testing.T) string {
 	t.Helper()
-	resp, err := p.dst.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: p.dref})
+	resp, err := p.dst.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: p.dref, AttemptId: p.attempt})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +84,7 @@ func (p *pair) prepare(t *testing.T) string {
 
 func (p *pair) migrate(t *testing.T, endpoint string) {
 	t.Helper()
-	p.attempt, p.endpoint = unique("attempt"), endpoint
+	p.endpoint = endpoint
 	for range 2 {
 		resp, err := p.src.client.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: p.sref, TargetEndpoint: endpoint, AttemptId: p.attempt})
 		if err != nil {
@@ -122,14 +123,9 @@ func TestLiveMigrationCarriesTheGuest(t *testing.T) {
 		t.Fatalf("migration %v", st)
 	}
 	p.src.wait(t, p.sref.Id, "the source TERMINATED", isState(machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED))
-	p.dst.wait(t, p.dref.Id, "the target RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-	resp, err := p.dst.client.Promote(t.Context(), &machinev1alpha1.PromoteRequest{Ref: p.dref})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.GetMachine().GetMode() != active {
-		t.Fatalf("promoted mode %v", resp.GetMachine().GetMode())
-	}
+	// The target holds the guest paused: it runs only after its Promote.
+	p.receivedAtTarget(t)
+	dcon := p.promote(t)
 	// A cancel after the hand-off changes nothing.
 	c, err := p.src.client.CancelMigration(t.Context(), p.cancelReq())
 	if err != nil || c.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
@@ -138,7 +134,6 @@ func TestLiveMigrationCarriesTheGuest(t *testing.T) {
 
 	// The guest's memory and its disk came along: the marker, and every
 	// counter block written before, during and after the move.
-	dcon := p.dst.exec(t, p.dref)
 	guestHas(t, dcon, "cat /marker", "carried-42")
 	dcon.Send(t, "touch /stop")
 	dcon.WaitFor(t, "ECTOBASE-COUNTER-STOPPED", 60*time.Second)
@@ -496,4 +491,9 @@ const (
 // cancelReq is the CancelMigration of the attempt migrate started.
 func (p *pair) cancelReq() *machinev1alpha1.CancelMigrationRequest {
 	return &machinev1alpha1.CancelMigrationRequest{Ref: p.sref, AttemptId: p.attempt, TargetEndpoint: p.endpoint}
+}
+
+// promoteReq is the Promote of p's target, naming its attempt.
+func (p *pair) promoteReq() *machinev1alpha1.PromoteRequest {
+	return &machinev1alpha1.PromoteRequest{Ref: p.dref, AttemptId: p.attempt}
 }

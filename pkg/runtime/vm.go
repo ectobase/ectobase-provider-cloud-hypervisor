@@ -397,20 +397,15 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 		Volumes:    spec.GetVolumes(),
 		Migration:  migrationStatus(rec.Migration),
 	}
+	if r := rec.Receive; r != nil && r.State == vmstate.Promoted {
+		m.Receive = &machinev1alpha1.MigrationReceive{State: machinev1alpha1.MigrationReceiveState_MIGRATION_RECEIVE_STATE_PROMOTED, AttemptId: r.AttemptID}
+	}
 	switch {
 	case rec.Migration != nil && rec.Migration.Phase == machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED.String():
 		m.State = machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED
 		return m
-	case rec.Mode == subject.MigrationTarget && !rec.Created && received(rec):
-		// A received target's VMM holds the guest: one that ended lost it.
-		if st, err := s.cfg.Launcher.Status(ctx, rec.Ref.ID); err == nil && st.State != launcher.Running {
-			m.State, m.ExecutionState = machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED, machinev1alpha1.ExecutionState_EXECUTION_STATE_LOST
-			return m
-		}
-		m.State = machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION
-		return m
-	case rec.Mode == subject.MigrationTarget && !rec.Created:
-		m.State = machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION
+	case rec.Mode == subject.MigrationTarget:
+		s.observeTarget(ctx, rec, m)
 		return m
 	case !rec.Created:
 		m.State = machinev1alpha1.MachineState_MACHINE_STATE_PENDING
@@ -525,10 +520,4 @@ func (s *Server) replaceable(ctx context.Context, id string) error {
 		return fmt.Errorf("unit %s was started for the state directory %s, not %s: never replaced", id, st.Stamp, s.cfg.StateDir)
 	}
 	return nil
-}
-
-// received reports whether rec, a migration target, recorded its receive
-// finished.
-func received(rec *vmstate.Record) bool {
-	return rec.Receive != nil && rec.Receive.Outcome == chapi.EventMigrationReceiveFinished
 }

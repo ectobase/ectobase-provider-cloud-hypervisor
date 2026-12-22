@@ -242,3 +242,9 @@ func (c *Client) ReceiveMigration(ctx context.Context, d ReceiveMigrationData, f
 func (c *Client) CancelMigration(ctx context.Context) error {
 	return c.do(ctx, http.MethodPut, "vm.cancel-migration", nil, nil, nil, false)
 }
+
+// Resume is vm.resume: a paused VM runs. A VM that is not paused refuses
+// it (InvalidStateTransition, as an APIError).
+func (c *Client) Resume(ctx context.Context) error {
+	return c.do(ctx, http.MethodPut, "vm.resume", nil, nil, nil, false)
+}

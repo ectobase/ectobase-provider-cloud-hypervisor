@@ -192,7 +192,7 @@ func TestLiveMigrationNeedsTheFreezer(t *testing.T) {
 	src, dst := ref(unique("m"), unique("machine"), 1), ref(unique("m"), unique("machine"), 2)
 	h.create(t, src, active, spec(""))
 	h.create(t, dst, target, spec(""))
-	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: dst}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "freez") {
+	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: dst, AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "freez") {
 		t.Fatalf("PrepareMigration without a freezer: %v, want UNSUPPORTED naming the freezer", err)
 	}
 	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: src, TargetEndpoint: "ch-relay://127.0.0.1:1/x", AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "freez") {
@@ -252,7 +252,7 @@ func TestTheFreezerCheckIsRetried(t *testing.T) {
 	}
 	dst := ref(unique("m"), unique("machine"), 2)
 	h.create(t, dst, target, spec(""))
-	if _, err := h.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: dst}); err != nil {
+	if _, err := h.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: dst, AttemptId: unique("attempt")}); err != nil {
 		t.Fatalf("PrepareMigration once the freezer works: %v", err)
 	}
 	if units, err := h.cfg.Launcher.List(t.Context()); err != nil || slices.Contains(launcher.IDs(units), launcher.FreezerCheckID) {

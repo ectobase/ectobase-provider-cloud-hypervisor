@@ -4,6 +4,9 @@
 package runtime
 
 import (
+	"errors"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +15,8 @@ import (
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/eritest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/chapi"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 )
 
 // TestConformance runs core's MachineRuntime suite against two providers
@@ -23,17 +28,57 @@ import (
 // a hot-unplugged device, so a running machine's Detach stays UNAVAILABLE
 // (GuestReleasesDevices false: the suite accepts that for its whole
 // Eventually bound; TestDetachWaitsForTheGuest covers the eject).
+//
+// The paused-receive rows read the target VMM's own state: Executes is
+// vm.info's Running, Resumes counts the VMM's resumed events after its
+// receive finished (each one an effective vm.resume), HangVMM freezes the
+// VMM's unit, and CrashPromote ends a Promote where a crash would.
 func TestConformance(t *testing.T) {
 	ca := certtest.NewCA(t)
 	src, dst := newHost(t, ca), newHost(t, ca)
 	conformance.MachineRuntime(t, conformance.MachineFixture{
-		// The source's clients outlive its restart (liveConn).
+		// The clients outlive a restart of either (liveConn).
 		Source: eritest.Dialer(liveConn{src}),
-		Target: eritest.Dialer(dst.conn),
+		Target: eritest.Dialer(liveConn{dst}),
 		// Restarted under the whole test: a row's cleanups would stop it.
-		Restart: func(*testing.T) { src.restart(t) },
+		Restart:       func(*testing.T) { src.restart(t) },
+		RestartTarget: func(*testing.T) { dst.restart(t) },
 		LoseExecution: func(t *testing.T, id string) {
 			if err := dst.cfg.Launcher.Kill(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+		},
+		Executes: func(t *testing.T, id string) bool {
+			info, err := dst.srv.client(id).Info(t.Context())
+			return err == nil && info.State == chapi.StateRunning
+		},
+		Resumes: func(t *testing.T, id string) int {
+			return resumesAfterReceive(t, filepath.Join(dst.cfg.StateDir, "vm", id, eventsFile))
+		},
+		CrashPromote: func(t *testing.T, id string, afterResume bool) {
+			var once sync.Once
+			dst.srv.promoteHook = func(got string, resumed bool) error {
+				crashed := false
+				if got == id && resumed == afterResume {
+					once.Do(func() { crashed = true })
+				}
+				if crashed {
+					return errors.New("the provider crashed (CrashPromote)")
+				}
+				return nil
+			}
+		},
+		HangVMM: func(t *testing.T, id string, hang bool) {
+			ctl, err := launcher.NewControl(t.Context(), dst.cfg.Launcher.Ref(id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ctl.Close()
+			op := ctl.Thaw
+			if hang {
+				op = ctl.Freeze
+			}
+			if err := op(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -43,4 +88,25 @@ func TestConformance(t *testing.T) {
 		Eventually:       60 * time.Second,
 		MigrationTimeout: 2 * time.Minute,
 	})
+}
+
+// resumesAfterReceive counts the resumed events of a VMM's event monitor
+// after its receive finished: the effective resumes of the received
+// guest.
+func resumesAfterReceive(t *testing.T, path string) int {
+	t.Helper()
+	events, err := chapi.ReadEvents(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, received := 0, false
+	for _, e := range events {
+		switch {
+		case e.Event == chapi.EventMigrationReceiveFinished:
+			received = true
+		case received && e.Event == "resumed":
+			n++
+		}
+	}
+	return n
 }

@@ -37,6 +37,11 @@ const (
 	statusOK    = 1
 	statusError = 2
 
+	// vmmProtocolVersion is the migration protocol version that
+	// cloud-hypervisor v55.0.0, the pinned VMM, sends in Start's first two
+	// command-header bytes. A target relay receives no other.
+	vmmProtocolVersion = 0
+
 	// maxMemoryRun bounds the bytes of one Memory request (256 TiB).
 	maxMemoryRun = 1 << 48
 )
@@ -230,49 +235,13 @@ func (r *sourceRelay) requests() error {
 
 // forward writes hdr and the length bytes after it to the target.
 func (r *sourceRelay) forward(hdr []byte, in *bufio.Reader, length uint64) error {
-	if _, err := r.remote.Write(hdr); err != nil {
-		return fmt.Errorf("migration relay: writing to the target: %w", err)
-	}
-	if length > 0 {
-		if _, err := io.CopyN(r.remote, in, int64(min(length, 1<<62))); err != nil {
-			return fmt.Errorf("migration relay: %w", err)
-		}
-	}
-	return nil
+	return forwardFrame(r.remote, hdr, in, length)
 }
 
 // memory carries a Memory request: its range table, then the ranges'
 // bytes.
 func (r *sourceRelay) memory(hdr []byte, in *bufio.Reader, length uint64) error {
-	if length%16 != 0 || length == 0 {
-		return fmt.Errorf("migration relay: a memory range table of %d bytes", length)
-	}
-	if _, err := r.remote.Write(hdr); err != nil {
-		return fmt.Errorf("migration relay: writing to the target: %w", err)
-	}
-	var total uint64
-	buf := make([]byte, 64<<10)
-	for left := length; left > 0; {
-		chunk := buf[:min(left, uint64(len(buf)))]
-		if _, err := io.ReadFull(in, chunk); err != nil {
-			return fmt.Errorf("migration relay: reading the VMM: %w", err)
-		}
-		for i := 0; i < len(chunk); i += 16 {
-			n := binary.LittleEndian.Uint64(chunk[i+8:])
-			if n > maxMemoryRun || total+n > maxMemoryRun {
-				return errors.New("migration relay: a memory request beyond 256 TiB")
-			}
-			total += n
-		}
-		if _, err := r.remote.Write(chunk); err != nil {
-			return fmt.Errorf("migration relay: writing to the target: %w", err)
-		}
-		left -= uint64(len(chunk))
-	}
-	if _, err := io.CopyN(r.remote, in, int64(total)); err != nil {
-		return fmt.Errorf("migration relay: %w", err)
-	}
-	return nil
+	return forwardMemory(r.remote, hdr, in, length)
 }
 
 // responses carries the target's responses to the VMM. The first after
@@ -335,4 +304,282 @@ func drain(c <-chan error, _ ...error) {
 	if err := <-c; err != nil {
 		return // the stream ended already: its error no longer matters
 	}
+}
+
+// TargetMarkers record a target relay's paused completion durably.
+type TargetMarkers struct {
+	// ReceivedPaused runs once the target VMM answered OK to the paused
+	// completion, so that it holds the guest's whole state, paused, and
+	// before that OK goes to the source. An error keeps the OK from the
+	// source, which then holds its frozen VMM (its relay is stranded).
+	ReceivedPaused func() error
+}
+
+// TargetResult is how a target relay's stream ended.
+type TargetResult struct {
+	// Completed: the paused completion went to the VMM. ReceivedPaused:
+	// the VMM's OK to it came back and was recorded.
+	Completed, ReceivedPaused bool
+	// Err is why the stream ended, if not by the VMM after its answer to
+	// the completion.
+	Err error
+}
+
+// RelayTarget carries a source's migration stream (src) to the target VMM
+// (vmm), parsing and validating cloud-hypervisor's framing, so that the
+// target receives the guest paused: a well-formed Complete is forwarded as
+// CompletePaused, and the VMM restores the guest without running it. Only
+// MachineRuntime.Promote resumes it.
+//
+// It fails closed. The stream must open with a Start of the pinned VMM's
+// protocol version, carry only Config, Memory and State requests with
+// empty command headers, and end in a Complete (or CompletePaused) without
+// a payload, after State. Anything else, before the completion went to
+// the VMM, aborts the receive: both connections are closed, nothing more
+// goes to the VMM, and a Complete is never forwarded in place of
+// CompletePaused. A source whose relay forwarded its Complete then hears
+// no OK: its VMM stays frozen, and the attempt's outcome waits for
+// evidence.
+//
+// Once the completion went to the VMM, the source's side no longer
+// matters: the relay reads the VMM's answer to it whatever becomes of the
+// source (cloud-hypervisor shuts a received VM down when that answer
+// cannot be written), records ReceivedPaused on an OK, and only then
+// passes the OK on.
+func RelayTarget(src, vmm net.Conn, m TargetMarkers) TargetResult {
+	r := &targetStream{src: src, vmm: vmm, m: m}
+	reqs, resps := make(chan error, 1), make(chan error, 1)
+	go func() { reqs <- r.requests() }()
+	go func() { resps <- r.responses() }()
+	closeBoth := func() {
+		_ = src.Close()
+		_ = vmm.Close()
+	}
+	select {
+	case err := <-reqs:
+		if !r.completed() {
+			closeBoth()
+			drain(resps)
+			return r.result(err)
+		}
+		// The completion is with the VMM: its answer decides.
+		err = <-resps
+		closeBoth()
+		return r.result(err)
+	case err := <-resps:
+		closeBoth()
+		drain(reqs)
+		return r.result(err)
+	}
+}
+
+type targetStream struct {
+	src, vmm net.Conn
+	m        TargetMarkers
+
+	mu sync.Mutex
+	// sent counts the requests forwarded to the VMM; completion is the
+	// number of the completion among them (0 before it). Each request
+	// gets exactly one response, in order.
+	sent, completion int
+	received         bool
+}
+
+func (r *targetStream) completed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.completion != 0
+}
+
+func (r *targetStream) result(err error) TargetResult {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	res := TargetResult{Completed: r.completion != 0, ReceivedPaused: r.received}
+	if !r.received {
+		res.Err = err
+	}
+	return res
+}
+
+// count notes one more request going to the VMM, the completion when
+// complete is set, and returns its number.
+func (r *targetStream) count(complete bool) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sent++
+	if complete {
+		r.completion = r.sent
+	}
+	return r.sent
+}
+
+// requests carries the source's requests to the VMM, frame by frame, up
+// to and including the completion.
+func (r *targetStream) requests() error {
+	in := bufio.NewReaderSize(r.src, 64<<10)
+	hdr := make([]byte, headerLen)
+	started, stated := false, false
+	for {
+		if _, err := io.ReadFull(in, hdr); err != nil {
+			return fmt.Errorf("migration relay: reading the source: %w", err)
+		}
+		cmd, length := binary.LittleEndian.Uint16(hdr), binary.LittleEndian.Uint64(hdr[8:])
+		if err := checkHeaders(cmd, hdr); err != nil {
+			return err
+		}
+		switch {
+		case cmd == cmdStart:
+			if started || length != 0 {
+				return fmt.Errorf("migration relay: an unexpected Start (started %v, a payload of %d bytes)", started, length)
+			}
+			started = true
+		case !started:
+			return fmt.Errorf("migration relay: migration command %d before Start", cmd)
+		}
+		switch cmd {
+		case cmdStart, cmdConfig, cmdState:
+			r.count(false)
+			if err := forwardFrame(r.vmm, hdr, in, length); err != nil {
+				return err
+			}
+			stated = stated || cmd == cmdState
+		case cmdMemory:
+			r.count(false)
+			if err := forwardMemory(r.vmm, hdr, in, length); err != nil {
+				return err
+			}
+		case cmdComplete, cmdCompletePaused:
+			if length != 0 {
+				return fmt.Errorf("migration relay: a malformed completion (command %d with a payload of %d bytes)", cmd, length)
+			}
+			if !stated {
+				return fmt.Errorf("migration relay: a completion (command %d) before State", cmd)
+			}
+			// The paused completion: the VMM restores the guest and runs
+			// nothing until Promote resumes it.
+			paused := make([]byte, headerLen)
+			binary.LittleEndian.PutUint16(paused, cmdCompletePaused)
+			r.count(true)
+			if _, err := r.vmm.Write(paused); err != nil {
+				return fmt.Errorf("migration relay: forwarding the paused completion: %w", err)
+			}
+			// Nothing follows the completion: what the source sends on is
+			// not the VMM's.
+			_, err := io.Copy(io.Discard, in)
+			return err
+		default:
+			return fmt.Errorf("migration relay: unexpected migration command %d", cmd)
+		}
+	}
+}
+
+// checkHeaders validates a request's command headers (bytes 2–8): Start's
+// first two carry the sender's protocol version, which must be the pinned
+// VMM's; every other byte is zero.
+func checkHeaders(cmd uint16, hdr []byte) error {
+	headers := hdr[2:8]
+	if cmd == cmdStart {
+		if v := binary.LittleEndian.Uint16(headers); v != vmmProtocolVersion {
+			return fmt.Errorf("migration relay: the source speaks migration protocol version %d, not %d", v, vmmProtocolVersion)
+		}
+		headers = headers[2:]
+	}
+	for _, b := range headers {
+		if b != 0 {
+			return fmt.Errorf("migration relay: migration command %d with command headers %x", cmd, hdr[2:8])
+		}
+	}
+	return nil
+}
+
+// responses carries the VMM's responses to the source. The completion's
+// is recorded (ReceivedPaused) before the source gets it; after it the VMM
+// is read to its end, whatever becomes of the source.
+func (r *targetStream) responses() error {
+	in := bufio.NewReaderSize(r.vmm, 64<<10)
+	hdr := make([]byte, headerLen)
+	for n := 1; ; n++ {
+		if _, err := io.ReadFull(in, hdr); err != nil {
+			return fmt.Errorf("migration relay: reading the target VMM: %w", err)
+		}
+		status, length := binary.LittleEndian.Uint16(hdr), binary.LittleEndian.Uint64(hdr[8:])
+		if status != statusOK && status != statusError {
+			return fmt.Errorf("migration relay: unexpected response status %d", status)
+		}
+		r.mu.Lock()
+		completion, sent := r.completion, r.sent
+		r.mu.Unlock()
+		if n > sent {
+			return fmt.Errorf("migration relay: the target VMM answered request %d, of %d sent", n, sent)
+		}
+		if n != completion {
+			if err := forwardFrame(r.src, hdr, in, length); err != nil {
+				return err
+			}
+			continue
+		}
+		if status != statusOK || length != 0 {
+			// Forwarded as it is: the source hears the refusal.
+			_ = forwardFrame(r.src, hdr, in, length)
+			return fmt.Errorf("migration relay: the target VMM refused the paused completion (status %d)", status)
+		}
+		if err := r.m.ReceivedPaused(); err != nil {
+			// The VMM wrote its answer: closing its side now harms nothing.
+			return fmt.Errorf("migration relay: recording received-paused: %w", err)
+		}
+		r.mu.Lock()
+		r.received = true
+		r.mu.Unlock()
+		// The source may be gone: the guest is here, paused, either way.
+		_, _ = r.src.Write(hdr)
+		_, _ = io.Copy(io.Discard, in)
+		return nil
+	}
+}
+
+// forwardFrame writes hdr and the length bytes after it in in to w.
+func forwardFrame(w io.Writer, hdr []byte, in io.Reader, length uint64) error {
+	if _, err := w.Write(hdr); err != nil {
+		return fmt.Errorf("migration relay: %w", err)
+	}
+	if length > 0 {
+		if _, err := io.CopyN(w, in, int64(min(length, 1<<62))); err != nil {
+			return fmt.Errorf("migration relay: %w", err)
+		}
+	}
+	return nil
+}
+
+// forwardMemory carries a Memory request to w: its range table, then the
+// ranges' bytes.
+func forwardMemory(w io.Writer, hdr []byte, in io.Reader, length uint64) error {
+	if length%16 != 0 || length == 0 {
+		return fmt.Errorf("migration relay: a memory range table of %d bytes", length)
+	}
+	if _, err := w.Write(hdr); err != nil {
+		return fmt.Errorf("migration relay: %w", err)
+	}
+	var total uint64
+	buf := make([]byte, 64<<10)
+	for left := length; left > 0; {
+		chunk := buf[:min(left, uint64(len(buf)))]
+		if _, err := io.ReadFull(in, chunk); err != nil {
+			return fmt.Errorf("migration relay: %w", err)
+		}
+		for i := 0; i < len(chunk); i += 16 {
+			n := binary.LittleEndian.Uint64(chunk[i+8:])
+			if n > maxMemoryRun || total+n > maxMemoryRun {
+				return errors.New("migration relay: a memory request beyond 256 TiB")
+			}
+			total += n
+		}
+		if _, err := w.Write(chunk); err != nil {
+			return fmt.Errorf("migration relay: %w", err)
+		}
+		left -= uint64(len(chunk))
+	}
+	if _, err := io.CopyN(w, in, int64(total)); err != nil {
+		return fmt.Errorf("migration relay: %w", err)
+	}
+	return nil
 }

@@ -54,10 +54,10 @@ import (
 const Scheme = "ch-migrate"
 
 // ProtocolVersion is the relays' protocol: the route line, the token
-// handshake and the markers. Two hosts whose relays speak different
-// versions cannot migrate between them, so it is part of the migration
-// group.
-const ProtocolVersion = "2"
+// handshake (token, machine and attempt), the paused completion and the
+// markers. Two hosts whose relays speak different versions cannot migrate
+// between them, so it is part of the migration group.
+const ProtocolVersion = "3"
 
 // routePrefix starts the line that routes a connection; handshake starts
 // the token line inside TLS.
@@ -391,21 +391,21 @@ func readLine(c io.Reader) (string, error) {
 
 // Dial connects to endpoint's router, is routed to the target relay of
 // its token, and, inside TLS with conf (ClientConfig), presents the token
-// for machineID. The connection then carries the stream. Only the token's
-// hash goes in the clear; the token goes only to a relay whose
-// certificate the CA issued for the endpoint's host.
-func Dial(ctx context.Context, endpoint, machineID string, conf *tls.Config) (net.Conn, error) {
+// for machineID and the migration attempt. The connection then carries
+// the stream. Only the token's hash goes in the clear; the token goes only
+// to a relay whose certificate the CA issued for the endpoint's host.
+func Dial(ctx context.Context, endpoint, machineID, attempt string, conf *tls.Config) (net.Conn, error) {
 	hostport, token, err := ParseEndpoint(endpoint)
 	if err != nil {
 		return nil, err
 	}
-	return dialRouted(ctx, hostport, HashToken(token), token, machineID, conf)
+	return dialRouted(ctx, hostport, HashToken(token), token, machineID, attempt, conf)
 }
 
 // dialRouted is Dial with the route and the token apart (tests forge one).
-func dialRouted(ctx context.Context, hostport, tokenHash, token, machineID string, conf *tls.Config) (net.Conn, error) {
-	if machineID == "" || strings.ContainsAny(machineID, " \n") {
-		return nil, fmt.Errorf("migration relay: invalid machine id %q", machineID)
+func dialRouted(ctx context.Context, hostport, tokenHash, token, machineID, attempt string, conf *tls.Config) (net.Conn, error) {
+	if machineID == "" || strings.ContainsAny(machineID, " \n") || attempt == "" || strings.ContainsAny(attempt, " \n") {
+		return nil, fmt.Errorf("migration relay: invalid machine id %q or attempt %q", machineID, attempt)
 	}
 	host, _, err := net.SplitHostPort(hostport)
 	if err != nil {
@@ -433,7 +433,7 @@ func dialRouted(ctx context.Context, hostport, tokenHash, token, machineID strin
 	if err := c.HandshakeContext(ctx); err != nil {
 		return fail(err)
 	}
-	if _, err := io.WriteString(c, handshake+token+" "+machineID+"\n"); err != nil {
+	if _, err := io.WriteString(c, handshake+token+" "+machineID+" "+attempt+"\n"); err != nil {
 		return fail(err)
 	}
 	if err := readAnswer(c); err != nil {

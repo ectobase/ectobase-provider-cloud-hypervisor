@@ -43,7 +43,7 @@ const msgCancelled = "cancelled by CancelMigration"
 // msgUnanswered is the message of a migration whose Complete was
 // forwarded and never answered.
 const msgUnanswered = "Complete was forwarded to the target and its answer never came back: " +
-	"the target may run the guest; the source VMM is frozen; " +
+	"the target may hold the guest, paused; the source VMM is frozen; " +
 	"resolve it: " + resolveForwarded
 
 // resolveForwarded says how an operator resolves a migration whose Complete
@@ -114,6 +114,9 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	if err := s.checkRunning(ctx, rec); err != nil {
 		return nil, err
 	}
+	if err := s.checkVMMVersion(ctx, id); err != nil {
+		return nil, err
+	}
 	// No migration runs: a leftover relay unit and the files of an earlier
 	// (ended) migration go.
 	if err := s.cfg.Launcher.Kill(ctx, launcher.RelayID(id)); err != nil {
@@ -138,7 +141,7 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	m := s.cfg.Migration
 	cfg := migration.RelayConfig{
 		Role: migration.RoleSource, CA: m.CA, Cert: m.Cert, Key: m.Key,
-		MachineID: rec.Ref.MachineID, Epoch: rec.Ref.Epoch, Socket: relaySocket, Endpoint: endpoint,
+		MachineID: rec.Ref.MachineID, Epoch: rec.Ref.Epoch, Socket: relaySocket, Endpoint: endpoint, Attempt: attempt,
 		VMM:           new(s.cfg.Launcher.Ref(id)),
 		AcceptTimeout: migration.DefaultAcceptTimeout, Test: s.relayTest,
 	}
@@ -490,7 +493,7 @@ func (s *Server) unanswered(ctx context.Context, id, dir string, relay, unit lau
 			"both hosts may have run it; the source VMM is frozen now; resolve it with compute.ectobase.dev/recover"}
 	case unit.State != launcher.Running:
 		return outcome{message: "Complete was forwarded to the target and its answer never came back; the source VMM is gone (" +
-			exitString(unit) + "): the target may run the guest; resolve it: " + resolveForwarded}
+			exitString(unit) + "): the target may hold the guest, paused; resolve it: " + resolveForwarded}
 	}
 	return outcome{message: msgUnanswered}
 }

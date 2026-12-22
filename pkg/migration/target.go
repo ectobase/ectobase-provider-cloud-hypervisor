@@ -34,10 +34,15 @@ type TargetConfig struct {
 	Socket string
 	// TLS is the host's server config (ServerConfig).
 	TLS *tls.Config
-	// Claimed records the claim durably; it runs before the source gets
-	// its OK. An error refuses the claim.
-	Claimed func() error
-	Log     *slog.Logger
+	// Claimed checks that the receive is bound to the source's attempt
+	// and records the claim durably; it runs before the source gets its
+	// OK. An error refuses the claim, and the token is not spent;
+	// ErrOtherAttempt says so to the source.
+	Claimed func(attempt string) error
+	// ReceivedPaused records that the VMM holds the received guest, paused
+	// (TargetMarkers.ReceivedPaused).
+	ReceivedPaused func() error
+	Log            *slog.Logger
 }
 
 // ListenHandoff listens on the unix socket path for the router's
@@ -61,15 +66,18 @@ func ListenHandoff(path string) (*net.UnixListener, error) {
 // machine, or after it expired.
 var errBurned = errors.New("migration relay: the token is burned")
 
+// ErrOtherAttempt refuses a source whose attempt is not the one the
+// receive is bound to (TargetConfig.Claimed).
+var ErrOtherAttempt = errors.New("the target is prepared for another attempt")
+
 // ServeTarget is a target relay: it takes the connections the router
 // hands over on ln, serves each TLS, and admits the first that presents
-// the token for the machine: the claim is recorded, ln closed, and the
-// stream spliced to the VMM's socket until it ends. It returns nil after
-// that stream, errBurned when the token was burned, or ctx's error.
-//
-// When the source's side ends, the VMM's side is only half-closed: the
-// VMM may still answer (its OK to Complete), and cloud-hypervisor shuts a
-// received VM down when that answer cannot be written.
+// the token for the machine and the attempt the receive is bound to: the
+// claim is recorded, ln closed, and the stream carried to the VMM's socket
+// by RelayTarget, which makes the VMM receive the guest paused. It returns
+// nil once the VMM holds the guest (ReceivedPaused is recorded), the
+// stream's error otherwise, errBurned when the token was burned, or ctx's
+// error.
 func ServeTarget(ctx context.Context, ln *net.UnixListener, cfg TargetConfig) error {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
@@ -212,13 +220,14 @@ func (t *targetRelay) handle(raw net.Conn) {
 		return
 	}
 	line, err := readLine(c)
-	token, machineID, ok := strings.Cut(strings.TrimPrefix(line, handshake), " ")
-	if err != nil || !strings.HasPrefix(line, handshake) || !ok || token == "" || machineID == "" {
+	fields := strings.Fields(strings.TrimPrefix(line, handshake))
+	if err != nil || !strings.HasPrefix(line, handshake) || len(fields) != 3 {
 		log.Debug("migration relay: bad handshake", "peer", raw.RemoteAddr())
 		_, _ = io.WriteString(c, "ERR bad handshake\n")
 		_ = c.Close()
 		return
 	}
+	token, machineID, attempt := fields[0], fields[1], fields[2]
 	if why := t.claim(token, machineID); why != "" {
 		log.Debug("migration relay: refused", "peer", raw.RemoteAddr(), "machine", machineID, "error", why)
 		_, _ = io.WriteString(c, "ERR "+why+"\n")
@@ -236,16 +245,22 @@ func (t *targetRelay) handle(raw net.Conn) {
 		t.finish(fmt.Errorf("migration relay: the target VMM: %w", err))
 		return
 	}
-	if err := t.cfg.Claimed(); err != nil {
-		log.Error("migration relay: recording the claim", "machine", t.cfg.MachineID, "error", err)
-		_, _ = io.WriteString(c, "ERR the target cannot record the claim\n")
+	if err := t.cfg.Claimed(attempt); err != nil {
+		why := "the target cannot record the claim"
+		if errors.Is(err, ErrOtherAttempt) {
+			why = ErrOtherAttempt.Error()
+			log.Info("migration relay: refused", "peer", raw.RemoteAddr(), "machine", machineID, "attempt", attempt, "error", err)
+		} else {
+			log.Error("migration relay: recording the claim", "machine", t.cfg.MachineID, "error", err)
+		}
+		_, _ = io.WriteString(c, "ERR "+why+"\n")
 		_ = c.Close()
 		_ = vmm.Close()
 		t.release()
 		return
 	}
 	_ = t.ln.Close() // no more claims
-	log.Info("migration relay: claimed", "peer", raw.RemoteAddr(), "machine", t.cfg.MachineID, "epoch", t.cfg.Epoch)
+	log.Info("migration relay: claimed", "peer", raw.RemoteAddr(), "machine", t.cfg.MachineID, "epoch", t.cfg.Epoch, "attempt", attempt)
 	if _, err := io.WriteString(c, "OK\n"); err != nil {
 		_ = c.Close()
 		_ = vmm.Close()
@@ -254,25 +269,9 @@ func (t *targetRelay) handle(raw net.Conn) {
 	}
 	_ = raw.SetDeadline(time.Time{})
 	release()
-	spliceToVMM(c, vmm.(*net.UnixConn))
-	t.finish(nil)
-}
-
-// spliceToVMM carries the stream between the source (src) and the target
-// VMM until the VMM ends it. When the source's side ends first, the VMM's
-// side is half-closed, and what the VMM still writes is taken and
-// dropped.
-func spliceToVMM(src net.Conn, vmm *net.UnixConn) {
-	toVMM := make(chan struct{})
-	go func() {
-		defer close(toVMM)
-		_, _ = io.Copy(vmm, src)
-		_ = vmm.CloseWrite()
-	}()
-	if _, err := io.Copy(src, vmm); err != nil {
-		_, _ = io.Copy(io.Discard, vmm)
+	res := RelayTarget(c, vmm, TargetMarkers{ReceivedPaused: t.cfg.ReceivedPaused})
+	if res.Err != nil {
+		log.Error("migration relay: the receive ended without the guest", "machine", t.cfg.MachineID, "completed", res.Completed, "error", res.Err)
 	}
-	_ = src.Close()
-	_ = vmm.Close()
-	<-toVMM
+	t.finish(res.Err)
 }

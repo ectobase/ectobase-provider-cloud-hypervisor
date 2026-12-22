@@ -33,7 +33,8 @@ func TestPrepareMigration(t *testing.T) {
 		t.Fatalf("a target's VMM runs before PrepareMigration: %v", st.State)
 	}
 
-	resp, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r})
+	attempt := unique("attempt")
+	resp, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r, AttemptId: attempt})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,8 +53,24 @@ func TestPrepareMigration(t *testing.T) {
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("GetMachine of a receiving target took %v", d)
 	}
-	if again, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r}); err != nil || again.GetEndpoint() != endpoint {
+	if again, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r, AttemptId: attempt}); err != nil || again.GetEndpoint() != endpoint {
 		t.Fatalf("a repeated PrepareMigration: %v, %v; want %q", again, err, endpoint)
+	}
+	preparing := func(attempt string) func(*machinev1alpha1.Machine) bool {
+		return func(m *machinev1alpha1.Machine) bool {
+			return m.GetReceive().GetState() == machinev1alpha1.MigrationReceiveState_MIGRATION_RECEIVE_STATE_PREPARING && m.GetReceive().GetAttemptId() == attempt
+		}
+	}
+	h.wait(t, r.Id, "PREPARING for the attempt", preparing(attempt))
+	// A waiting target is bound anew to another attempt, at its endpoint;
+	// its relay admits a source of that attempt only.
+	other := unique("attempt")
+	if again, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r, AttemptId: other}); err != nil || again.GetEndpoint() != endpoint {
+		t.Fatalf("PrepareMigration of another attempt: %v, %v; want %q", again, err, endpoint)
+	}
+	h.wait(t, r.Id, "PREPARING for the other attempt", preparing(other))
+	if bound, err := migration.ReadAttempt(filepath.Join(h.cfg.StateDir, "vm", r.Id)); err != nil || bound != other {
+		t.Fatalf("the relay's bound attempt: %q, %v; want %q", bound, err, other)
 	}
 
 	// The token survives a restart: a new process has a new listener, and
@@ -78,7 +95,7 @@ func TestPrepareMigration(t *testing.T) {
 	// An ACTIVE machine is no target.
 	a := ref(unique("m"), unique("machine"), 1)
 	h.create(t, a, active, spec(""))
-	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: a}); eristatus.Reason(err) != eristatus.ReasonModeConflict {
+	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: a, AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonModeConflict {
 		t.Fatalf("PrepareMigration of an ACTIVE machine: %v, want MODE_CONFLICT", err)
 	}
 }
@@ -96,7 +113,7 @@ func TestPrepareMigrationRefusals(t *testing.T) {
 	} {
 		r := ref(unique("m"), unique("machine"), 2)
 		h.create(t, r, target, spec("", tt.vol))
-		_, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r})
+		_, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r, AttemptId: unique("attempt")})
 		if eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("PrepareMigration of a machine with %s: %v, want UNSUPPORTED %q", tt.vol.GetName(), err, tt.want)
 		}
@@ -104,7 +121,31 @@ func TestPrepareMigrationRefusals(t *testing.T) {
 	off := newHost(t, nil)
 	r := ref(unique("m"), unique("machine"), 2)
 	off.create(t, r, target, spec(""))
-	if _, err := off.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r}); eristatus.Reason(err) != eristatus.ReasonUnsupported {
+	if _, err := off.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r, AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported {
 		t.Errorf("PrepareMigration with live migration disabled: %v, want UNSUPPORTED", err)
+	}
+}
+
+// TestLiveMigrationNeedsThePinnedVMM: the paused receive is implemented
+// for one cloud-hypervisor version; a host running another keeps offline
+// migration only (design spec #62).
+func TestLiveMigrationNeedsThePinnedVMM(t *testing.T) {
+	h := newHost(t, certtest.NewCA(t))
+	ctx := t.Context()
+	if caps := h.srv.Capabilities(); caps[CapabilityLiveMigration] != "true" {
+		t.Fatalf("the pinned VMM's capabilities: %v", caps)
+	}
+	h.srv.vmmVersion = "cloud-hypervisor v56.0.0"
+	if caps := h.srv.Capabilities(); caps[CapabilityLiveMigration] != "false" || caps[CapabilityMigrationGroup] != "" {
+		t.Fatalf("another VMM's capabilities: %v, want live-migration false and no group", caps)
+	}
+	src, dst := ref(unique("m"), unique("machine"), 1), ref(unique("m"), unique("machine"), 2)
+	h.create(t, src, active, spec(""))
+	h.create(t, dst, target, spec(""))
+	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: dst, AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), PinnedVMM) {
+		t.Fatalf("PrepareMigration with another VMM: %v, want UNSUPPORTED naming %s", err, PinnedVMM)
+	}
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: src, TargetEndpoint: "ch-migrate://127.0.0.1:1/x", AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported {
+		t.Fatalf("Migrate with another VMM: %v, want UNSUPPORTED", err)
 	}
 }

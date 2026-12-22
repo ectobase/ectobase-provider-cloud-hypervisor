@@ -311,7 +311,7 @@ func TestHotPlugOfATargetIsModeConflict(t *testing.T) {
 		}
 	}
 	check("before PrepareMigration")
-	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r}); err != nil {
+	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r, AttemptId: unique("attempt")}); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := h.cfg.Launcher.Status(ctx, r.Id); st.State != launcher.Running {
@@ -340,7 +340,7 @@ func TestHotplugWaitsForTheMigration(t *testing.T) {
 	p.src.srv.cfg.Migration.MinUptime = 3 * time.Second
 	ctx := t.Context()
 	endpoint := p.prepare(t)
-	p.attempt, p.endpoint = unique("attempt"), endpoint
+	p.endpoint = endpoint
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
 		_, err := p.src.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: p.sref, TargetEndpoint: endpoint, AttemptId: p.attempt})
 		if err == nil {

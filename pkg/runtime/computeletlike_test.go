@@ -133,14 +133,15 @@ func TestComputeletLikeResyncsAcrossALiveMigration(t *testing.T) {
 	}
 	resyncUntil(t, "the source RUNNING", func() bool { return running(s) }, s, d)
 
-	resp, err := dst.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: d.ref})
+	attempt := unique("attempt")
+	resp, err := dst.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: d.ref, AttemptId: attempt})
 	if err != nil {
 		t.Fatal(err)
 	}
 	resyncAll(t, s, d)
 	// Slowed, so resyncs come while it runs.
 	src.srv.relayTest.Rate = 20 << 20
-	if _, err := src.client.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: s.ref, TargetEndpoint: resp.GetEndpoint(), AttemptId: unique("attempt")}); err != nil {
+	if _, err := src.client.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: s.ref, TargetEndpoint: resp.GetEndpoint(), AttemptId: attempt}); err != nil {
 		t.Fatal(err)
 	}
 	during := 0
@@ -153,13 +154,17 @@ func TestComputeletLikeResyncsAcrossALiveMigration(t *testing.T) {
 	if during < 2 {
 		t.Fatalf("only %d resyncs while the migration ran", during)
 	}
-	// After SUCCEEDED: the source sends native connections now.
-	resyncUntil(t, "the source migrated away and the target RUNNING", func() bool { return s.away && running(d) }, s, d)
+	// After SUCCEEDED: the source sends native connections now. The
+	// target holds the guest paused until its Promote.
+	paused := func(p *computeletLike) bool {
+		return p.last.GetState() == machinev1alpha1.MachineState_MACHINE_STATE_PAUSED
+	}
+	resyncUntil(t, "the source migrated away and the target PAUSED", func() bool { return s.away && paused(d) }, s, d)
 	resyncAll(t, s, d)
 	if got := s.last.GetState(); got != machinev1alpha1.MachineState_MACHINE_STATE_TERMINATED {
 		t.Fatalf("the source after SUCCEEDED: %v", got)
 	}
-	if _, err := dst.client.Promote(t.Context(), &machinev1alpha1.PromoteRequest{Ref: d.ref}); err != nil {
+	if _, err := dst.client.Promote(t.Context(), &machinev1alpha1.PromoteRequest{Ref: d.ref, AttemptId: attempt}); err != nil {
 		t.Fatal(err)
 	}
 	// The target's instance keeps its role a while after Promote, then

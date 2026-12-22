@@ -45,11 +45,14 @@ func newRelayHosts(t *testing.T) *relayHosts {
 	}
 	h.scfg = RelayConfig{
 		Role: RoleSource, CA: sh.CA, Cert: sh.Cert, Key: sh.Key, MachineID: "m", Epoch: 1,
-		Socket: "relay.sock", Endpoint: FormatEndpoint(l.Addr().String(), tok), AcceptTimeout: 5 * time.Second,
+		Socket: "relay.sock", Endpoint: FormatEndpoint(l.Addr().String(), tok), AcceptTimeout: 5 * time.Second, Attempt: "attempt-1",
 	}
 	h.dcfg = RelayConfig{
 		Role: RoleTarget, CA: th.CA, Cert: th.Cert, Key: th.Key, MachineID: "m", Epoch: 2,
 		Socket: "migrate.sock", TokenHash: HashToken(tok), Expires: time.Now().Add(time.Minute),
+	}
+	if err := BindAttempt(h.dst, "attempt-1"); err != nil {
+		t.Fatal(err)
 	}
 	l.Register(HashToken(tok), Route{Handoff: filepath.Join(h.dst, HandoffSocket), MachineID: "m", Epoch: 2, Expires: h.dcfg.Expires})
 	return h
@@ -81,7 +84,8 @@ func waitFor(t *testing.T, path string) {
 }
 
 // fakeTargetVMM receives on dir/migrate.sock and answers every request
-// OK, as a receiving cloud-hypervisor does, until Complete.
+// OK, as a receiving cloud-hypervisor does, until the completion, which
+// must be CompletePaused.
 func fakeTargetVMM(t *testing.T, dir string) <-chan error {
 	t.Helper()
 	ln, err := net.Listen("unix", filepath.Join(dir, "migrate.sock"))
@@ -124,6 +128,10 @@ func fakeTargetVMM(t *testing.T, dir string) <-chan error {
 				return
 			}
 			if cmd == cmdComplete {
+				done <- errors.New("the target VMM received Complete, not CompletePaused")
+				return
+			}
+			if cmd == cmdCompletePaused {
 				done <- nil
 				return
 			}
@@ -178,6 +186,9 @@ func TestRelaysCarryAMigrationAndRecordIt(t *testing.T) {
 	}
 	if !exists(h.src, ForwardedFile) || !exists(h.src, AckedFile) {
 		t.Fatal("complete-forwarded and complete-acked are not recorded")
+	}
+	if a, ok, err := ReadReceivedPaused(h.dst); err != nil || !ok || a != "attempt-1" {
+		t.Fatalf("received-paused on the target: %q, %v, %v", a, ok, err)
 	}
 	waitFor(t, filepath.Join(h.src, DeliveredFile))
 	if err := <-received; err != nil {
@@ -458,5 +469,53 @@ func TestDropAfterCompleteLosesTheAnswer(t *testing.T) {
 		if !inner.closed {
 			t.Fatalf("command %d: the connection is open", complete)
 		}
+	}
+}
+
+// Spec #63 across both relays: a Complete the target relay cannot
+// validate, after the source relay forwarded it, aborts the receive. The
+// target VMM gets no completion and nothing is recorded received; the
+// source relay hears no OK and is stranded, holding its VMM (frozen in
+// production): the source is not resumed without evidence.
+func TestAMalformedCompleteStrandsTheSource(t *testing.T) {
+	h := newRelayHosts(t)
+	received := fakeTargetVMM(t, h.dst)
+	h.run(t)
+	vmm := sourceVMM(t, h.src)
+	for _, req := range [][]byte{frame(cmdStart, 0), frame(cmdConfig, 2, []byte("{}")), frame(cmdState, 2, []byte("{}"))} {
+		send(t, vmm, req)
+	}
+	bad := frame(cmdComplete, 0)
+	bad[5] = 1 // a command header byte
+	if _, err := vmm.Write(bad); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-received; err == nil {
+		t.Fatal("the target VMM received a completion")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st, err := ReadStatus(h.src)
+		if err == nil && st.Stranded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the source relay's status: %+v, %v", st, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !exists(h.src, ForwardedFile) || exists(h.src, AckedFile) || exists(h.dst, ReceivedPausedFile) {
+		t.Fatal("the markers of an aborted receive")
+	}
+	if !stillOpen(vmm, time.Second) {
+		t.Fatal("the source VMM's connection ended")
+	}
+	select {
+	case err := <-h.dstRun:
+		if err == nil || !strings.Contains(err.Error(), "command headers") {
+			t.Fatalf("the target relay: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the target relay did not end")
 	}
 }

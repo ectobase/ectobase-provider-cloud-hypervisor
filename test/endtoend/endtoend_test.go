@@ -301,15 +301,49 @@ func (c *console) advances(t *testing.T, n int) int {
 }
 
 // counter asks the guest for the counter's next block, through the
-// console.
+// console. The counter must have started (started).
 func (c *console) counter(t *testing.T) int {
+	t.Helper()
+	n, ok := c.readCounter(t)
+	if !ok {
+		t.Fatal("the guest reads no counter from its disk")
+	}
+	return n
+}
+
+// started waits until the guest's counter wrote its first block: the guest
+// prints ECTOBASE-COUNTER-VERIFIED before that.
+func (c *console) started(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(time.Minute)
+	for {
+		if _, ok := c.readCounter(t); ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the guest's counter wrote nothing")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// readCounter is one read of the counter's next block by the guest; false
+// when the block holds none.
+func (c *console) readCounter(t *testing.T) (int, bool) {
 	t.Helper()
 	tag := unique("CTR")
 	from := len(c.output())
 	c.send(t, "echo "+tag+" $(dd if=/dev/vda bs=512 skip=131072 count=1 iflag=direct 2>/dev/null | head -c 20)")
-	m, _ := c.waitFor(t, regexp.MustCompile(tag+` next(\d+)`), from)
-	n, _ := strconv.Atoi(m[1])
-	return n
+	// The answer ends its line; the echoed command goes on after the tag.
+	m, _ := c.waitFor(t, regexp.MustCompile(tag+`(?: next(\d+))?[ \r]*\n`), from)
+	if m[1] == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n, true
 }
 
 func (h *host) wait(t *testing.T, id string, what string, cond func(*machinev1alpha1.Machine) bool) *machinev1alpha1.Machine {
@@ -457,6 +491,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	a.wait(t, m1.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	conA := a.exec(t, m1)
 	conA.waitFor(t, regexp.MustCompile(`ECTOBASE-COUNTER-VERIFIED 0`), 0)
+	conA.started(t)
 	// The probes see the guest, on hostA only; from now on it never runs
 	// on both hosts.
 	running(t, a, m1.Id, a, b)

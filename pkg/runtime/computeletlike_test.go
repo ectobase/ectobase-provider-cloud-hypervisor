@@ -121,6 +121,8 @@ func TestComputeletLikeResyncsAcrossALiveMigration(t *testing.T) {
 	sspec.Interfaces = []*machinev1alpha1.Interface{tapInterface("eth0")}
 	dspec := proto.CloneOf(sspec)
 	dspec.Interfaces = []*machinev1alpha1.Interface{tapInterface("eth0")}
+	// Each execution attempt has a grant of its own, so another attachment.
+	sspec.Interfaces[0].AttachmentId, dspec.Interfaces[0].AttachmentId = "nic-source", "nic-target"
 	s := &computeletLike{h: src, ref: ref(unique("m"), mid, 1), mode: active, staged: sspec}
 	d := &computeletLike{h: dst, ref: ref(unique("m"), mid, 2), mode: target, staged: dspec}
 	for _, p := range []*computeletLike{s, d} {
@@ -174,5 +176,10 @@ func TestComputeletLikeResyncsAcrossALiveMigration(t *testing.T) {
 	resyncAll(t, s, d)
 	if d.last.GetMode() != active || !running(d) {
 		t.Fatalf("the promoted target: %v", d.last)
+	}
+	for p, want := range map[*computeletLike]string{s: "nic-source", d: "nic-target"} {
+		if nics := p.last.GetInterfaces(); len(nics) != 1 || nics[0].GetAttachmentId() != want {
+			t.Fatalf("machine %s after the migration has the interfaces %v, want eth0 of attachment %s", p.ref.Id, nics, want)
+		}
 	}
 }

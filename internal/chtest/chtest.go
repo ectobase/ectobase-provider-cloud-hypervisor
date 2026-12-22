@@ -187,7 +187,7 @@ func CopyGuest(t testing.TB, e Env, path string) {
 func InUserNS(m *testing.M) int {
 	if os.Getenv(envInUserNS) == "1" {
 		// A new network namespace has its loopback down.
-		if err := loopbackUp(); err != nil {
+		if err := LinkUp("lo"); err != nil {
 			fmt.Fprintln(os.Stderr, "chtest: bringing up lo:", err)
 			return 1
 		}
@@ -322,14 +322,14 @@ func WaitOutput(t testing.TB, output func() string, want string, timeout time.Du
 	}
 }
 
-// loopbackUp sets lo up, as `ip link set lo up` does.
-func loopbackUp() error {
+// LinkUp sets the network device name up, as `ip link set <name> up` does.
+func LinkUp(name string) error {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = unix.Close(fd) }()
-	ifr, err := unix.NewIfreq("lo")
+	ifr, err := unix.NewIfreq(name)
 	if err != nil {
 		return err
 	}

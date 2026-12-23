@@ -72,6 +72,29 @@ type host struct {
 	grpc   *grpc.Server
 }
 
+// testMinUptime is the test hosts' MigrationConfig.MinUptime, the mitigation
+// of the device_tree deadlock (cloud-hypervisor#9463): past the firmware's
+// PCI setup, 0.22-0.28 s after the boot (docs/operations.md, "Known issue"),
+// and shorter than the daemon's default. A test waits it out before it
+// migrates (awaitMinUptime); one that does not is refused, and never hangs.
+const testMinUptime = 2 * time.Second
+
+// awaitMinUptime waits, for as long as ctx allows, until the guest of
+// machine id has run MinUptime: Migrate then starts at the first call.
+func (h *host) awaitMinUptime(ctx context.Context, id string) error {
+	for {
+		err := h.srv.checkUptime(id)
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %w", ctx.Err(), err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // newHost starts a provider. ca enables live migration.
 func newHost(t *testing.T, ca *certtest.CA) *host {
 	t.Helper()
@@ -125,6 +148,7 @@ func newHostWith(t *testing.T, ca *certtest.CA, mod func(*Config)) *host {
 		h.cfg.Migration = &MigrationConfig{
 			Listener: ln, Advertise: ln.Addr().String(),
 			CA: hc.CA, Cert: hc.Cert, Key: hc.Key, Relay: relayCommand(t),
+			MinUptime: testMinUptime,
 		}
 	}
 	if mod != nil {

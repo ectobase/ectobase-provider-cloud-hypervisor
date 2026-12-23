@@ -4,11 +4,15 @@
 package runtime
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
 
 	"github.com/ectobase/ectobase/eri/conformance"
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
@@ -39,7 +43,7 @@ func TestConformance(t *testing.T) {
 	conformance.MachineRuntime(t, conformance.MachineFixture{
 		// The clients outlive a restart of either (liveConn).
 		Source: eritest.Dialer(liveConn{src}),
-		Target: eritest.Dialer(liveConn{dst}),
+		Target: eritest.Dialer(targetConn{liveConn{dst}, src}),
 		// Restarted under the whole test: a row's cleanups would stop it.
 		Restart:       func(*testing.T) { src.restart(t) },
 		RestartTarget: func(*testing.T) { dst.restart(t) },
@@ -88,6 +92,37 @@ func TestConformance(t *testing.T) {
 		Eventually:       60 * time.Second,
 		MigrationTimeout: 2 * time.Minute,
 	})
+}
+
+// targetConn is the conformance suite's connection to the target host. A
+// PrepareMigration that succeeded returns once the guest it is for has run
+// the source's MinUptime: every migration of the suite is prepared after its
+// source runs and before its Migrate, so no Migrate is refused as too early,
+// the ones that race a CancelMigration included. Every answer, of either
+// host, reaches the suite as it is.
+type targetConn struct {
+	liveConn
+	src *host
+}
+
+func (c targetConn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	if err := c.liveConn.Invoke(ctx, method, args, reply, opts...); err != nil || method != machinev1alpha1.MachineRuntime_PrepareMigration_FullMethodName {
+		return err
+	}
+	machines, err := c.src.client.ListMachines(ctx, &machinev1alpha1.ListMachinesRequest{})
+	if err != nil {
+		return fmt.Errorf("the fixture: listing the source's machines: %w", err)
+	}
+	mid := args.(*machinev1alpha1.PrepareMigrationRequest).GetRef().GetMachineId()
+	for _, m := range machines.GetMachines() {
+		if m.GetRef().GetMachineId() != mid || m.GetState() != machinev1alpha1.MachineState_MACHINE_STATE_RUNNING {
+			continue
+		}
+		if err := c.src.awaitMinUptime(ctx, m.GetRef().GetId()); err != nil {
+			return fmt.Errorf("the fixture: waiting for the source's guest: %w", err)
+		}
+	}
+	return nil
 }
 
 // resumesAfterReceive counts the resumed events of a VMM's event monitor

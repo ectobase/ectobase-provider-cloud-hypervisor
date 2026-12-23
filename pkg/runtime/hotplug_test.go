@@ -351,21 +351,9 @@ func TestHotplugWaitsForTheMigration(t *testing.T) {
 	p := newPair(t, s)
 	p.slowly()
 	p.src.exec(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
-	// The mitigation of the early-boot deadlock (uptime.go), so the slow
-	// send does not overlap the firmware's PCI setup.
-	p.src.srv.cfg.Migration.MinUptime = 3 * time.Second
 	ctx := t.Context()
 	endpoint := p.prepare(t)
-	p.endpoint = endpoint
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		_, err := p.src.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: p.sref, TargetEndpoint: endpoint, AttemptId: p.attempt})
-		if err == nil {
-			break
-		}
-		if !notEligible(err) || time.Now().After(deadline) {
-			t.Fatal(err)
-		}
-	}
+	p.migrate(t, endpoint)
 	deferred := func(what string, err error) {
 		t.Helper()
 		if status.Code(err) != codes.FailedPrecondition || eristatus.Reason(err) != "" || !strings.Contains(err.Error(), "is migrating") {

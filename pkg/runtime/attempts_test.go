@@ -98,6 +98,9 @@ func TestCancelSerializesWithMigrate(t *testing.T) {
 	h.create(t, r, active, spec(""))
 	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	attempt, endpoint := unique("attempt"), unknownTarget(h)
+	if err := h.awaitMinUptime(ctx, r.Id); err != nil {
+		t.Fatal(err)
+	}
 
 	inside := make(chan struct{})
 	h.srv.migrateHook = func() {

@@ -85,6 +85,9 @@ func (p *pair) prepare(t *testing.T) string {
 func (p *pair) migrate(t *testing.T, endpoint string) {
 	t.Helper()
 	p.endpoint = endpoint
+	if err := p.src.awaitMinUptime(t.Context(), p.sref.Id); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		resp, err := p.src.client.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: p.sref, TargetEndpoint: endpoint, AttemptId: p.attempt})
 		if err != nil {
@@ -228,6 +231,9 @@ func TestMigrateRefusals(t *testing.T) {
 	// A target that refuses the token: the migration FAILED, the source
 	// runs on.
 	h.wait(t, plain.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	if err := h.awaitMinUptime(ctx, plain.Id); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: plain, TargetEndpoint: "ch-migrate://" + h.cfg.Migration.Advertise + "/unknown", AttemptId: unique("attempt")}); err != nil {
 		t.Fatal(err)
 	}

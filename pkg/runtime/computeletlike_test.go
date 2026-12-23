@@ -141,6 +141,9 @@ func TestComputeletLikeResyncsAcrossALiveMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	resyncAll(t, s, d)
+	if err := src.awaitMinUptime(t.Context(), s.ref.Id); err != nil {
+		t.Fatal(err)
+	}
 	// Slowed, so resyncs come while it runs.
 	src.srv.relayTest.Rate = 20 << 20
 	if _, err := src.client.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: s.ref, TargetEndpoint: resp.GetEndpoint(), AttemptId: attempt}); err != nil {

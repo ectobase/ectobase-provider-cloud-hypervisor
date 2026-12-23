@@ -62,7 +62,7 @@ for h in hosts:
               f"--migration-ca=/etc/ectobase/migration/ca.pem --migration-cert=/etc/ectobase/migration/{h.name}.pem "
               f"--migration-key=/etc/ectobase/migration/{h.name}-key.pem")
     h.succeed(f"{run} --unit=probe socat TCP-LISTEN:7102,fork,reuseaddr EXEC:/usr/local/bin/ectobase-guests")
-    h.wait_for_file("/run/ectobase/ceph-volume-plugin.sock")
+    h.wait_for_file("/run/ectobase/plugins/ceph-volume-plugin.sock")
     h.wait_for_file("/run/ectobase/eri/machine.sock")
     h.wait_for_open_port(7102)
     # The freezer check passed (runtime.New runs it before the socket is
@@ -71,7 +71,7 @@ for h in hosts:
     h.fail("systemctl is-active ectobase-vm-:freezer-check.service")
 # hostB's sockets on hostA.
 hostB.succeed(f"{run} --unit=fwd-machine socat TCP-LISTEN:7100,fork,reuseaddr UNIX-CONNECT:/run/ectobase/eri/machine.sock")
-hostB.succeed(f"{run} --unit=fwd-volume socat TCP-LISTEN:7101,fork,reuseaddr UNIX-CONNECT:/run/ectobase/ceph-volume-plugin.sock")
+hostB.succeed(f"{run} --unit=fwd-volume socat TCP-LISTEN:7101,fork,reuseaddr UNIX-CONNECT:/run/ectobase/plugins/ceph-volume-plugin.sock")
 hostB.wait_for_open_port(7100)
 hostB.wait_for_open_port(7101)
 hostA.succeed("mkdir -p /run/hostb")
@@ -82,10 +82,10 @@ hostA.wait_for_file("/run/hostb/volume.sock")
 
 hostA.copy_from_host(f"{bindir}/endtoend.test", "/root/endtoend.test")
 env = ("ECTOBASE_CEPH_TEST_CONF=/etc/ceph/ceph.conf ECTOBASE_CEPH_TEST_KEYRING=/etc/ceph/ceph.client.admin.keyring "
-       "ECTOBASE_E2E_HOST_A_MACHINE=/run/ectobase/eri/machine.sock ECTOBASE_E2E_HOST_A_VOLUME=/run/ectobase/ceph-volume-plugin.sock "
-       "ECTOBASE_E2E_HOST_A_PROBE=127.0.0.1:7102 "
+       "ECTOBASE_E2E_HOST_A_MACHINE=/run/ectobase/eri/machine.sock ECTOBASE_E2E_HOST_A_VOLUME=/run/ectobase/plugins/ceph-volume-plugin.sock "
+       f"ECTOBASE_E2E_HOST_A_PROBE=127.0.0.1:7102 ECTOBASE_E2E_HOST_A_ADDRESS={ip['hostA']} "
        "ECTOBASE_E2E_HOST_B_MACHINE=/run/hostb/machine.sock ECTOBASE_E2E_HOST_B_VOLUME=/run/hostb/volume.sock "
-       f"ECTOBASE_E2E_HOST_B_PROBE={ip['hostB']}:7102 "
+       f"ECTOBASE_E2E_HOST_B_PROBE={ip['hostB']}:7102 ECTOBASE_E2E_HOST_B_ADDRESS={ip['hostB']} "
        f"PATH={path}:$PATH")
 status, out = hostA.execute(f"cd /tmp && {env} /root/endtoend.test -test.v -test.count=1 -test.timeout=20m 2>&1", timeout=1500)
 hostA.log(f"=== endtoend.test (exit {status}) ===\n{out}")

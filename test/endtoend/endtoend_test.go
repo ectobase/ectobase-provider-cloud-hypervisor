@@ -47,6 +47,8 @@ import (
 const (
 	active = corev1alpha1.GrantMode_GRANT_MODE_ACTIVE
 	target = corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET
+	// bindingRevision is the revision of every attachment's one host binding.
+	bindingRevision = 1
 	// stateDir is hostA's MachineRuntime's --state-dir (the default; e2e.py).
 	stateDir = "/var/lib/ectobase-ch"
 )
@@ -59,24 +61,32 @@ func unique(prefix string) string {
 
 // host is one host's providers: provider-ceph's VolumePlugin and this
 // MachineRuntime, both daemons, reached over their ERI sockets, and the
-// probe that lists the machines whose guest runs there.
+// probe that lists the machines whose guest runs there. addr is its address
+// on the storage network.
 type host struct {
 	name  string
+	addr  string
 	vn    volumepluginv1alpha1.VolumePluginClient
 	mr    machinev1alpha1.MachineRuntimeClient
 	id    identityv1alpha1.IdentityClient
 	probe string
 }
 
+// incarnation is the host as a binding names it. It does not reboot in the
+// test: its UID stays.
+func (h *host) incarnation() *corev1alpha1.HostIncarnation {
+	return &corev1alpha1.HostIncarnation{Name: h.name, Uid: h.name + "-uid"}
+}
+
 // dialHost connects to the sockets the VM test names in
 // ECTOBASE_E2E_<NAME>_MACHINE and _VOLUME; _PROBE is the host:port of its
-// guest probe.
+// guest probe, _ADDRESS its storage-network IP.
 func dialHost(t *testing.T, name string) *host {
 	t.Helper()
 	env := "ECTOBASE_E2E_" + strings.ToUpper(name)
-	machine, volume, probe := os.Getenv(env+"_MACHINE"), os.Getenv(env+"_VOLUME"), os.Getenv(env+"_PROBE")
-	if machine == "" || volume == "" || probe == "" {
-		t.Skipf("%s_MACHINE, _VOLUME and _PROBE are not set: run in the NixOS VM test (make test-vm)", env)
+	machine, volume, probe, addr := os.Getenv(env+"_MACHINE"), os.Getenv(env+"_VOLUME"), os.Getenv(env+"_PROBE"), os.Getenv(env+"_ADDRESS")
+	if machine == "" || volume == "" || probe == "" || addr == "" {
+		t.Skipf("%s_MACHINE, _VOLUME, _PROBE and _ADDRESS are not set: run in the NixOS VM test (make test-vm)", env)
 	}
 	mc, err := socket.Dial("unix://" + machine)
 	if err != nil {
@@ -89,7 +99,7 @@ func dialHost(t *testing.T, name string) *host {
 	}
 	t.Cleanup(func() { _ = vc.Close() })
 	return &host{
-		name: name, vn: volumepluginv1alpha1.NewVolumePluginClient(vc),
+		name: name, addr: addr, vn: volumepluginv1alpha1.NewVolumePluginClient(vc),
 		mr: machinev1alpha1.NewMachineRuntimeClient(mc), id: identityv1alpha1.NewIdentityClient(mc),
 		probe: probe,
 	}
@@ -420,11 +430,13 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	}
 	c.writeImage(t, vol, guest)
 
-	// stage publishes the volume to a new attachment and stages it on h,
-	// as core's volumeprovider and computelet do; it returns the machine's boot
-	// volume and the release (Unstage, then Unpublish). The release's
-	// holderReleased is core's holder_released: true only for a release
-	// after the holder's own Unstage, as the cell confirms it (LM5).
+	// stage publishes the volume to a new attachment, authorizes h for it
+	// (its first and only binding) and stages it there with the credential
+	// that answers, as core's volumeprovider and computelet do; it returns
+	// the machine's boot volume, the attachment and the release (Unstage,
+	// then Unpublish). The release's holderReleased is core's
+	// holder_released: true only for a release after the holder's own
+	// Unstage, as the cell confirms it (LM5).
 	stage := func(h *host, epoch int64, mode corev1alpha1.GrantMode) (*machinev1alpha1.Volume, string, func(holderReleased bool)) {
 		t.Helper()
 		att := unique("att")
@@ -432,7 +444,20 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Publish at epoch %d: %v", epoch, err)
 		}
-		st, err := h.vn.Stage(ctx, &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: pub.GetConnection()})
+		if len(pub.GetConnection().GetCredential()) != 0 {
+			t.Fatalf("Publish at epoch %d answered a credential before a host was authorized", epoch)
+		}
+		auth, err := vr.AuthorizeHost(ctx, &volumeruntimev1alpha1.AuthorizeHostRequest{
+			AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode,
+			Host: h.incarnation(), Addresses: []string{h.addr}, CellUid: "cell-uid",
+			InstanceUid: unique("instance"), MachineEpoch: epoch, BindingRevision: bindingRevision,
+		})
+		if err != nil {
+			t.Fatalf("AuthorizeHost of %s at epoch %d: %v", h.name, epoch, err)
+		}
+		conn := pub.GetConnection()
+		conn.Credential = auth.GetCredential()
+		st, err := h.vn.Stage(ctx, &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn, Host: h.incarnation()})
 		if err != nil {
 			t.Fatalf("Stage on %s: %v", h.name, err)
 		}
@@ -537,7 +562,8 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		t.Fatalf("%d writer-handoff obligations of the source before its handoff", n)
 	}
 	t0 := time.Now()
-	if _, err := vr.Promote(ctx, &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2}); err != nil {
+	if _, err := vr.Promote(ctx, &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2,
+		Host: b.incarnation(), BindingRevision: bindingRevision}); err != nil {
 		t.Fatal(err)
 	}
 	runtimePromote := time.Since(t0)
@@ -546,7 +572,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		t.Fatal("no writer-handoff obligation cuts the source's client off after VolumeRuntime.Promote")
 	}
 	t0 = time.Now()
-	if _, err := b.vn.Promote(ctx, &volumepluginv1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2}); err != nil {
+	if _, err := b.vn.Promote(ctx, &volumepluginv1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Host: b.incarnation()}); err != nil {
 		t.Fatal(err)
 	}
 	pluginPromote := time.Since(t0)

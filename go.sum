@@ -4,8 +4,8 @@ github.com/coreos/go-systemd/v22 v22.7.0 h1:LAEzFkke61DFROc7zNLX/WA2i5J8gYqe0rSj
 github.com/coreos/go-systemd/v22 v22.7.0/go.mod h1:xNUYtjHu2EDXbsxz1i41wouACIwT7Ybq9o0BQhMwD0w=
 github.com/ectobase/ectobase-provider-ceph v0.0.0-20261222161256-4ad694d86b72 h1:gHkLSn1VkgKA23RaWkUoYCKYpIYF2gRq4FGbFgWWLwM=
 github.com/ectobase/ectobase-provider-ceph v0.0.0-20261222161256-4ad694d86b72/go.mod h1:tyjid9IUAbilKGaZ9TvKJrBYKT+GetOYIAQpFec2fJQ=
-github.com/ectobase/ectobase/eri v0.0.0-20261222123842-5f9f5671c320 h1:7oW1Ywx23tZmOY1agPGT/siUOI/bwoaIjWwRDUq8Piw=
-github.com/ectobase/ectobase/eri v0.0.0-20261222123842-5f9f5671c320/go.mod h1:6oCETIgQvMn/8egurDtzNMvQJ04F5eRSn+SuhRA1G0c=
+github.com/ectobase/ectobase/eri v0.0.0-20261223035948-24e69daca517 h1:z/src9kDS4g9/M+I/E4tyW35XhOv/ybGWTs5eARZLOE=
+github.com/ectobase/ectobase/eri v0.0.0-20261223035948-24e69daca517/go.mod h1:6oCETIgQvMn/8egurDtzNMvQJ04F5eRSn+SuhRA1G0c=
 github.com/godbus/dbus/v5 v5.2.4 h1:F2gUCy++NMIxGmo9J+z5le/+ZC8W1OgeR51P4i9ZB/U=
 github.com/godbus/dbus/v5 v5.2.4/go.mod h1:3AAv2+hPq5rdnr5txxxRwiGjPXamgoIHgz9FPBfOp3c=
 github.com/gofrs/uuid/v5 v5.5.1 h1:z1Ce19/JwNidXpy3tOQc3241lnJLKdKyq/xlNvlD4Ng=

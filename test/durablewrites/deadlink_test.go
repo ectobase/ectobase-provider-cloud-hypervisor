@@ -108,10 +108,11 @@ func (m *machine) watchRemains(t *testing.T, vmm int) (end func()) {
 // onADeadLink cuts hostA's link under a guest that writes, flushes, reads and
 // discards, and returns its VMM. stuck: with a thread of it in a discard, which
 // no SIGKILL ends; else with none.
+// Which it is is chance: about one cut in ten finds none.
 func (m *machine) onADeadLink(t *testing.T, stuck bool) (vmm int) {
 	t.Helper()
 	vmm = vmmPID(t, m.src.Id)
-	for range 30 {
+	for range 90 {
 		link(t, "loss 100%")
 		time.Sleep(4 * time.Second)
 		if r := m.remains(vmm); r.outstanding() > 0 && strings.Contains(r.threads, ":D:") == stuck {

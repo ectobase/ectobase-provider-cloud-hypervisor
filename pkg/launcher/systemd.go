@@ -333,7 +333,9 @@ func (s *Systemd) Stop(ctx context.Context, id string) error {
 		if n := dbusName(err); n != errNoSuchUnit && n != errNotLoaded {
 			return fmt.Errorf("reading %s: %w", unit, err)
 		}
-	} else if n := tasks(p); n > 0 {
+	} else if n, err := tasks(p); err != nil {
+		return fmt.Errorf("reading %s: %w", unit, err)
+	} else if n > 0 {
 		return fmt.Errorf("%s: %w: %d", unit, ErrLeft, n)
 	}
 	// A failed unit stays loaded until reset.
@@ -376,13 +378,17 @@ func (s *Systemd) Kill(ctx context.Context, id string) error {
 
 // tasks is the number of threads in a unit's cgroup, by its service
 // properties: zombies count, which a process is while one of its threads is in
-// the kernel. systemd says all ones when the unit has no cgroup any more.
-func tasks(p map[string]any) uint64 {
-	n, _ := p["TasksCurrent"].(uint64)
-	if n == math.MaxUint64 {
-		return 0
+// the kernel. systemd says all ones when the unit has no cgroup any more; an
+// answer without the number says nothing, not that none is left.
+func tasks(p map[string]any) (uint64, error) {
+	n, ok := p["TasksCurrent"].(uint64)
+	if !ok {
+		return 0, fmt.Errorf("systemd does not say how many tasks are left: TasksCurrent is %v", p["TasksCurrent"])
 	}
-	return n
+	if n == math.MaxUint64 {
+		return 0, nil
+	}
+	return n, nil
 }
 
 // asInt reads an integer D-Bus property of any width.
@@ -430,7 +436,9 @@ func (s *Systemd) Status(ctx context.Context, id string) (Status, error) {
 	if err != nil {
 		return Status{}, fmt.Errorf("reading %s: %w", unit, err)
 	}
-	if tasks(p) > 0 {
+	if n, err := tasks(p); err != nil {
+		return Status{}, fmt.Errorf("reading %s: %w", unit, err)
+	} else if n > 0 {
 		return Status{State: Running, Ending: true, Stamp: stamp}, nil
 	}
 	st := Status{State: Exited, Stamp: stamp}

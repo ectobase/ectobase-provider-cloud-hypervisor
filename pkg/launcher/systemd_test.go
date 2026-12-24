@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"testing"
@@ -18,6 +19,9 @@ import (
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
+
+// noCgroup is TasksCurrent of a unit without a cgroup.
+const noCgroup = uint64(math.MaxUint64)
 
 // fakeConn is a systemd manager that records what it was asked.
 type fakeConn struct {
@@ -97,7 +101,10 @@ func (f *fakeConn) GetUnitPropertiesContext(_ context.Context, unit string) (map
 }
 
 func (f *fakeConn) GetUnitTypePropertiesContext(_ context.Context, unit, _ string) (map[string]any, error) {
-	return f.service[unit], nil
+	if p, ok := f.service[unit]; ok {
+		return p, nil
+	}
+	return map[string]any{"TasksCurrent": noCgroup}, nil
 }
 
 func (f *fakeConn) ListUnitsByPatternsContext(context.Context, []string, []string) ([]sd.UnitStatus, error) {
@@ -180,11 +187,11 @@ func TestStatus(t *testing.T) {
 	s := newSystemd(f, SystemdOptions{})
 	f.unit["ectobase-vm-run.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "active", "SubState": "running"}
 	f.unit["ectobase-vm-ok.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "active", "SubState": "exited"}
-	f.service["ectobase-vm-ok.service"] = map[string]any{"ExecMainCode": int32(1), "ExecMainStatus": int32(0)}
+	f.service["ectobase-vm-ok.service"] = map[string]any{"ExecMainCode": int32(1), "ExecMainStatus": int32(0), "TasksCurrent": noCgroup}
 	f.unit["ectobase-vm-err.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed"}
-	f.service["ectobase-vm-err.service"] = map[string]any{"ExecMainCode": int32(1), "ExecMainStatus": int32(3)}
+	f.service["ectobase-vm-err.service"] = map[string]any{"ExecMainCode": int32(1), "ExecMainStatus": int32(3), "TasksCurrent": noCgroup}
 	f.unit["ectobase-vm-sig.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed"}
-	f.service["ectobase-vm-sig.service"] = map[string]any{"ExecMainCode": int32(2), "ExecMainStatus": int32(9)}
+	f.service["ectobase-vm-sig.service"] = map[string]any{"ExecMainCode": int32(2), "ExecMainStatus": int32(9), "TasksCurrent": noCgroup}
 	// Killed, given up by systemd, and still there: a zombie and its thread in
 	// the kernel (seen on a dead krbd disk). All ones: the cgroup is gone.
 	f.unit["ectobase-vm-left.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed"}
@@ -192,7 +199,7 @@ func TestStatus(t *testing.T) {
 	f.unit["ectobase-vm-reset.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead"}
 	f.service["ectobase-vm-reset.service"] = map[string]any{"TasksCurrent": uint64(1)}
 	f.unit["ectobase-vm-empty.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed"}
-	f.service["ectobase-vm-empty.service"] = map[string]any{"ExecMainCode": int32(2), "ExecMainStatus": int32(9), "TasksCurrent": uint64(math.MaxUint64)}
+	f.service["ectobase-vm-empty.service"] = map[string]any{"ExecMainCode": int32(2), "ExecMainStatus": int32(9), "TasksCurrent": noCgroup}
 	f.unit["ectobase-vm-stopping.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "deactivating", "SubState": "final-sigkill"}
 	for id, want := range map[string]Status{
 		"stopping": {State: Running, Ending: true},
@@ -208,6 +215,25 @@ func TestStatus(t *testing.T) {
 		got, err := s.Status(t.Context(), id)
 		if err != nil || got != want {
 			t.Errorf("Status(%s) = %+v, %v; want %+v", id, got, err, want)
+		}
+	}
+}
+
+// TestNoNumberOfTasksIsNotNone: an answer without TasksCurrent does not read
+// as an ended unit.
+func TestNoNumberOfTasksIsNotNone(t *testing.T) {
+	unit := "ectobase-vm-m.service"
+	for _, p := range []map[string]any{nil, {"TasksCurrent": "2"}, {"TasksCurrent": nil}} {
+		f := newFakeConn()
+		s := newSystemd(f, SystemdOptions{})
+		f.unit[unit] = map[string]any{"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed"}
+		f.service[unit] = map[string]any{"Slice": DefaultSlice, "ExecMainCode": int32(2), "ExecMainStatus": int32(9)}
+		maps.Copy(f.service[unit], p)
+		if st, err := s.Status(t.Context(), "m"); err == nil {
+			t.Errorf("Status with %v: %+v, want an error", p, st)
+		}
+		if err := s.Kill(t.Context(), "m"); err == nil || len(f.reset) != 0 {
+			t.Errorf("Kill with %v: %v, reset %v; want an error and no reset", p, err, f.reset)
 		}
 	}
 }
@@ -431,7 +457,7 @@ func TestKillAndStopRefuseAUnitOfAnotherSlice(t *testing.T) {
 	if len(f.killed)+len(f.stopped)+len(f.reset) != 0 {
 		t.Fatalf("killed %v, stopped %v, reset %v", f.killed, f.stopped, f.reset)
 	}
-	f.service["ectobase-vm-x-a.service"] = map[string]any{"Slice": "ectobase-vms.slice"}
+	f.service["ectobase-vm-x-a.service"] = map[string]any{"Slice": "ectobase-vms.slice", "TasksCurrent": noCgroup}
 	if err := s.Kill(t.Context(), "x-a"); err != nil {
 		t.Fatalf("Kill of our unit: %v", err)
 	}

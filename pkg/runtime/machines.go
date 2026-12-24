@@ -48,10 +48,11 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 	if err := validateIdentity(spec); err != nil {
 		return nil, err
 	}
+	_ = staleRequests(spec.GetVolumes()...) // before the lock: readSetting
 	unlock := s.lock(ref.GetId())
 	defer unlock()
 
-	rec, err := s.store.Load(ref.GetId())
+	rec, err := s.load(ref.GetId())
 	if err != nil && !errors.Is(err, vmstate.ErrNoRecord) {
 		return nil, unavailable("reading machine %s: %v", ref.GetId(), err)
 	}
@@ -185,7 +186,7 @@ func (s *Server) GetMachine(ctx context.Context, req *machinev1alpha1.GetMachine
 	}
 	unlock := s.lock(req.GetId())
 	defer unlock()
-	rec, err := s.store.Load(req.GetId())
+	rec, err := s.load(req.GetId())
 	if errors.Is(err, vmstate.ErrNoRecord) {
 		return nil, status.Errorf(codes.NotFound, "machine %s not found", req.GetId())
 	}
@@ -204,7 +205,7 @@ func (s *Server) ListMachines(ctx context.Context, _ *machinev1alpha1.ListMachin
 	resp := &machinev1alpha1.ListMachinesResponse{}
 	for _, id := range ids {
 		unlock := s.lock(id)
-		rec, err := s.store.Load(id)
+		rec, err := s.load(id)
 		if err == nil {
 			resp.Machines = append(resp.Machines, s.observe(ctx, rec))
 		}
@@ -231,6 +232,12 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 	ref := req.GetRef()
 	if err := checkRef(ref); err != nil {
 		return nil, err
+	}
+	if power == machinev1alpha1.Power_POWER_ON { // before the lock: readSetting
+		if rec, err := s.store.Load(ref.GetId()); err == nil {
+			spec, _ := rec.MachineSpec()
+			_ = staleRequests(spec.GetVolumes()...)
+		}
 	}
 	unlock := s.lock(ref.GetId())
 	defer unlock()

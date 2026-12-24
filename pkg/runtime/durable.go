@@ -10,8 +10,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -80,39 +83,135 @@ func blockDevice(path string) (string, bool) {
 	return name, true
 }
 
-// staleRequests is an error, which names the disk, while the block device of a
-// volume that is about to be opened for a guest has requests outstanding. They
-// are from before: a request outlives the VMM that made it and was killed, and
-// is carried out once the disk's backend answers again. A guest that ran by
-// then would have its own, later write overwritten. Somebody else's request
-// (udev probes disks) only delays the guest. Of a file, or a device this
-// runtime cannot see, nothing is known.
+// staleRequests is an error, which names the disk, unless the block device of
+// every volume that is about to be opened for a guest is known to have no request
+// outstanding. They would be from before: a request outlives the VMM that made it
+// and was killed, and is carried out once the disk's backend answers again. A
+// guest that ran by then would have its own, later write overwritten. Somebody
+// else's request (udev probes disks) only delays the guest. Of a file, or a
+// device this runtime cannot see, nothing is known.
 func staleRequests(vols ...*machinev1alpha1.Volume) error {
 	for _, v := range vols {
 		path := v.GetDevice().GetBlockPath()
 		if path == "" {
 			continue
 		}
-		dev, _ := blockDevice(path)
-		if dev == "" {
+		dev, isDevice := blockDevice(path)
+		if !isDevice {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(sysClassBlock, dev, "inflight"))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		var reads, writes int
-		if err == nil {
-			_, err = fmt.Sscan(string(data), &reads, &writes)
-		}
+		n, err := outstanding(dev)
 		if err != nil {
-			return fmt.Errorf("reading the outstanding requests of disk %s (%s): %w", v.GetName(), path, err)
+			return fmt.Errorf("whether disk %s (%s) has requests outstanding from before is not known: %w", v.GetName(), path, err)
 		}
-		if reads+writes > 0 {
-			return fmt.Errorf("disk %s (%s) has %d requests outstanding from before, which its storage has not answered; they may still write", v.GetName(), path, reads+writes)
+		if n > 0 {
+			return fmt.Errorf("disk %s (%s) has %d requests outstanding from before, which its storage has not answered; they may still write", v.GetName(), path, n)
 		}
 	}
 	return nil
+}
+
+// outstanding is the number of requests block device dev was given and has not
+// answered: the ninth number of its stat. Its inflight would leave out those its
+// driver has not begun. The kernel counts none that came while queue/iostats was
+// 0. A request-based device (krbd) waits for them all before it takes a 1 there,
+// a device-mapper one does not; so the devices below are asked too, as long as
+// dev is all that uses them: on a disk that others use there is always some
+// request.
+func outstanding(dev string) (int, error) {
+	if dev == "" {
+		return 0, errors.New("sysfs does not know the device")
+	}
+	dir := filepath.Join(sysClassBlock, dev)
+	data, err := os.ReadFile(dir + "/stat")
+	if err != nil {
+		return 0, err
+	}
+	f := strings.Fields(string(data))
+	if len(f) < 9 {
+		return 0, fmt.Errorf("%s/stat is %q", dir, data)
+	}
+	if n, err := strconv.Atoi(f[8]); n != 0 || err != nil {
+		return n, err
+	}
+	// Only now: this read may block (readSetting).
+	setting := dir + "/queue/iostats"
+	on, err := readSetting(setting)
+	if errors.Is(err, fs.ErrNotExist) { // a partition: its disk's
+		setting = dir + "/../queue/iostats"
+		on, err = readSetting(setting)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if strings.TrimSpace(string(on)) != "1" {
+		return 0, fmt.Errorf("the kernel counts none while %s is 0; once the storage answers again, set it to 1", setting)
+	}
+	below, err := os.ReadDir(dir + "/slaves")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) { // a partition has none
+		return 0, err
+	}
+	for _, b := range below {
+		users, err := os.ReadDir(filepath.Join(sysClassBlock, b.Name(), "holders"))
+		if err != nil {
+			return 0, err
+		}
+		if len(users) > 1 {
+			continue
+		}
+		if n, err := outstanding(b.Name()); n != 0 || err != nil {
+			return n, err
+		}
+	}
+	return 0, nil
+}
+
+// settingTimeout bounds the wait for a read of a queue's setting.
+var settingTimeout = time.Second
+
+// settingReads are the reads of queue settings under way, by path.
+var settingReads = struct {
+	sync.Mutex
+	m map[string]*settingRead
+}{m: map[string]*settingRead{}}
+
+type settingRead struct {
+	begun time.Time
+	done  chan struct{}
+	data  []byte
+	err   error
+}
+
+// readSetting reads a queue's setting. While a write to one waits for the
+// device's outstanding requests, and so for its storage, the kernel lets nobody
+// read them (limits_lock), and nothing ends such a read: its thread stays in the
+// kernel, and keeps this process from exiting. So there is one read of a file at
+// a time, and one that is not done within settingTimeout is not waited for, by
+// later callers not at all.
+//
+// A caller that is about to take a machine's lock asks staleRequests before too:
+// the wait is over by then, and is not one for whoever needs the lock.
+func readSetting(path string) ([]byte, error) {
+	settingReads.Lock()
+	r := settingReads.m[path]
+	if r == nil {
+		r = &settingRead{begun: time.Now(), done: make(chan struct{})}
+		settingReads.m[path] = r
+		go func() {
+			r.data, r.err = os.ReadFile(path)
+			settingReads.Lock()
+			delete(settingReads.m, path)
+			settingReads.Unlock()
+			close(r.done)
+		}()
+	}
+	settingReads.Unlock()
+	select {
+	case <-r.done:
+		return r.data, r.err
+	case <-time.After(time.Until(r.begun.Add(settingTimeout))):
+		return nil, fmt.Errorf("%s cannot be read, as while a write to the queue's settings waits for the storage", path)
+	}
 }
 
 // openedAs is how the VMM opens volume v as its disk d.

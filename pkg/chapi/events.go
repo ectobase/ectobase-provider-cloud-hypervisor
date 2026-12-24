@@ -54,10 +54,18 @@ func (t Timestamp) Since() time.Duration {
 // objects. A record cut off at the end (still being written) is left out.
 // A missing file has no events.
 func ReadEvents(path string) ([]Event, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	events, err := ReadAllEvents(path)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return events, nil
 	}
+	return events, err
+}
+
+// ReadAllEvents is ReadEvents for a caller that concludes something from an
+// event that is not there: a missing file and a record cut off at the end are
+// errors too, the latter with the events before it.
+func ReadAllEvents(path string) ([]Event, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +74,7 @@ func ReadEvents(path string) ([]Event, error) {
 	for {
 		var e Event
 		err := dec.Decode(&e)
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		if err == io.EOF {
 			return out, nil
 		}
 		if err != nil {

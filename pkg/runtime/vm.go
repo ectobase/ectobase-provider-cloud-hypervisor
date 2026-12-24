@@ -239,11 +239,15 @@ func (s *Server) prepareDir(ctx context.Context, rec *vmstate.Record, spec *mach
 
 // startUnit starts machine id's VMM and waits until its API answers. A
 // leftover unit (exited, or one whose VMM a crash left behind) is
-// replaced.
+// replaced, and an earlier VMM's events are removed: those that are there are
+// this one's.
 func (s *Server) startUnit(ctx context.Context, id string, spec *machinev1alpha1.MachineSpec) error {
 	// A new VMM, a new monitor clock (uptime.go).
 	s.forgetClock(id)
 	start := func() error {
+		if err := removeFiles(s.store.Dir(id), eventsFile); err != nil {
+			return err
+		}
 		return s.cfg.Launcher.Start(ctx, id, launcher.Spec{
 			Argv:   argv(s.cfg.CloudHypervisor),
 			Dir:    s.store.Dir(id),
@@ -251,7 +255,15 @@ func (s *Server) startUnit(ctx context.Context, id string, spec *machinev1alpha1
 			Stamp:  s.cfg.StateDir, Sandbox: s.vmmSandbox(),
 		})
 	}
-	err := start()
+	st, err := s.cfg.Launcher.Status(ctx, id)
+	if err != nil {
+		return err
+	}
+	// A VMM that runs keeps its events until it is killed.
+	err = launcher.ErrExists
+	if st.State == launcher.Unknown {
+		err = start()
+	}
 	if errors.Is(err, launcher.ErrExists) {
 		if err := s.replaceable(ctx, id); err != nil {
 			return err
@@ -371,39 +383,6 @@ func (s *Server) realize(ctx context.Context, rec *vmstate.Record) error {
 	return nil
 }
 
-// boot is vm.boot, recorded in rec.Booted. The VMM opens the disks now: how
-// is recorded before (noteDisks).
-func (s *Server) boot(ctx context.Context, c *chapi.Client, rec *vmstate.Record) error {
-	spec, err := rec.MachineSpec()
-	if err != nil {
-		return unavailable("%v", err)
-	}
-	info, err := c.Info(ctx)
-	if err == nil {
-		err = s.noteDisks(ctx, c, rec, spec, info)
-	}
-	if err != nil {
-		return unavailable("booting machine %s: %v", rec.Ref.ID, err)
-	}
-	if err := s.store.Save(rec); err != nil {
-		return unavailable("saving machine %s: %v", rec.Ref.ID, err)
-	}
-	// The last thing before the guest may read and write.
-	if err := staleRequests(spec.GetVolumes()...); err != nil {
-		return unavailable("machine %s is not booted yet: %v", rec.Ref.ID, err)
-	}
-	if err := c.Boot(ctx); err != nil {
-		return unavailable("booting machine %s: %v", rec.Ref.ID, err)
-	}
-	if !rec.Booted {
-		rec.Booted = true
-		if err := s.store.Save(rec); err != nil {
-			return unavailable("saving machine %s: %v", rec.Ref.ID, err)
-		}
-	}
-	return nil
-}
-
 // observe is the machine as its host sees it: the record, the unit and
 // the VMM. A migration target that is receiving is never asked: its VMM
 // answers no call until the migration ends.
@@ -471,8 +450,9 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 		m.State, m.Power = machinev1alpha1.MachineState_MACHINE_STATE_RUNNING, machinev1alpha1.Power_POWER_ON
 	default:
 		m.State, m.Power = machinev1alpha1.MachineState_MACHINE_STATE_STOPPED, machinev1alpha1.Power_POWER_OFF
-		if spec.GetPower() == machinev1alpha1.Power_POWER_ON && staleRequests(spec.GetVolumes()...) != nil {
-			// Its boot waits (boot), and is asked for again.
+		if spec.GetPower() == machinev1alpha1.Power_POWER_ON && (!rec.Booted || rec.Booting != nil || rec.BootWaits) {
+			// Its boot waits, or did not succeed yet, and is asked for again
+			// (boot.go).
 			m.State = machinev1alpha1.MachineState_MACHINE_STATE_PENDING
 		}
 	}

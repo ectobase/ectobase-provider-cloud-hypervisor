@@ -58,6 +58,13 @@ type Ref struct {
 	Epoch     int64  `json:"epoch"`
 }
 
+// Booting is a vm.boot in progress.
+type Booting struct {
+	// EventsFrom is the number of events.json records before the call, or -1
+	// when the file did not tell: its events prove nothing then.
+	EventsFrom int `json:"eventsFrom"`
+}
+
 // Record is a machine's durable record.
 type Record struct {
 	Version int          `json:"version"`
@@ -76,6 +83,13 @@ type Record struct {
 	// Booted: the VM has booted once. A repeated CreateMachine boots a
 	// machine that is not, while its power is POWER_ON.
 	Booted bool `json:"booted,omitempty"`
+	// Booting: a vm.boot was sent whose outcome is not known yet. It is
+	// written before the call, which on dead storage outlives its timeout and
+	// this process.
+	Booting *Booting `json:"booting,omitempty"`
+	// BootWaits: the last boot asked for was not sent, as a disk may have
+	// requests outstanding from before.
+	BootWaits bool `json:"bootWaits,omitempty"`
 	// StopDeadline is when a POWER_OFF in progress stops the VM
 	// (vm.shutdown) if the guest has not powered off by then. The first
 	// POWER_OFF sets it and POWER_ON clears it, so a repeated POWER_OFF or

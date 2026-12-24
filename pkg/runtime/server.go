@@ -529,7 +529,7 @@ func (s *Server) use(ref *machinev1alpha1.MachineRef) (*vmstate.Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	rec, err := s.store.Load(ref.GetId())
+	rec, err := s.load(ref.GetId())
 	if errors.Is(err, vmstate.ErrNoRecord) {
 		return nil, status.Errorf(codes.NotFound, "machine %s not found", ref.GetId())
 	}

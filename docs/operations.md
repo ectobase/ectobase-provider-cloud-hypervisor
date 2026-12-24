@@ -601,11 +601,60 @@ storage it is always the kill.
   such a request (`Device or resource busy`). The daemon boots no VM on, and
   hot-plugs no disk of, a block device that has requests outstanding:
   CreateMachine, POWER_ON and AttachVolume answer `UNAVAILABLE` and name the
-  disk, and the machine is `PENDING`. `/sys/class/block/<dev>/inflight` shows
-  them.
+  disk, and the machine is `PENDING`. The ninth number of
+  `/sys/class/block/<dev>/stat` is their count.
+- **The kernel counts no request that comes while the device's
+  `queue/iostats` is 0.** The daemon then refuses in the same way and names
+  the setting, which has to be 1, the kernel's default. **Set it to 1 only once
+  the storage answers again** (next item). A device-mapper device takes the 1
+  at once, without counting what is outstanding. The daemon therefore
+  asks the devices below a device too, as long as nothing else uses them. The
+  Ceph volume plugin's device-mapper device is alone on its krbd device, so it
+  is fully covered.
+- **Do not write a krbd device's queue settings while the storage is away.**
+  The write waits until every outstanding request is answered, and until then
+  nobody can read the settings either. The daemon reads `queue/iostats` only
+  when no request is counted, waits 1 s, and refuses as above, but the one
+  thread that reads stays in the kernel, and the daemon's process cannot end
+  before the storage answers:
+  - *systemd unit*: a stop lasts until systemd gives the process up. The daemon
+    let go of its state directory and ports at the SIGTERM, so it can be started
+    again then.
+  - *chart*: the old pod stays `Terminating`, and the DaemonSet starts no new
+    one on that node and goes on to no other. The node has no MachineRuntime
+    until then.
+  - *a daemon that was killed, or crashed*: its state directory and ports stay
+    taken, and no new one starts until then.
+
+  The VMs run on in each case, as they are units of their own.
+- **Not covered: a device-mapper device on a disk that others use too**, such
+  as a volume group's. Such a disk always has some request, so it is left out,
+  and the device's own count is all there is. Requests that came while the
+  device's `queue/iostats` was 0 are not seen once it is 1 again: leave it at 1,
+  or set it back only when no killed VMM's request can be outstanding.
 
 What to do: bring the storage back. If the host has lost it for good, the
 machine moves on by a Fence, not by this host.
+
+### A boot while the storage does not answer
+
+cloud-hypervisor opens the disks in `vm.boot`, and hangs there on dead
+storage. The machine is `PENDING`, CreateMachine and POWER_ON answer
+`UNAVAILABLE`, and the machine starts by itself once the storage is back, in
+the same VMM, whether anybody asks again or not. (With Ceph that was up to
+80 s after a dead link came back.) A POWER_OFF or a DeleteMachine meanwhile ends
+as above: not before no thread of the VMM is left.
+
+The daemon records a `vm.boot` before it sends it, and reads its outcome from
+that record and the VMM's `events.json`, also after a restart:
+
+- `booted`: the guest ran. If it powered itself off since, it is not started
+  again by a repeated CreateMachine.
+- every event, and no `booted`: the guest never executed an instruction. What
+  the failed `vm.boot` left is cleared (`vm.shutdown`), and the next
+  CreateMachine or POWER_ON boots it again, in the same VMM and epoch.
+- anything else, such as a file that is missing or ends in half a record: the
+  VMM is killed and the machine is `TERMINATED`.
 
 ## Live migration
 

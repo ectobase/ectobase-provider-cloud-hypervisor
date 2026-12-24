@@ -99,9 +99,13 @@ type standingVMM struct {
 	mu                         sync.Mutex
 	state                      string
 	diskAnswers                bool
-	hangs                      bool   // vm.shutdown does not answer
-	deaf                       bool   // the guest ignores the power button
-	onPaused                   func() // called, without mu, before vm.pause's success is answered
+	hangs                      bool          // vm.shutdown does not answer
+	deaf                       bool          // the guest ignores the power button
+	locked                     bool          // vm.boot fails at the lock of a disk
+	owned                      bool          // the VM of a vm.boot that failed late
+	dead                       chan struct{} // not nil: a vm.boot hangs in the kernel until it is closed
+	busy                       chan struct{} // dead, once a vm.boot hangs: no call is answered
+	onPaused                   func()        // called, without mu, before vm.pause's success is answered
 	pauses, resumes, shutdowns int
 	calledInOrder              []string // of button, resume, shutdown and boot
 }
@@ -179,16 +183,39 @@ func (v *standingVMM) serve(t *testing.T, dir string) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /api/v1/vmm.ping", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, `{"version":"55.0.0"}`) })
-	mux.HandleFunc("PUT /api/v1/vm.boot", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("PUT /api/v1/vm.boot", func(w http.ResponseWriter, r *http.Request) {
 		v.mu.Lock()
 		defer v.mu.Unlock()
 		v.calledInOrder = append(v.calledInOrder, "boot")
+		if v.owned {
+			refuse(w, "VM is already created")
+			return
+		}
+		v.event("booting")
+		if v.dead != nil {
+			dead := v.dead
+			v.busy = dead
+			v.mu.Unlock()
+			select {
+			case <-dead:
+			case <-r.Context().Done():
+			}
+			v.mu.Lock()
+			return
+		}
+		if v.locked {
+			v.owned = true
+			refuse(w, "The file is already locked")
+			return
+		}
 		v.state = chapi.StateRunning
+		v.event("booted")
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("PUT /api/v1/vm.shutdown", func(w http.ResponseWriter, r *http.Request) {
 		v.mu.Lock()
 		v.shutdowns++
+		v.owned = false
 		v.calledInOrder = append(v.calledInOrder, "shutdown")
 		v.event("shutdown")
 		hangs := v.hangs
@@ -202,7 +229,20 @@ func (v *standingVMM) serve(t *testing.T, dir string) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	v.srv = &http.Server{Handler: mux, ReadHeaderTimeout: time.Second}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v.mu.Lock()
+		busy := v.busy
+		v.mu.Unlock()
+		if busy != nil {
+			select {
+			case <-busy:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+	v.srv = &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}
 	go func() { _ = v.srv.Serve(ln) }()
 	t.Cleanup(func() { _ = v.srv.Close() })
 }
@@ -249,6 +289,8 @@ type standing struct {
 	units killUnits
 	vmm   *standingVMM
 	ref   *machinev1alpha1.MachineRef
+	// callTimeout bounds the VMM's calls; 0 is the default.
+	callTimeout time.Duration
 }
 
 const standingID = "m-1"
@@ -291,7 +333,7 @@ func newStanding(t *testing.T, events ...string) *standing {
 // ran before.
 func (p *standing) start() {
 	ctx, cancel := context.WithCancel(context.Background())
-	p.s = &Server{cfg: Config{Launcher: p.units, GracefulStopTimeout: 100 * time.Millisecond}.withDefaults(), store: p.store, log: slog.New(slog.DiscardHandler),
+	p.s = &Server{cfg: Config{Launcher: p.units, Firmware: "/dev/null", CallTimeout: p.callTimeout, GracefulStopTimeout: 100 * time.Millisecond}.withDefaults(), store: p.store, log: slog.New(slog.DiscardHandler),
 		ctx: ctx, cancel: cancel, bg: map[string]*task{}, locks: map[string]*machineLock{}, clocks: map[string]time.Time{}, attempts: map[string]string{},
 		exited: map[string]bool{}, tracker: subject.NewTracker(subject.NodeTier)}
 	if err := p.s.tracker.Acquire("machine-1", standingID, 1, subject.Active); err != nil {

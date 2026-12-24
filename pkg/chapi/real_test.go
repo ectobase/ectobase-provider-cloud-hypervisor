@@ -15,6 +15,8 @@ import (
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/chapi"
+
+	"golang.org/x/sys/unix"
 )
 
 // startVMM runs cloud-hypervisor in dir (its working directory, so the
@@ -161,4 +163,77 @@ func TestAgainstCloudHypervisor(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatal("the VMM still answers after vmm.shutdown")
+}
+
+// TestABootThatFailedAtALock: what vm.boot leaves when it fails after the
+// VM was made, as on a disk that is locked: a VM that is "Created", has never
+// run, and that no vm.boot starts any more, the lock gone or not. A vm.shutdown
+// clears it. The runtime relies on all of it (pkg/runtime/boot.go).
+func TestABootThatFailedAtALock(t *testing.T) {
+	e := chtest.Require(t)
+	dir := chtest.ShortDir(t, "chapi-")
+	disk := filepath.Join(dir, "boot.raw")
+	chtest.CopyGuest(t, e, disk)
+	c := startVMM(t, e, dir)
+	ctx := t.Context()
+	if err := c.Create(ctx, &chapi.VmConfig{
+		Cpus:    &chapi.CpusConfig{BootVcpus: 1, MaxVcpus: 1},
+		Memory:  &chapi.MemoryConfig{Size: 256 << 20, Shared: true},
+		Payload: chapi.PayloadConfig{Firmware: e.Firmware},
+		Disks:   []chapi.DiskConfig{{ID: "vol-boot", Path: "boot.raw", ImageType: "Raw"}},
+		Serial:  &chapi.ConsoleConfig{Mode: "Off"},
+		Console: &chapi.ConsoleConfig{Mode: "Off"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(disk, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := unix.FcntlFlock(f.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_WRLCK}); err != nil {
+		t.Fatal(err)
+	}
+	var apiErr *chapi.APIError
+	if err := c.Boot(ctx); !errors.As(err, &apiErr) || !strings.Contains(err.Error(), "lock") {
+		t.Fatalf("vm.boot with the disk locked: %v, want a refusal that names the lock", err)
+	}
+	_ = f.Close()
+	if err := c.Boot(ctx); !errors.As(err, &apiErr) || !strings.Contains(err.Error(), "already created") {
+		t.Fatalf("vm.boot with the lock gone: %v, want \"already created\"", err)
+	}
+	if info, err := c.Info(ctx); err != nil || info.State != chapi.StateCreated {
+		t.Fatalf("vm.info: %+v, %v, want Created", info, err)
+	}
+	events := func() string {
+		t.Helper()
+		// The monitor writes them after the call was answered.
+		time.Sleep(200 * time.Millisecond)
+		ev, err := chapi.ReadAllEvents(filepath.Join(dir, "events.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, e := range ev {
+			names = append(names, e.Event)
+		}
+		return strings.Join(names, " ")
+	}
+	if got := events(); got != "starting started booting" {
+		t.Errorf("the events of a guest that never ran: %q", got)
+	}
+	if err := c.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// What the runtime sends too when the vm.boot failed before there was a VM.
+	if err := c.Shutdown(ctx); !errors.As(err, &apiErr) {
+		t.Errorf("vm.shutdown without a VM: %v, want a refusal", err)
+	}
+	if err := c.Boot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, c, chapi.StateRunning)
+	if got := events(); !strings.HasPrefix(got, "starting started booting shutdown booting booted") {
+		t.Errorf("the events of the guest that runs: %q", got)
+	}
 }

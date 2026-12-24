@@ -194,6 +194,7 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 	if err := checkRef(req.GetRef()); err != nil {
 		return nil, err
 	}
+	_ = staleRequests(vol) // before the lock: readSetting
 	unlock := s.lock(req.GetRef().GetId())
 	defer unlock()
 	rec, spec, live, err := s.plug(ctx, req.GetRef())

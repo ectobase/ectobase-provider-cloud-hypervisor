@@ -67,7 +67,6 @@ for h in hosts:
     for b in ["ectobase-ch-machineruntime", "ectobase-ch-relay", "ectobase-ceph-volumeplugin"]:
         h.copy_from_host(f"{bindir}/{b}", f"/usr/local/bin/{b}")
     put(h, "/usr/local/bin/ectobase-guests", GUESTS, "0755")
-    h.succeed("/usr/local/bin/ectobase-ceph-volumeplugin state init")  # the host is new
     h.succeed(f"{run} --unit=volumeplugin /usr/local/bin/ectobase-ceph-volumeplugin --cert-file={PLUGIN_PKI}/tls.crt --key-file={PLUGIN_PKI}/tls.key")
     h.succeed(f"{run} --unit=machineruntime /usr/local/bin/ectobase-ch-machineruntime "
               "--firmware=$ECTOBASE_CH_FIRMWARE --cloud-hypervisor=/run/current-system/sw/bin/cloud-hypervisor "
@@ -97,12 +96,14 @@ hostA.succeed(f"{run} --unit=fwd-volume socat UNIX-LISTEN:/run/hostb/volume.sock
 hostA.wait_for_file("/run/hostb/machine.sock")
 hostA.wait_for_file("/run/hostb/volume.sock")
 
+# The boots that the hosts' generations are of (eri HostIncarnation.generation).
+boot = {h.name: h.succeed("cat /proc/sys/kernel/random/boot_id").strip() for h in hosts}
 hostA.copy_from_host(f"{bindir}/endtoend.test", "/root/endtoend.test")
 env = ("ECTOBASE_CEPH_TEST_CONF=/etc/ceph/ceph.conf ECTOBASE_CEPH_TEST_KEYRING=/etc/ceph/ceph.client.admin.keyring "
        "ECTOBASE_E2E_HOST_A_MACHINE=/run/ectobase/eri/machine.sock ECTOBASE_E2E_HOST_A_VOLUME=/run/ectobase/plugins/ceph-volume-plugin.sock "
-       f"ECTOBASE_E2E_HOST_A_PROBE=127.0.0.1:7102 ECTOBASE_E2E_HOST_A_ADDRESS={ip['hostA']} "
+       f"ECTOBASE_E2E_HOST_A_PROBE=127.0.0.1:7102 ECTOBASE_E2E_HOST_A_ADDRESS={ip['hostA']} ECTOBASE_E2E_HOST_A_BOOT_ID={boot['hostA']} "
        "ECTOBASE_E2E_HOST_B_MACHINE=/run/hostb/machine.sock ECTOBASE_E2E_HOST_B_VOLUME=/run/hostb/volume.sock "
-       f"ECTOBASE_E2E_HOST_B_PROBE={ip['hostB']}:7102 ECTOBASE_E2E_HOST_B_ADDRESS={ip['hostB']} "
+       f"ECTOBASE_E2E_HOST_B_PROBE={ip['hostB']}:7102 ECTOBASE_E2E_HOST_B_ADDRESS={ip['hostB']} ECTOBASE_E2E_HOST_B_BOOT_ID={boot['hostB']} "
        "ECTOBASE_E2E_CELL_CA=/tmp/cell/ca.pem "
        f"PATH={path}:$PATH")
 status, out = hostA.execute(f"cd /tmp && {env} /root/endtoend.test -test.v -test.count=1 -test.timeout=20m 2>&1", timeout=1500)

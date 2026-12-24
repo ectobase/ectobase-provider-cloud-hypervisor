@@ -39,6 +39,7 @@ import (
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
+	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 
@@ -69,31 +70,33 @@ func unique(prefix string) string {
 // host is one host's providers: provider-ceph's VolumePlugin and this
 // MachineRuntime, both daemons, reached over their ERI sockets, and the
 // probe that lists the machines whose guest runs there. addr is its address
-// on the storage network.
+// on the storage network, generation the name it works under, of its present boot.
 type host struct {
-	name  string
-	addr  string
-	vn    volumepluginv1alpha1.VolumePluginClient
-	mr    machinev1alpha1.MachineRuntimeClient
-	id    identityv1alpha1.IdentityClient
-	probe string
+	name       string
+	addr       string
+	generation string
+	vn         volumepluginv1alpha1.VolumePluginClient
+	mr         machinev1alpha1.MachineRuntimeClient
+	id         identityv1alpha1.IdentityClient
+	probe      string
 }
 
 // incarnation is the host as a binding names it. It does not reboot in the
-// test: its UID stays.
+// test: its UID and its generation stay.
 func (h *host) incarnation() *corev1alpha1.HostIncarnation {
-	return &corev1alpha1.HostIncarnation{Name: h.name, Uid: h.name + "-uid"}
+	return &corev1alpha1.HostIncarnation{Name: h.name, Uid: h.name + "-uid", Generation: h.generation}
 }
 
 // dialHost connects to the sockets the VM test names in
 // ECTOBASE_E2E_<NAME>_MACHINE and _VOLUME; _PROBE is the host:port of its
-// guest probe, _ADDRESS its storage-network IP.
+// guest probe, _ADDRESS its storage-network IP, _BOOT_ID the id of its boot.
 func dialHost(t *testing.T, name string) *host {
 	t.Helper()
 	env := "ECTOBASE_E2E_" + strings.ToUpper(name)
 	machine, volume, probe, addr := os.Getenv(env+"_MACHINE"), os.Getenv(env+"_VOLUME"), os.Getenv(env+"_PROBE"), os.Getenv(env+"_ADDRESS")
-	if machine == "" || volume == "" || probe == "" || addr == "" {
-		t.Skipf("%s_MACHINE, _VOLUME, _PROBE and _ADDRESS are not set: run in the NixOS VM test (make test-vm)", env)
+	boot := os.Getenv(env + "_BOOT_ID")
+	if machine == "" || volume == "" || probe == "" || addr == "" || boot == "" {
+		t.Skipf("%s_MACHINE, _VOLUME, _PROBE, _ADDRESS and _BOOT_ID are not set: run in the NixOS VM test (make test-vm)", env)
 	}
 	mc, err := socket.Dial("unix://" + machine)
 	if err != nil {
@@ -106,7 +109,7 @@ func dialHost(t *testing.T, name string) *host {
 	}
 	t.Cleanup(func() { _ = vc.Close() })
 	return &host{
-		name: name, addr: addr, vn: volumepluginv1alpha1.NewVolumePluginClient(vc),
+		name: name, addr: addr, generation: subject.NewGeneration(boot), vn: volumepluginv1alpha1.NewVolumePluginClient(vc),
 		mr: machinev1alpha1.NewMachineRuntimeClient(mc), id: identityv1alpha1.NewIdentityClient(mc),
 		probe: probe,
 	}

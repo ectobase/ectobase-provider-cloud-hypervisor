@@ -371,8 +371,23 @@ func (s *Server) realize(ctx context.Context, rec *vmstate.Record) error {
 	return nil
 }
 
-// boot is vm.boot, recorded in rec.Booted.
+// boot is vm.boot, recorded in rec.Booted. The VMM opens the disks now: how
+// is recorded before (noteDisks).
 func (s *Server) boot(ctx context.Context, c *chapi.Client, rec *vmstate.Record) error {
+	spec, err := rec.MachineSpec()
+	if err != nil {
+		return unavailable("%v", err)
+	}
+	info, err := c.Info(ctx)
+	if err == nil {
+		err = s.noteDisks(ctx, c, rec, spec, info)
+	}
+	if err != nil {
+		return unavailable("booting machine %s: %v", rec.Ref.ID, err)
+	}
+	if err := s.store.Save(rec); err != nil {
+		return unavailable("saving machine %s: %v", rec.Ref.ID, err)
+	}
 	if err := c.Boot(ctx); err != nil {
 		return unavailable("booting machine %s: %v", rec.Ref.ID, err)
 	}
@@ -396,6 +411,8 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 		Interfaces: spec.GetInterfaces(),
 		Volumes:    spec.GetVolumes(),
 		Migration:  migrationStatus(rec.Migration),
+		// A target's disks are the guest's from its promotion on.
+		DurableWrites: rec.Mode == subject.Active && durableWrites(rec, spec),
 	}
 	if r := rec.Receive; r != nil && r.State == vmstate.Promoted {
 		m.Receive = &machinev1alpha1.MigrationReceive{State: machinev1alpha1.MigrationReceiveState_MIGRATION_RECEIVE_STATE_PROMOTED, AttemptId: r.AttemptID}

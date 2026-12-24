@@ -89,6 +89,11 @@ type Record struct {
 	// the spec has the interface: after a crash between the two, it says
 	// whose device the VMM has.
 	Attaching map[string]string `json:"attaching,omitempty"`
+	// VMM is the VMM that opened Disks, as its ping names it.
+	VMM string `json:"vmm,omitempty"`
+	// Disks are how the VMM opened the volumes, by VMM id, each written before
+	// it did: at the boot, at a hot-plug, or at a target's promotion.
+	Disks map[string]Disk `json:"disks,omitempty"`
 	// Migration is the source's latest migration attempt.
 	Migration *Migration `json:"migration,omitempty"`
 	// Attempts are the source's other migration attempts, by attempt id:
@@ -96,6 +101,10 @@ type Record struct {
 	// the attempts Migration held before (with their outcomes). They go with
 	// the record, at DeleteMachine: the source epoch is retired.
 	Attempts map[string]*Attempt `json:"attempts,omitempty"`
+	// Standstill: a failed send left the guest's vCPUs stopped. It is written
+	// before anything is done about it, and goes once the guest runs again or
+	// the VM ended.
+	Standstill *Standstill `json:"standstill,omitempty"`
 	// Receive is the target's prepared migration.
 	Receive *Receive `json:"receive,omitempty"`
 }
@@ -112,6 +121,23 @@ type Migration struct {
 	CancelRequested bool `json:"cancelRequested,omitempty"`
 	// EventsFrom is the number of events.json records before the send.
 	EventsFrom int `json:"eventsFrom"`
+}
+
+// Disk is how the VMM opened a volume.
+type Disk struct {
+	// Direct: O_DIRECT, past the host's page cache.
+	Direct bool `json:"direct,omitempty"`
+	// BlockDevice: on what is known to be a block device.
+	BlockDevice bool `json:"blockDevice,omitempty"`
+}
+
+// Standstill is a guest that stands still after a failed send.
+type Standstill struct {
+	// Since is when the send's pause stopped the vCPUs.
+	Since time.Time `json:"since"`
+	// Stopping: its hard stop began, written before it did. From then on the
+	// guest is never resumed.
+	Stopping bool `json:"stopping,omitempty"`
 }
 
 // Attempt is a source's migration attempt other than its latest: a

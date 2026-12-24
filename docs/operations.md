@@ -358,6 +358,17 @@ VM config names relatively:
   migration's switchover, so a write cached in the source's page cache
   would reach Ceph after the target resumed, or never. These volumes
   live-migrate.
+- **`durable_writes`** (GetMachine) says that a write the guest was told is
+  done is at the volume's backend, though the guest never flushed it. It is
+  true when every writable volume is a block device that the VMM opened
+  `O_DIRECT`, on the pinned cloud-hypervisor. It is recorded when the VMM
+  opens a disk (boot, hot-plug, a target's Promote), not derived from the
+  spec later, and still reported once the VMM is gone. It is false for a
+  file-backed volume, an `EmptyDisk`, vhost-user-blk, a path the daemon can
+  find neither in `/dev` nor in the host's sysfs (it knows `/dev/<kernel
+  name>` and `/dev/mapper/<name>` there), any other cloud-hypervisor
+  version, a target before its Promote, and a VM that an earlier version of
+  the daemon started. `make test-vm-durable-writes` tests what it promises.
 - **The daemon need not see the device.** The VMM runs as a host unit, and
   the daemon may run where the host's `/dev` is not mounted (the chart's
   pod). A `block_path` the daemon cannot see is opened `O_DIRECT` as a

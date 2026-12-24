@@ -111,6 +111,7 @@ func (s *Server) detach(ctx context.Context, rec *vmstate.Record, spec *machinev
 		return true
 	})
 	rec.Detaching = slices.DeleteFunc(rec.Detaching, func(id string) bool { return id == devID })
+	delete(rec.Disks, devID)
 	if err := s.save(rec, spec); err != nil {
 		return false, err
 	}
@@ -232,7 +233,24 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 			if err := s.prepareVolume(rec.Ref.ID, vol); err != nil {
 				return nil, statusOr(err, "volume %s: %v", vol.GetName(), err)
 			}
-			if err := c.AddDisk(ctx, diskConfig(vol)); err != nil {
+			// How it is opened is recorded first: a crash in between never
+			// leaves a disk in the VMM that durableWrites does not count.
+			d := diskConfig(vol)
+			if rec.Disks == nil {
+				rec.Disks = map[string]vmstate.Disk{}
+			}
+			rec.Disks[id] = openedAs(vol, &d)
+			if err := s.store.Save(rec); err != nil {
+				return nil, unavailable("saving machine %s: %v", rec.Ref.ID, err)
+			}
+			if err := c.AddDisk(ctx, d); err != nil {
+				if e := (*chapi.APIError)(nil); errors.As(err, &e) {
+					// Refused: the VMM has no such disk.
+					delete(rec.Disks, id)
+					if err := s.store.Save(rec); err != nil {
+						s.log.Warn("saving a machine", "id", rec.Ref.ID, "error", err)
+					}
+				}
 				return nil, unavailable("adding volume %s: %v", vol.GetName(), err)
 			}
 		}

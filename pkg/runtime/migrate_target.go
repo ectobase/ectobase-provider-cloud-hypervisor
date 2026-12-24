@@ -550,6 +550,14 @@ func (s *Server) promoteReceived(ctx context.Context, rec *vmstate.Record) (*mac
 	if err != nil {
 		return nil, err
 	}
+	// Its VMM opened the disks as the source's configuration, which it took
+	// over, says. That it is not known keeps no guest from its promotion.
+	if spec, err := rec.MachineSpec(); err == nil {
+		err = s.noteDisks(ctx, s.client(id), rec, spec, info)
+		if err != nil {
+			s.log.Warn("how a promoted machine's disks were opened is not known", "id", id, "error", err)
+		}
+	}
 	if r.State == vmstate.ReceivedPaused {
 		r.State = vmstate.Promoting
 		if err := s.store.Save(rec); err != nil {

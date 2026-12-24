@@ -18,7 +18,7 @@ only = os.environ.get("ECTOBASE_VMTEST_RUN", "")
 ip = {h.name: h.succeed("ip -4 -o addr show eth1 | awk '{print $4}' | cut -d/ -f1").strip() for h in [ceph] + hosts}
 
 # The images: a boot disk with the test guest and a second disk per case.
-CASES = ["told", "cached", *(f"mixed{i}" for i in range(1, 6)), "dead", "poweroff", "clean", "delete", "fenced"]
+CASES = ["told", "cached", *(f"mixed{i}" for i in range(1, 6)), "dead", "poweroff", "clean", "delete", "fenced", "off", "gone", "stuck", "again"]
 device = {h.name: {} for h in hosts}
 for h in hosts:
     h.succeed("modprobe rbd")

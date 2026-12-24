@@ -50,6 +50,8 @@ type machine struct {
 	// hostA; clients hostA's Ceph clients, which each map one image.
 	images, devs, clients []string
 	con                   *console
+	// held are the devices, held open (boot).
+	held []*os.File
 }
 
 func volume(name, dev string) *machinev1alpha1.Volume {
@@ -83,6 +85,7 @@ func boot(t *testing.T, e *environment, name_, path string, disks int, args stri
 		if err != nil {
 			t.Fatal(err)
 		}
+		m.held = append(m.held, f)
 		t.Cleanup(func() { _ = f.Close() })
 	}
 	if path == "" {
@@ -660,9 +663,11 @@ func TestPowerOffEndsAStandstill(t *testing.T) {
 	if _, err := m.e.a.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: m.src, TargetEndpoint: m.endpoint, AttemptId: unique("attempt")}); status.Code(err) != codes.FailedPrecondition {
 		t.Errorf("Migrate while the guest still stands still: %v, want FAILED_PRECONDITION", err)
 	}
+	vmm := vmmPID(t, m.src.Id)
 	if took := m.powerOff(t); took < gracefulStop {
 		t.Errorf("stopped after %s, before the graceful timeout %s", took, gracefulStop)
 	}
+	m.ended(t, "reported ended", vmm)
 	if text := m.con.text(); strings.Contains(text, "ECTOBASE-POWEROFF") {
 		t.Error("the guest ran again")
 	}
@@ -721,6 +726,7 @@ func TestDeleteEndsAStandstill(t *testing.T) {
 	m := boot(t, load(t), "delete", "", 1, "-writers 16")
 	m.standstill(t)
 	m.stands(t, 2*time.Second)
+	vmm := vmmPID(t, m.src.Id)
 	start := time.Now()
 	for {
 		_, err := m.e.a.DeleteMachine(t.Context(), &machinev1alpha1.DeleteMachineRequest{Ref: m.src})
@@ -734,6 +740,7 @@ func TestDeleteEndsAStandstill(t *testing.T) {
 		time.Sleep(time.Second)
 	}
 	t.Logf("deleted within %s", time.Since(start).Round(100*time.Millisecond))
+	m.ended(t, "deleted", vmm)
 	if out := sh(t, "systemctl list-units --all --plain --no-legend 'ectobase-vm-"+m.src.Id+"*'"); strings.TrimSpace(out) != "" {
 		t.Errorf("units are left: %s", out)
 	}

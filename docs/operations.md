@@ -561,13 +561,12 @@ A source that migrated away is `TERMINATED` as well, and `POWER_ON` is
 **Core.** Core recovers a `TERMINATED` machine per its recovery policy.
 The computelet reports a machine that stays `TERMINATED` past its grace
 (`--terminated-grace`, default 30 s), outside a migration, as a recovery
-request. Core treats it like a lost host, with the Fence reason
-`Terminated` and no host addresses: `FenceAndRecover` fences the epoch
-and advances the Machine to a new epoch, which gets a new VM (maybe on
-the same host), with a backoff for a VM that keeps crashing; `Wait`
-fences and holds; `Manual` waits for the operator. The computelet then
-deletes the old epoch's machine. See core's terminated-recovery spec
-(§1).
+request. The host is alive, so nothing is cut off. Under `FenceAndRecover`
+core releases the epoch: the computelet deletes its machine and lets go of
+what it had, and the Machine goes on at the next epoch with a new VM (maybe
+on the same host), with a backoff for a VM that keeps crashing. Under `Wait`
+and `Manual` core does nothing until an operator orders the recovery, and
+the disks stay where they are.
 
 ### A power off while the storage does not answer
 

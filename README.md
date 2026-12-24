@@ -47,7 +47,7 @@ Operating it: [docs/operations.md](docs/operations.md).
   `TERMINATED`, also after a host reboot, and `POWER_ON` answers
   `FAILED_PRECONDITION` for it ([operations](docs/operations.md#a-machine-whose-vmm-is-gone)).
   Core recovers a `TERMINATED` machine per its recovery policy, at a new
-  epoch (a Fence of reason `Terminated`); the computelet no longer asks to
+  epoch, once its host let go of the old one; the computelet no longer asks to
   power it on.
 - **Capacity.** A new machine whose `EmptyDisk`s do not fit the scratch
   directory, or an `EmptyDisk` attached that does not, is

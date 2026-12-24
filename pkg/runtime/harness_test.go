@@ -70,6 +70,7 @@ type host struct {
 	client machinev1alpha1.MachineRuntimeClient
 	conn   grpc.ClientConnInterface
 	grpc   *grpc.Server
+	held   sync.Map
 }
 
 // testMinUptime is the test hosts' MigrationConfig.MinUptime, the mitigation
@@ -158,6 +159,22 @@ func newHostWith(t *testing.T, ca *certtest.CA, mod func(*Config)) *host {
 	return h
 }
 
+type heldCreate struct {
+	id               string
+	arrived, release chan struct{}
+}
+
+func (h *host) hold(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+	if c, ok := req.(*machinev1alpha1.CreateMachineRequest); ok {
+		if held, ok := h.held.LoadAndDelete(c.GetRef().GetId()); ok {
+			close(held.(*heldCreate).arrived)
+			<-held.(*heldCreate).release
+			ctx = context.WithoutCancel(ctx)
+		}
+	}
+	return next(ctx, req)
+}
+
 // start (re)starts the server on the host's state directory.
 func (h *host) start(t *testing.T) {
 	t.Helper()
@@ -172,7 +189,7 @@ func (h *host) start(t *testing.T) {
 	h.srv = srv
 	var once sync.Once
 	t.Cleanup(func() { once.Do(srv.Close) })
-	h.grpc = grpc.NewServer()
+	h.grpc = grpc.NewServer(grpc.UnaryInterceptor(h.hold))
 	srv.Register(h.grpc)
 	h.conn = eritest.ServeOn(t, h.grpc)
 	h.client = machinev1alpha1.NewMachineRuntimeClient(h.conn)

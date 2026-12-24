@@ -44,6 +44,11 @@ func TestConformance(t *testing.T) {
 		// The clients outlive a restart of either (liveConn).
 		Source: eritest.Dialer(liveConn{src}),
 		Target: eritest.Dialer(targetConn{liveConn{dst}, src}),
+		HoldCreate: func(_ *testing.T, id string) (<-chan struct{}, func()) {
+			c := &heldCreate{id, make(chan struct{}), make(chan struct{})}
+			src.held.Store(id, c)
+			return c.arrived, sync.OnceFunc(func() { close(c.release) })
+		},
 		// Restarted under the whole test: a row's cleanups would stop it.
 		Restart:       func(*testing.T) { src.restart(t) },
 		RestartTarget: func(*testing.T) { dst.restart(t) },

@@ -81,6 +81,16 @@ test-vm-paused-receive: ## Run the paused receive across two hosts (test/pausedr
 spike: ## The vhost-user-blk live-migration spike (plan Task 2, recorded: it fails)
 	hack/spike/vhost-user-blk-migration.sh
 
+.PHONY: test-vm-durable-writes
+test-vm-durable-writes: ## Run the durable writes and the drain at the pause (test/durablewrites) in NixOS VMs; RUN picks tests (needs /dev/kvm, no root)
+	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
+	$(GO) test -c -tags e2e -o $(VMTEST_BIN)/durablewrites.test ./test/durablewrites
+	$(GO) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime ./cmd/ectobase-ch-relay
+	rt="$$(mktemp -d /tmp/vmt.XXXX)" && trap 'rm -rf "$$rt"' EXIT && \
+		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-durable-writes.driver)" && \
+		cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_RUN="$(RUN)" \
+		"$$driver/bin/nixos-test-driver"
+
 .PHONY: spike-krbd
 spike-krbd: ## The gating spike: live migration of a krbd-backed VM between two NixOS VM hosts (plan Task 2)
 	nix build --no-link -L .#checks.$(SYSTEM).vm-spike-krbd

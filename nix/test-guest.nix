@@ -12,7 +12,7 @@
 # "ectobase-counter" starts the counter workload on /dev/vda (see
 # ectobase-counter). The disk is 128 MiB: the ESP fills 1..63 MiB, and the
 # counter area starts at 64 MiB.
-{ runCommand, linuxPackages, makeModulesClosure, makeInitrd, pkgsStatic, writeScript, systemdUkify, util-linux, mtools, dosfstools }:
+{ runCommand, linuxPackages, makeModulesClosure, makeInitrd, pkgsStatic, go, writeScript, systemdUkify, util-linux, mtools, dosfstools }:
 let
   kernel = linuxPackages.kernel;
   modules = makeModulesClosure {
@@ -22,6 +22,12 @@ let
     rootModules = [ "virtio_pci" "virtio_blk" "virtio_net" "vfat" "nls_cp437" "nls_iso8859_1" "button" "evdev" ];
   };
   busybox = pkgsStatic.busybox;
+  # ectobase-io: the durable-writes test's disk load (test/guestio), started
+  # from the console.
+  io = runCommand "ectobase-io" { nativeBuildInputs = [ go ]; } ''
+    export HOME=$TMPDIR GOCACHE=$TMPDIR/cache GO111MODULE=off CGO_ENABLED=0
+    go build -trimpath -ldflags="-s -w" -o $out ${../test/guestio/main.go}
+  '';
   # ectobase-counter run|verify DEV: block 131072 (64 MiB) holds "next <n>";
   # blocks 131073+i hold "ctr-<i>". run verifies, then appends until /stop
   # exists; verify checks blocks 0..n-1 and prints the result.
@@ -84,6 +90,7 @@ let
       { object = "${busybox}/bin"; symlink = "/bin"; }
       { object = "${modules}/lib"; symlink = "/lib"; }
       { object = counter; symlink = "/ectobase-counter"; }
+      { object = io; symlink = "/ectobase-io"; }
     ];
   };
 in

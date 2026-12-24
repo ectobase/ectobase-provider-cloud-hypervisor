@@ -47,6 +47,11 @@
           hostModule = { virtualisation.cores = lib.mkForce 4; };
           testScript = builtins.readFile ./nix/vmtest/paused-receive.py;
         };
+        # The durable writes and the drain at the pause (test/durablewrites).
+        checks.vm-durable-writes = vmtest.mkTest {
+          name = "durable-writes";
+          testScript = builtins.readFile ./nix/vmtest/durable-writes.py;
+        };
         # The DaemonSet's init container (hack/install-host.sh).
         checks.install-host = pkgs.callPackage ./nix/install-host-check.nix {
           inherit (built) ectobase-ch-install-host;

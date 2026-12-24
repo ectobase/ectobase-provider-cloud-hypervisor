@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -28,6 +29,8 @@ type fakeConn struct {
 	service  map[string]map[string]any
 	startErr error
 	stopErr  error
+	// stopHangs: no stop job ends.
+	stopHangs bool
 	// units is what ListUnitsByPatterns answers.
 	units []sd.UnitStatus
 	// disconnected: the connection is gone.
@@ -60,7 +63,9 @@ func (f *fakeConn) StopUnitContext(_ context.Context, name, _ string, ch chan<- 
 		return 0, f.stopErr
 	}
 	f.stopped = append(f.stopped, name)
-	ch <- "done"
+	if !f.stopHangs {
+		ch <- "done"
+	}
 	return 1, nil
 }
 
@@ -180,12 +185,25 @@ func TestStatus(t *testing.T) {
 	f.service["ectobase-vm-err.service"] = map[string]any{"ExecMainCode": int32(1), "ExecMainStatus": int32(3)}
 	f.unit["ectobase-vm-sig.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed"}
 	f.service["ectobase-vm-sig.service"] = map[string]any{"ExecMainCode": int32(2), "ExecMainStatus": int32(9)}
+	// Killed, given up by systemd, and still there: a zombie and its thread in
+	// the kernel (seen on a dead krbd disk). All ones: the cgroup is gone.
+	f.unit["ectobase-vm-left.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed"}
+	f.service["ectobase-vm-left.service"] = map[string]any{"ExecMainCode": int32(0), "TasksCurrent": uint64(2)}
+	f.unit["ectobase-vm-reset.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead"}
+	f.service["ectobase-vm-reset.service"] = map[string]any{"TasksCurrent": uint64(1)}
+	f.unit["ectobase-vm-empty.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed"}
+	f.service["ectobase-vm-empty.service"] = map[string]any{"ExecMainCode": int32(2), "ExecMainStatus": int32(9), "TasksCurrent": uint64(math.MaxUint64)}
+	f.unit["ectobase-vm-stopping.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "deactivating", "SubState": "final-sigkill"}
 	for id, want := range map[string]Status{
-		"run":  {State: Running},
-		"ok":   {State: Exited},
-		"err":  {State: Exited, ExitCode: 3},
-		"sig":  {State: Exited, Signal: 9},
-		"none": {State: Unknown},
+		"stopping": {State: Running, Ending: true},
+		"left":     {State: Running, Ending: true},
+		"reset":    {State: Running, Ending: true},
+		"empty":    {State: Exited, Signal: 9},
+		"run":      {State: Running},
+		"ok":       {State: Exited},
+		"err":      {State: Exited, ExitCode: 3},
+		"sig":      {State: Exited, Signal: 9},
+		"none":     {State: Unknown},
 	} {
 		got, err := s.Status(t.Context(), id)
 		if err != nil || got != want {
@@ -211,6 +229,27 @@ func TestStopAndKill(t *testing.T) {
 	f.stopErr = godbus.Error{Name: errNoSuchUnit}
 	if err := s.Stop(t.Context(), "gone"); err != nil {
 		t.Fatalf("Stop of a missing unit: %v", err)
+	}
+}
+
+// TestAKilledUnitWithAThreadLeftStays: a unit whose thread outlives the
+// SIGKILL is not forgotten, whether systemd gave it up already or its stop job
+// still waits.
+func TestAKilledUnitWithAThreadLeftStays(t *testing.T) {
+	f := newFakeConn()
+	s := newSystemd(f, SystemdOptions{StopTimeout: 50 * time.Millisecond})
+	unit := "ectobase-vm-m.service"
+	f.unit[unit] = map[string]any{"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed"}
+	f.service[unit] = map[string]any{"Slice": DefaultSlice, "TasksCurrent": uint64(2)}
+	for _, f.stopHangs = range []bool{false, true} {
+		if err := s.Kill(t.Context(), "m"); !errors.Is(err, ErrLeft) || len(f.reset) != 0 {
+			t.Errorf("Kill, its stop job hanging %v: %v, reset %v; want ErrLeft and no reset", f.stopHangs, err, f.reset)
+		}
+	}
+	f.stopHangs = false
+	f.service[unit]["TasksCurrent"] = uint64(0)
+	if err := s.Kill(t.Context(), "m"); err != nil || !slices.Equal(f.reset, []string{unit}) {
+		t.Errorf("Kill once the thread is gone: %v, reset %v", err, f.reset)
 	}
 }
 

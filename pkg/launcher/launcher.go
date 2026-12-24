@@ -23,15 +23,20 @@ var ErrExists = errors.New("launcher: the unit exists")
 // it is never stopped or killed.
 var ErrForeign = errors.New("launcher: the unit is another launcher's")
 
+// ErrLeft: a thread of the unit outlived its SIGKILL: it is in the kernel, as
+// in a disk request that is not answered, and may still write.
+var ErrLeft = errors.New("launcher: the unit has threads left in the kernel")
+
 // State is what a unit's process is doing.
 type State int
 
 const (
 	// Unknown: there is no unit of that id.
 	Unknown State = iota
-	// Running: the process runs.
+	// Running: the unit has a process, if only one that is ending (Ending).
 	Running
-	// Exited: the process ended; Status says how.
+	// Exited: the process ended, and no thread of the unit is left; Status
+	// says how.
 	Exited
 )
 
@@ -54,6 +59,10 @@ type Status struct {
 	Signal   int
 	// Frozen: the unit's processes are frozen (Freeze).
 	Frozen bool
+	// Ending: the unit is being stopped, or systemd gave up on stopping it: a
+	// thread of it is still in the kernel, where no signal reaches it, as in a
+	// disk request that is not answered. It may still write.
+	Ending bool
 	// Stamp is the stamp the unit was started with (Spec.Stamp), or "".
 	Stamp string
 }
@@ -104,10 +113,12 @@ type Launcher interface {
 	Start(ctx context.Context, id string, spec Spec) error
 	// Stop stops the unit of id (SIGTERM, then SIGKILL after a timeout)
 	// and forgets it. A missing unit is no error. ErrForeign for a unit of
-	// another launcher.
+	// another launcher. ErrLeft, and the unit stays, when a thread of it is
+	// left.
 	Stop(ctx context.Context, id string) error
 	// Kill kills every process of the unit of id at once and forgets it.
 	// A missing unit is no error. ErrForeign for a unit of another launcher.
+	// ErrLeft, and the unit stays, when a thread of it is left in the kernel.
 	Kill(ctx context.Context, id string) error
 	// Freeze freezes the processes of the unit of id (the cgroup freezer):
 	// they stop where they are, until Thaw; SIGKILL still ends them.

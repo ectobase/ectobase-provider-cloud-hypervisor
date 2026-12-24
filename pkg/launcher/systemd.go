@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"syscall"
@@ -270,6 +271,8 @@ func (s *Systemd) Start(ctx context.Context, id string, spec Spec) error {
 		sd.PropExecStart(spec.Argv, false),
 		sd.PropSlice(s.o.Slice),
 		sd.PropRemainAfterExit(true),
+		// What tasks reads.
+		{Name: "TasksAccounting", Value: godbus.MakeVariant(true)},
 		{Name: "KillMode", Value: godbus.MakeVariant("mixed")},
 		{Name: "TimeoutStopUSec", Value: godbus.MakeVariant(uint64(s.o.StopTimeout / time.Microsecond))},
 	}
@@ -323,6 +326,16 @@ func (s *Systemd) Stop(ctx context.Context, id string) error {
 	} else if err := wait(ctx, "stopping "+unit, ch); err != nil {
 		return err
 	}
+	// systemd gives a process up that its SIGKILL does not end, and calls the
+	// unit failed. It stays loaded then, which is how its threads are found
+	// again.
+	if p, err := s.serviceProperties(ctx, unit); err != nil {
+		if n := dbusName(err); n != errNoSuchUnit && n != errNotLoaded {
+			return fmt.Errorf("reading %s: %w", unit, err)
+		}
+	} else if n := tasks(p); n > 0 {
+		return fmt.Errorf("%s: %w: %d", unit, ErrLeft, n)
+	}
 	// A failed unit stays loaded until reset.
 	if err := s.call(ctx, func(c dbusConn) error { return c.ResetFailedUnitContext(ctx, unit) }); err != nil {
 		if n := dbusName(err); n != errNoSuchUnit && n != errNotLoaded {
@@ -350,7 +363,26 @@ func (s *Systemd) Kill(ctx context.Context, id string) error {
 	// run no more code of their own. A unit not frozen (or gone) refuses the
 	// thaw, which is fine.
 	_ = s.call(ctx, func(c dbusConn) error { return c.ThawUnit(ctx, unit) })
-	return s.Stop(ctx, id)
+	// A process that SIGKILL ends is gone at once. systemd's stop job waits
+	// four times StopTimeout for one that it does not.
+	sctx, cancel := context.WithTimeout(ctx, s.o.StopTimeout)
+	defer cancel()
+	err := s.Stop(sctx, id)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return fmt.Errorf("%s: %w: it did not end within %s", unit, ErrLeft, s.o.StopTimeout)
+	}
+	return err
+}
+
+// tasks is the number of threads in a unit's cgroup, by its service
+// properties: zombies count, which a process is while one of its threads is in
+// the kernel. systemd says all ones when the unit has no cgroup any more.
+func tasks(p map[string]any) uint64 {
+	n, _ := p["TasksCurrent"].(uint64)
+	if n == math.MaxUint64 {
+		return 0
+	}
+	return n
 }
 
 // asInt reads an integer D-Bus property of any width.
@@ -391,12 +423,15 @@ func (s *Systemd) Status(ctx context.Context, id string) (Status, error) {
 	switch u["ActiveState"] {
 	case "active", "activating", "reloading", "deactivating":
 		if u["SubState"] != "exited" {
-			return Status{State: Running, Frozen: u["FreezerState"] == "frozen", Stamp: stamp}, nil
+			return Status{State: Running, Ending: u["ActiveState"] == "deactivating", Frozen: u["FreezerState"] == "frozen", Stamp: stamp}, nil
 		}
 	}
 	p, err := s.serviceProperties(ctx, unit)
 	if err != nil {
 		return Status{}, fmt.Errorf("reading %s: %w", unit, err)
+	}
+	if tasks(p) > 0 {
+		return Status{State: Running, Ending: true, Stamp: stamp}, nil
 	}
 	st := Status{State: Exited, Stamp: stamp}
 	switch asInt(p["ExecMainCode"]) {

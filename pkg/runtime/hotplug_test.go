@@ -341,8 +341,7 @@ func TestHotPlugOfATargetIsModeConflict(t *testing.T) {
 // asynchronous send runs, an attach or detach that would change the VMM's
 // devices is FAILED_PRECONDITION (transient, no ERI reason), and repeats of
 // what is done already answer as before; GetMachine and CancelMigration go
-// on. Once the attempt ended, hot-plug works again; and a detach the guest
-// has not completed keeps a new Migrate from starting.
+// on. Once the attempt ended, hot-plug works again.
 func TestHotplugWaitsForTheMigration(t *testing.T) {
 	// The guest's counter workload touches its memory: the send of 1 GiB at
 	// 20 MB/s (slowly) runs for most of a minute.
@@ -396,9 +395,20 @@ func TestHotplugWaitsForTheMigration(t *testing.T) {
 	if _, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: data2}); err != nil {
 		t.Fatalf("AttachVolume after the migration: %v", err)
 	}
-	// A detach the guest has not completed (the firmware ejects nothing)
-	// keeps the device set open: a new Migrate is refused, transiently.
-	if _, err := p.src.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: p.sref, Name: "data2"}); status.Code(err) != codes.Unavailable {
+}
+
+// A detach that the guest has not completed keeps the device set open: a Migrate
+// is refused, transiently. The guest is the firmware alone, without a disk: it
+// never ejects, where a Linux may do so before the Migrate.
+func TestMigrateWaitsForADetach(t *testing.T) {
+	p := newPair(t, spec(""))
+	ctx := t.Context()
+	endpoint := p.prepare(t)
+	data := blockVolume("data", blockFile(t, 16<<20))
+	if _, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: data}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.src.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: p.sref, Name: "data"}); status.Code(err) != codes.Unavailable {
 		t.Fatalf("DetachVolume of a device the guest keeps: %v, want UNAVAILABLE", err)
 	}
 	_, err := p.src.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: p.sref, TargetEndpoint: endpoint, AttemptId: unique("attempt")})

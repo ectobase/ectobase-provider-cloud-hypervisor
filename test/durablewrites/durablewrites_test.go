@@ -66,10 +66,8 @@ func spec(vols ...*machinev1alpha1.Volume) *machinev1alpha1.MachineSpec {
 	}
 }
 
-// boot starts the case's machine on hostA, its second disk hot-plugged, and
-// the guest's load args on its disks. path is the boot disk's path when not
-// the image's device.
-func boot(t *testing.T, e *environment, name_, path string, disks int, args string) *machine {
+// place is the case's machine, not created yet, and its cleanup.
+func place(t *testing.T, e *environment, name_ string, disks int) *machine {
 	t.Helper()
 	m := &machine{e: e, src: &machinev1alpha1.MachineRef{Id: unique("src"), MachineId: unique("machine"), Epoch: 1}}
 	m.dst = &machinev1alpha1.MachineRef{Id: unique("dst"), MachineId: m.src.MachineId, Epoch: 2}
@@ -88,9 +86,6 @@ func boot(t *testing.T, e *environment, name_, path string, disks int, args stri
 		m.held = append(m.held, f)
 		t.Cleanup(func() { _ = f.Close() })
 	}
-	if path == "" {
-		path = e.HostA[m.images[0]]
-	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -105,6 +100,18 @@ func boot(t *testing.T, e *environment, name_, path string, disks int, args stri
 	})
 	// The link is the plain one again before the machines go.
 	t.Cleanup(func() { link(t, "") })
+	return m
+}
+
+// boot starts the case's machine on hostA, its second disk hot-plugged, and
+// the guest's load args on its disks. path is the boot disk's path when not
+// the image's device.
+func boot(t *testing.T, e *environment, name_, path string, disks int, args string) *machine {
+	t.Helper()
+	m := place(t, e, name_, disks)
+	if path == "" {
+		path = e.HostA[m.images[0]]
+	}
 	if _, err := e.a.CreateMachine(t.Context(), &machinev1alpha1.CreateMachineRequest{Ref: m.src, Mode: active, Spec: spec(volume("boot", path))}); err != nil {
 		t.Fatal(err)
 	}

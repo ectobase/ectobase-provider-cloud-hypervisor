@@ -6,11 +6,13 @@
 package durablewrites
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -293,7 +295,13 @@ func TestDeleteOnADeadLinkStuck(t *testing.T) {
 // of the old VMM is done, so none of the old guest's writes lands after one of
 // the new guest's.
 func TestNoGuestBeforeTheOldRequestsEnded(t *testing.T) {
-	m := boot(t, load(t), "again", "", 2, "-writers 16 -mixed")
+	t.Run("krbd", func(t *testing.T) { noGuestBefore(t, "again") })
+	// The volume plugin stages a device-mapper device over the mapping.
+	t.Run("dm-linear", func(t *testing.T) { noGuestBefore(t, "mapped") })
+}
+
+func noGuestBefore(t *testing.T, image string) {
+	m := boot(t, load(t), image, "", 2, "-writers 16 -mixed")
 	trace(t)
 	old := m.onADeadLink(t, false)
 	if err := m.delete(t); err != nil {
@@ -322,6 +330,7 @@ func TestNoGuestBeforeTheOldRequestsEnded(t *testing.T) {
 	refused("POWER_ON", m.setPower(t, machinev1alpha1.Power_POWER_ON))
 	restart(t)
 	refused("CreateMachine after a restart", create())
+	counted := m.watchCounts()
 	link(t, "")
 	start := time.Now()
 	for err := create(); err != nil; err = create() {
@@ -331,6 +340,9 @@ func TestNoGuestBeforeTheOldRequestsEnded(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Logf("booted %s after the link came back", time.Since(start).Round(10*time.Millisecond))
+	for _, c := range counted() {
+		t.Log(c)
+	}
 	vmm := vmmPID(t, m.src.Id)
 	con := attach(t, m.e.a, m.src)
 	waitText(t, con, "ECTOBASE-PWRBTN")
@@ -349,7 +361,7 @@ func TestNoGuestBeforeTheOldRequestsEnded(t *testing.T) {
 	stored(t, con)
 
 	last, first, count := map[string]time.Duration{}, map[string]time.Duration{}, map[int]int{}
-	for _, r := range requests(t, endTrace(t), m.devs) {
+	for _, r := range requests(t, endTrace(t), m.lower()) {
 		count[r.tgid]++
 		switch r.tgid {
 		case old:
@@ -363,11 +375,287 @@ func TestNoGuestBeforeTheOldRequestsEnded(t *testing.T) {
 			}
 		}
 	}
-	for _, d := range m.devs {
+	for _, d := range m.lower() {
 		t.Logf("%s: the old VMM's last request ended at %s, the new one's first began at %s", d, last[d], first[d])
 		if last[d] == 0 || first[d] <= last[d] {
 			t.Errorf("PRODUCT BUG: %s: the new guest's first request (%s) came before the old guest's last was done (%s)", d, first[d], last[d])
 		}
 	}
 	t.Logf("requests by process: %v (old %d, new %d)", count, old, vmm)
+}
+
+// lower are the krbd devices of the machine's disks, which the block trace
+// sees: device-mapper's own are not traced.
+func (m *machine) lower() []string {
+	var out []string
+	for _, d := range m.devs {
+		if s, _ := os.ReadDir("/sys/class/block/" + d + "/slaves"); len(s) == 1 {
+			d = s[0].Name()
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// queued is the number of requests in a device's stat: what it was given and
+// has not ended. Its inflight leaves out what the driver has not begun.
+func queued(dev string) int {
+	data, err := os.ReadFile("/sys/class/block/" + dev + "/stat")
+	if f := strings.Fields(string(data)); err == nil && len(f) > 8 {
+		n, _ := strconv.Atoi(f[8])
+		return n
+	}
+	return -1
+}
+
+// watchCounts samples what each disk's device, and the krbd device below it,
+// say is outstanding, until the returned function is called, which says how
+// they differed.
+func (m *machine) watchCounts() (end func() []string) {
+	stop, done := make(chan struct{}), make(chan struct{})
+	lower := m.lower()
+	type key struct{ inflight, stat, lowInflight, lowStat bool }
+	seen := make([]map[key]int, len(m.devs))
+	var changes []string
+	last := make([]key, len(m.devs))
+	go func() {
+		defer close(done)
+		for i := range seen {
+			seen[i] = map[key]int{}
+		}
+		for {
+			for i, d := range m.devs {
+				// The upper device first: a request that ends between two reads
+				// makes the lower one look emptier, not the upper one.
+				n := [4]int{inflight(d), queued(d), inflight(lower[i]), queued(lower[i])}
+				k := key{n[0] > 0, n[1] > 0, n[2] > 0, n[3] > 0}
+				seen[i][k]++
+				if k != last[i] {
+					last[i] = k
+					if len(changes) < 200 {
+						changes = append(changes, fmt.Sprintf("%s %s inflight %d stat %d, %s inflight %d stat %d", time.Now().Format("15:04:05.000000"), d, n[0], n[1], lower[i], n[2], n[3]))
+					}
+				}
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	return func() []string {
+		close(stop)
+		<-done
+		for i, d := range m.devs {
+			changes = append(changes, fmt.Sprintf("%s over %s: samples by nonzero {inflight stat, below: inflight stat}: %v", d, lower[i], seen[i]))
+		}
+		return changes
+	}
+}
+
+// TestNoGuestOnADiskThatIsNotCounted: with queue/iostats 0 the kernel counts
+// no requests, so that none are to be seen says nothing.
+func TestNoGuestOnADiskThatIsNotCounted(t *testing.T) {
+	// krbd takes a 1 again only once it has no request left.
+	t.Run("krbd", func(t *testing.T) { notCounted(t, "uncounted", true) })
+	// device-mapper does at once, and the krbd device below still counts.
+	t.Run("dm-linear", func(t *testing.T) { notCounted(t, "uncounted-dm", false) })
+}
+
+func notCounted(t *testing.T, image string, waits bool) {
+	m := boot(t, load(t), image, "", 2, "-writers 16 -mixed")
+	setting := "/sys/class/block/" + m.devs[0] + "/queue/iostats"
+	sh(t, "echo 0 > "+setting)
+	t.Cleanup(func() { sh(t, "echo 1 > "+setting) })
+	time.Sleep(5 * time.Second)
+	trace(t)
+	// Its boot disk is not counted: onADeadLink goes by the other one.
+	open := func(old int) (n int) {
+		for _, r := range requests(t, peekTrace(t), m.lower()[:1]) {
+			if r.tgid == old && r.done == 0 {
+				n++
+			}
+		}
+		return n
+	}
+	old := m.onADeadLink(t, false)
+	if err := m.delete(t); err != nil {
+		t.Fatal(err)
+	}
+	n := open(old)
+	t.Logf("deleted: %s; the trace has %d requests of the old VMM on %s that have not ended", m.remains(old), n, m.lower()[0])
+	if n == 0 {
+		t.Fatal("nothing is outstanding: the case shows nothing")
+	}
+	if got := inflight(m.devs[0]); got != 0 {
+		t.Errorf("%s counts %d requests with queue/iostats 0", m.devs[0], got)
+	}
+	m.src = &machinev1alpha1.MachineRef{Id: unique("src"), MachineId: m.src.MachineId, Epoch: 3}
+	// No call may wait for the storage, which here only the test brings back.
+	create := func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		_, err := m.e.a.CreateMachine(ctx, &machinev1alpha1.CreateMachineRequest{Ref: m.src, Mode: active, Spec: spec(volume("boot", m.e.HostA[m.images[0]]))})
+		return err
+	}
+	refused := func(what, why string) {
+		t.Helper()
+		err := create()
+		t.Logf("%s: %v", what, err)
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), why) {
+			t.Errorf("PRODUCT BUG: %s: %v, want UNAVAILABLE and %q", what, err, why)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if g, err := m.e.a.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: m.src.Id}); err != nil || g.GetMachine().GetState() != machinev1alpha1.MachineState_MACHINE_STATE_PENDING {
+			t.Errorf("PRODUCT BUG: %s: GetMachine: %v, %v; want PENDING", what, g, err)
+		}
+	}
+	refused("not counted", setting+" is 0")
+	began, wrote := time.Now(), make(chan struct{})
+	go func() {
+		_ = exec.Command("sh", "-c", "echo 1 > "+setting).Run()
+		close(wrote)
+	}()
+	select {
+	case <-wrote:
+		if waits {
+			t.Errorf("%s took a 1 with requests outstanding", setting)
+		}
+		refused("counted again since", "requests outstanding from before")
+	case <-time.After(5 * time.Second):
+		if !waits {
+			t.Errorf("%s does not take a 1", setting)
+		}
+		// The kernel lets nobody read it meanwhile.
+		for range 3 {
+			refused("its setting waits", setting+" cannot be read")
+		}
+		daemon := strings.TrimSpace(sh(t, "systemctl show -P MainPID machineruntime.service"))
+		waiting := sh(t, "grep -l '^State:.D' /proc/"+daemon+"/task/*/status | wc -l")
+		t.Logf("threads of the runtime that read a queue's setting: %s", waiting)
+		if strings.TrimSpace(waiting) != "1" {
+			t.Errorf("PRODUCT BUG: %s threads of the runtime wait in the kernel, want 1", waiting)
+		}
+	}
+	link(t, "")
+	select {
+	case <-wrote:
+		t.Logf("%s is 1 after %s", setting, time.Since(began).Round(time.Millisecond))
+	case <-time.After(2 * time.Minute):
+		t.Fatal("queue/iostats cannot be set with the link back")
+	}
+	for start := time.Now(); ; time.Sleep(100 * time.Millisecond) {
+		err := create()
+		if err == nil {
+			break
+		}
+		if status.Code(err) != codes.Unavailable || time.Since(start) > 2*time.Minute {
+			t.Fatal(err)
+		}
+	}
+	if n := open(old); n > 0 {
+		t.Errorf("PRODUCT BUG: a guest is booted with %d requests of the old VMM outstanding", n)
+	}
+	waitText(t, attach(t, m.e.a, m.src), "ECTOBASE-PWRBTN")
+}
+
+// firstBoot creates a machine while its storage answers nothing, with no
+// request outstanding from before: its VMM hangs in the kernel, opening the
+// disk.
+func firstBoot(t *testing.T) (m *machine, vmm int, create func() error) {
+	t.Helper()
+	m = place(t, load(t), "first", 1)
+	link(t, "loss 100%")
+	time.Sleep(2 * time.Second)
+	create = func() error {
+		_, err := m.e.a.CreateMachine(t.Context(), &machinev1alpha1.CreateMachineRequest{Ref: m.src, Mode: active, Spec: spec(volume("boot", m.e.HostA[m.images[0]]))})
+		return err
+	}
+	if err := create(); status.Code(err) != codes.Unavailable {
+		t.Fatalf("CreateMachine on a dead link: %v, want UNAVAILABLE", err)
+	}
+	vmm = vmmPID(t, m.src.Id)
+	r := m.remains(vmm)
+	t.Logf("the first boot on a dead link: %s; events %s", r, names(events(m.src.Id)))
+	if !strings.Contains(r.threads, ":D:") {
+		t.Fatal("the VMM is not in the kernel: the case shows nothing")
+	}
+	if st := m.source(t).GetState(); st != machinev1alpha1.MachineState_MACHINE_STATE_PENDING {
+		t.Errorf("the machine is %v, want PENDING", st)
+	}
+	return m, vmm, create
+}
+
+// TestFirstBootOnADeadLink: the machine starts by itself once the storage is
+// back, in the VMM it had. Its guest then powers itself off, after a restart of
+// the runtime, and is not started again by a repeated CreateMachine.
+func TestFirstBootOnADeadLink(t *testing.T) {
+	m, vmm, create := firstBoot(t)
+	if err := create(); status.Code(err) != codes.Unavailable {
+		t.Errorf("CreateMachine again: %v, want UNAVAILABLE", err)
+	}
+	restart(t)
+	link(t, "")
+	// Nobody asks for it meanwhile.
+	back := time.Now()
+	for chapi.LastOf(events(m.src.Id), 0, "booted") == "" {
+		if time.Since(back) > 5*time.Minute {
+			t.Fatalf("PRODUCT BUG: the machine does not start with the link back: %s; events %s", m.remains(vmm), names(events(m.src.Id)))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Logf("booted %s after the link came back; events %s", time.Since(back).Round(100*time.Millisecond), names(events(m.src.Id)))
+	restart(t)
+	con := attach(t, m.e.a, m.src)
+	waitText(t, con, "ECTOBASE-PWRBTN")
+	if got := vmmPID(t, m.src.Id); got != vmm {
+		t.Errorf("the VMM is %d, was %d", got, vmm)
+	}
+	if err := con.send("poweroff -f"); err != nil {
+		t.Fatal(err)
+	}
+	for start := time.Now(); m.source(t).GetState() != machinev1alpha1.MachineState_MACHINE_STATE_STOPPED; time.Sleep(200 * time.Millisecond) {
+		if time.Since(start) > time.Minute {
+			t.Fatalf("the machine is %v a minute after the guest powered itself off", m.source(t).GetState())
+		}
+	}
+	if err := create(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second)
+	ev := names(events(m.src.Id))
+	if st := m.source(t).GetState(); st != machinev1alpha1.MachineState_MACHINE_STATE_STOPPED || strings.Count(ev, "booting") != 1 {
+		t.Errorf("PRODUCT BUG: after a repeated CreateMachine the machine is %v; events %s", st, ev)
+	}
+}
+
+// TestDeleteOfAFirstBootOnADeadLink: UNAVAILABLE until the VMM is out of the
+// kernel.
+func TestDeleteOfAFirstBootOnADeadLink(t *testing.T) {
+	m, vmm, _ := firstBoot(t)
+	start, back := time.Now(), false
+	for {
+		err := m.delete(t)
+		if err == nil {
+			break
+		}
+		if status.Code(err) != codes.Unavailable {
+			t.Fatal(err)
+		}
+		if !back && time.Since(start) > 30*time.Second {
+			t.Logf("after %s: %v", time.Since(start).Round(time.Second), err)
+			link(t, "")
+			back = true
+		}
+		if time.Since(start) > 5*time.Minute {
+			t.Fatal("the machine cannot be deleted with the link back")
+		}
+		time.Sleep(time.Second)
+	}
+	m.ended(t, "deleted", vmm)
+	if !back {
+		t.Error("PRODUCT BUG: deleted with the link dead")
+	}
 }

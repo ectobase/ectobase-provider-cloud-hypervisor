@@ -91,6 +91,16 @@ func endTrace(t *testing.T) []string {
 	return slices.Collect(strings.Lines(string(data)))
 }
 
+// peekTrace is the trace so far, which goes on.
+func peekTrace(t *testing.T) []string {
+	t.Helper()
+	data, err := os.ReadFile(tracing + "trace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.Collect(strings.Lines(string(data)))
+}
+
 // submission is one request the VMM submitted for its guest; done is zero
 // without a completion.
 type submission struct {

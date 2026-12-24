@@ -248,3 +248,11 @@ func (c *Client) CancelMigration(ctx context.Context) error {
 func (c *Client) Resume(ctx context.Context) error {
 	return c.do(ctx, http.MethodPut, "vm.resume", nil, nil, nil, false)
 }
+
+// Pause is vm.pause: the vCPUs stop, then every disk is given up to 30 s to
+// finish its requests. It fails when one does not, and the vCPUs stay
+// stopped though the VM stays Running; a further Pause drains again. The VMM
+// answers no other call meanwhile: it runs as long as ctx.
+func (c *Client) Pause(ctx context.Context) error {
+	return c.do(ctx, http.MethodPut, "vm.pause", nil, nil, nil, true)
+}

@@ -437,7 +437,7 @@ func (s *Server) stopBackground(key string) {
 
 // stopAllBackground ends machine id's work.
 func (s *Server) stopAllBackground(id string) {
-	for _, kind := range []string{"stop", "send", "recv", "watch-recv"} {
+	for _, kind := range []string{"stop", "send", "unstick", "recv", "watch-recv"} {
 		s.stopBackground(kind + "/" + id)
 	}
 }
@@ -580,7 +580,7 @@ func (s *Server) adopt(ctx context.Context) error {
 		if err := link(s.store.Dir(id), firmwareFile, s.cfg.Firmware); err != nil {
 			s.log.Error("linking the firmware", "id", id, "error", err)
 		}
-		if rec.Created && rec.Mode == subject.Active && spec.GetPower() == machinev1alpha1.Power_POWER_OFF {
+		if rec.Created && rec.Mode == subject.Active && spec.GetPower() == machinev1alpha1.Power_POWER_OFF && rec.Standstill == nil {
 			// The stop goes on towards the deadline its first POWER_OFF set.
 			deadline := rec.StopDeadline
 			if deadline.IsZero() {

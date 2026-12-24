@@ -445,6 +445,12 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 		m.State, m.Power = machinev1alpha1.MachineState_MACHINE_STATE_RUNNING, machinev1alpha1.Power_POWER_ON
 		return m
 	}
+	if rec.Standstill != nil {
+		// Its state exists and does not execute. The VMM, which answers
+		// nothing while it tries to pause, is not asked.
+		m.State, m.Power = machinev1alpha1.MachineState_MACHINE_STATE_PAUSED, machinev1alpha1.Power_POWER_ON
+		return m
+	}
 	info, err := s.client(rec.Ref.ID).Info(ctx)
 	if err != nil {
 		m.State = machinev1alpha1.MachineState_MACHINE_STATE_PENDING

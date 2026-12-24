@@ -177,6 +177,9 @@ func (s *Server) checkRunning(ctx context.Context, rec *vmstate.Record) error {
 	if st.State != launcher.Running {
 		return eristatus.Unsupported("machine %s is not running: its VMM ended (%s); it can move offline only", id, exitString(st))
 	}
+	if err := refuseStandstill(rec, "a migration"); err != nil {
+		return err
+	}
 	info, err := s.client(id).Info(ctx)
 	switch {
 	case errors.Is(err, chapi.ErrNotCreated):
@@ -208,7 +211,7 @@ func refuseWhileMigrating(rec *vmstate.Record, what string) error {
 	if m := rec.Migration; m != nil && m.Phase == phaseRunning {
 		return failedPrecondition("machine %s is migrating (attempt %s): %s waits until the migration ended; retry", rec.Ref.ID, m.AttemptID, what)
 	}
-	return nil
+	return refuseStandstill(rec, what)
 }
 
 // removeFiles removes names from dir, durably.
@@ -357,10 +360,12 @@ func (s *Server) watchSend(ctx context.Context, id string) {
 
 // outcome is a source's decision: phase "" while it runs (with message
 // shown meanwhile, if any). cancellable: the guest runs on at the
-// source untouched, so a requested cancel makes it CANCELLED.
+// source untouched, so a requested cancel makes it CANCELLED. standsSince, when
+// set: since when the failed send left the guest standing still.
 type outcome struct {
 	phase, message string
 	cancellable    bool
+	standsSince    time.Time
 }
 
 // final is the phase to record, given whether a cancel was requested.
@@ -385,9 +390,14 @@ func (o outcome) final(cancelRequested bool) string {
 //     target: the relay unit has ended without complete-forwarded. A VMM
 //     the relay froze and left is thawed (it never sent Complete). Then a
 //     VMM that is gone failed it; a running one is asked whether it still
-//     migrates, and its guest must run again (Running) to be FAILED. A VM
-//     that is Created or gone after the send started is never FAILED: it
-//     may have been handed over; before it started, it is.
+//     migrates. FAILED says that nothing was handed over nor will be, not
+//     that the guest runs: where the VMM's events show that the send left
+//     the vCPUs stopped, the machine is PAUSED until standstill.go got them
+//     running. A VM the VMM is still to resume, or whose events do not say
+//     what its vCPUs do, stays RUNNING, and nothing is done to it. One that
+//     is Created or gone after the send started is FAILED only if the events
+//     show it shut down after the send had failed: otherwise it may have been
+//     handed over; before the send started, it is.
 //
 // A frozen VMM keeps a complete-acked migration's OK only if
 // complete-delivered stands; then it is thawed, to finish.
@@ -447,7 +457,11 @@ func (s *Server) sendOutcome(ctx context.Context, id string, m *vmstate.Migratio
 	}
 	started := since(eventMigrationStarting) != ""
 	info, err := c.Info(ctx)
+	// The events after the state: what they say of the vCPUs is no older.
+	runs, stands := s.vcpusOf(id, m, started)
 	switch {
+	case (errors.Is(err, chapi.ErrNotCreated) || err == nil && info.State == chapi.StateCreated) && runs == vcpusGone:
+		return outcome{phase: phaseFailed, message: why + "; the VM was shut down after the send had failed", cancellable: true}
 	case (errors.Is(err, chapi.ErrNotCreated) || err == nil && info.State == chapi.StateCreated) && !started:
 		// The guest powered off before the send: nothing was sent.
 		return outcome{phase: phaseFailed, message: "the VM is not running: the send never started"}
@@ -455,14 +469,28 @@ func (s *Server) sendOutcome(ctx context.Context, id string, m *vmstate.Migratio
 		return outcome{message: "the VMM has no VM though Complete never reached the target; resolve it with compute.ectobase.dev/recover"}
 	case err != nil:
 		return outcome{}
-	case info.State == chapi.StateRunning:
+	case info.State == chapi.StateRunning && runs == vcpusRun:
 		return outcome{phase: phaseFailed, message: why, cancellable: true}
+	case info.State == chapi.StateRunning && runs == vcpusStand:
+		if !s.neverForwarded(ctx, id) {
+			return outcome{}
+		}
+		return outcome{phase: phaseFailed, message: standstillMessage(stands), cancellable: true, standsSince: stands}
+	case info.State == chapi.StateRunning:
+		if fi, err := os.Stat(filepath.Join(dir, eventsFile)); err == nil && time.Since(fi.ModTime()) < eventsSettle {
+			return outcome{} // the monitor writes a moment late
+		}
+		return outcome{message: msgVcpusUnknown}
 	case info.State == chapi.StateCreated:
 		return outcome{message: "the VM is Created though Complete never reached the target; resolve it with compute.ectobase.dev/recover"}
 	}
 	// Paused: the VMM resumes the guest after a failed send.
 	return outcome{}
 }
+
+// eventsSettle is how long after its last event a VMM's event monitor may
+// still be about to write.
+const eventsSettle = 5 * time.Second
 
 // unansweredAfter is how long a forwarded Complete may wait for its answer
 // before the operator is told.
@@ -550,9 +578,22 @@ func (s *Server) applySend(id string, o outcome) bool {
 	if m.Phase == phaseCancelled {
 		m.Message = msgCancelled
 	}
+	if !o.standsSince.IsZero() {
+		// In one write with the phase: from here on the machine is PAUSED, and
+		// its task alone acts on the VM, also on a POWER_OFF in progress.
+		rec.Standstill = &vmstate.Standstill{Since: o.standsSince}
+		if m.Phase == phaseCancelled {
+			m.Message += "; " + o.message
+		}
+	}
 	if err := s.store.Save(rec); err != nil {
 		s.log.Error("saving a migration's outcome", "id", id, "error", err)
 		return false
+	}
+	if rec.Standstill != nil {
+		s.log.Error("a failed send left a guest standing still", "id", id, "message", m.Message)
+		s.stopBackground("stop/" + id)
+		s.startUnstick(id)
 	}
 	return true
 }

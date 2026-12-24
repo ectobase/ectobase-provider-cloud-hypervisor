@@ -423,7 +423,9 @@ func TestSendOutcome(t *testing.T) {
 		{name: "forwarded without an ack, the relay gone, the source resumed", events: []string{starting, "paused", "resumed"}, markers: markers{true, false, false}, relay: gone, unit: running, want: phRunning, wantMessage: "the source resumed the guest", wantFreeze: true},
 		{name: "forwarded without an ack, the source VMM gone", events: []string{starting, "paused"}, markers: markers{true, false, false}, relay: gone, unit: exited(0, 9), want: phRunning, wantMessage: "the source VMM is gone"},
 		{name: "forwarded a while ago, the relay still waiting", events: []string{starting, "paused"}, markers: markers{true, false, false}, relay: running, unit: frozen, forwardedAge: 2 * time.Minute, want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
-		{name: "frozen, not forwarded, the relay gone", events: []string{starting, "paused"}, relay: gone, unit: frozen, vmm: fakeVMM{cancel: 409, state: "Running"}, want: phFailed, wantThaw: true, wantCancel: true},
+		{name: "frozen, not forwarded, the relay gone", events: []string{starting, "paused", failed, "resuming", "resumed"}, relay: gone, unit: frozen, vmm: fakeVMM{cancel: 409, state: "Running"}, want: phFailed, wantThaw: true, wantCancel: true},
+		{name: "frozen, not forwarded, the relay gone, the send's end not written yet", events: []string{starting, "pausing", "paused"}, relay: gone, unit: frozen, vmm: fakeVMM{cancel: 409, state: "Running"}, want: phRunning, wantThaw: true, wantCancel: true},
+		{name: "failed in its pause, the guest stands still", events: []string{starting, "pausing", failed}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, want: phFailed, wantCancel: true, wantMessage: "stands still"},
 		// M2: powered off before the send started.
 		{name: "Created, the send never started", relay: gone, unit: running, vmm: fakeVMM{cancel: 409, state: "Created"}, want: phFailed, wantCancel: true},
 		{name: "no VM, the send never started", relay: gone, unit: running, vmm: fakeVMM{cancel: 409}, want: phFailed, wantCancel: true},
@@ -436,7 +438,7 @@ func TestSendOutcome(t *testing.T) {
 			}
 			id := "m-1"
 			units := &fakeUnits{st: map[string]launcher.Status{id: tt.unit, launcher.RelayID(id): tt.relay}}
-			s := &Server{cfg: Config{Launcher: units}.withDefaults(), store: store, log: slog.New(slog.DiscardHandler)}
+			s := &Server{cfg: Config{Launcher: units}.withDefaults(), store: store, log: slog.New(slog.DiscardHandler), clocks: map[string]time.Time{}}
 			dir := store.Dir(id)
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				t.Fatal(err)

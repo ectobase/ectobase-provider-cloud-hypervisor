@@ -271,7 +271,11 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 		return nil, unavailable("saving machine %s: %v", ref.GetId(), err)
 	}
 	if rec.Created {
-		if st.State == launcher.Running {
+		if st.State == launcher.Running && rec.Standstill != nil {
+			// Its task sees the new power, and is the only one to act on the
+			// VM until the standstill ends.
+			s.startUnstick(id)
+		} else if st.State == launcher.Running {
 			switch power {
 			case machinev1alpha1.Power_POWER_ON:
 				s.stopBackground("stop/" + id)

@@ -26,7 +26,8 @@ func (s *Server) withdrawReceive(rec *vmstate.Record) {
 
 // resume picks up a machine's migration after a restart. Its relay unit
 // outlived the old process and carries on. A source's outcome is watched
-// (sendOutcome). A target that received the guest only has its receive
+// (sendOutcome), and a guest that a failed send left standing still is taken
+// out of it (standstill.go). A target that received the guest only has its receive
 // reconciled with its VMM: it stays paused, and one whose VMM ended is
 // recorded Lost; nothing resumes it. A target's token is routed again only
 // while it is unclaimed, unexpired and its relay runs, and its receive is
@@ -35,6 +36,9 @@ func (s *Server) resume(ctx context.Context, rec *vmstate.Record) {
 	id := rec.Ref.ID
 	if m := rec.Migration; m != nil && m.Phase == phaseRunning {
 		s.goBackground("send/"+id, func(ctx context.Context) { s.watchSend(ctx, id) })
+	}
+	if rec.Standstill != nil {
+		s.startUnstick(id)
 	}
 	if s.awaitingPromote(rec) {
 		if st, err := s.cfg.Launcher.Status(ctx, id); err == nil && st.State != launcher.Running {

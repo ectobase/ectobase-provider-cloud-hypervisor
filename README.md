@@ -184,6 +184,11 @@ both, the flags, the host requirements and the operator procedures.
   migration stuck there needs an operator. The draft upstream issue is
   `../docs/upstream/cloud-hypervisor-source-resumes-after-complete.md`
   (related: cloud-hypervisor#9208).
+- **cloud-hypervisor leaves a guest standing still when its storage does not
+  answer the switchover's pause.** The daemon repairs it once the storage
+  answers (`docs/operations.md`, *A guest that stands still*). An ordinary
+  POWER_OFF of a guest whose storage is dead can still hang in the VMM's
+  `vm.shutdown`; only DeleteMachine ends that one.
 - **The migration group is strict.** Any difference in CPU flags, the
   cloud-hypervisor version or the firmware splits the group.
 - VF, vDPA and macvtap NICs, native volume connections (`connection`) and

@@ -508,6 +508,8 @@ restarted daemon:
 - starts again the stop of a machine whose desired power is off;
 - watches a source migration that was running again, and reads its outcome
   from the markers and the VMM's events (see *Outcomes*);
+- goes on taking a guest out of its standstill (see *A guest that stands
+  still*);
 - routes a target's token again only while it is unclaimed and unexpired,
   and its relay unit runs. A claimed token is never routed again, so it
   stays single-use across restarts.
@@ -787,10 +789,16 @@ cloud-hypervisor answers it from a copy taken when the send started.
 | no `complete-forwarded`, relay unit running | RUNNING (Complete may still come) |
 | no `complete-forwarded`, relay ended, VMM gone | FAILED ("Complete never reached the target") |
 | no `complete-forwarded`, relay ended, VMM still sending | RUNNING |
-| no `complete-forwarded`, relay ended, VM `Running` | FAILED, or CANCELLED after a CancelMigration |
+| no `complete-forwarded`, relay ended, VM `Running`, its events show the vCPUs running | FAILED, or CANCELLED after a CancelMigration |
+| the same, but its events show that the send's pause failed (`pausing`, then the send's end) | FAILED, or CANCELLED after a CancelMigration, and the machine `PAUSED` (*A guest that stands still*) |
+| the same, but its events do not say | RUNNING, after a few seconds with the operator's message; nothing is done to the VM |
 | no `complete-forwarded`, relay ended, VM `Paused` | RUNNING (cloud-hypervisor resumes after a failed send) |
-| no `complete-forwarded`, relay ended, VM `Created` or none, after `migration-starting` | RUNNING with the operator's message (never FAILED: the VM may have been handed over) |
+| no `complete-forwarded`, relay ended, VM `Created` or none, after `migration-starting`, unless its events show it shut down after the send had failed (then FAILED) | RUNNING with the operator's message (never FAILED: the VM may have been handed over) |
 | VM `Created` or none, with no `migration-starting` since the send | FAILED (the guest powered off first) |
+
+FAILED and CANCELLED say that nothing was handed over and never will be
+(`transfer_started` is false), not that the guest runs: the machine's state
+says that.
 
 **CancelMigration** asks the VMM (`vm.cancel-migration`) and never cuts the
 relay. Before the switchover the source reports CANCELLED and runs on.
@@ -804,6 +812,43 @@ VMM ended) is `UNSUPPORTED`: it can move offline only. The computelet takes
 that as the attempt's definitive answer and reports the migration Failed.
 A machine still being created, or a paused guest, is a plain
 `FAILED_PRECONDITION`, which it retries.
+
+### A guest that stands still
+
+For the switchover cloud-hypervisor stops the vCPUs, then waits up to 30 s
+per disk for the requests the disk has outstanding. If the disk's storage
+does not answer in that time, the send fails, before `Complete`. But
+cloud-hypervisor (55, and its main branch in December 2026) then leaves the
+vCPUs stopped, also when the storage is back: the VM still counts as
+`Running`, and only a `Paused` one is resumed.
+
+The daemon reports this as it is and repairs it:
+- The migration is FAILED (or CANCELLED) at once. Its message says since
+  when the guest stands still, and why. The machine is `PAUSED`, power on.
+- The daemon calls `vm.pause` until one succeeds, which it does once the
+  storage has answered every request (with an error too: a Ceph client that
+  was blocklisted), then `vm.resume`. It tries without a limit, with 1 to
+  30 s in between. Then the machine is `RUNNING`, and the message says since
+  when. The guest noticed a pause; its requests are answered, none is lost.
+- Until then a Migrate, an Attach and a Detach answer
+  `FAILED_PRECONDITION`, and are to be repeated.
+- **POWER_OFF** ends it. If the storage comes back within
+  `--graceful-stop-timeout`, the guest goes on, gets the power button and
+  shuts down cleanly. After it comes the hard stop: `vm.shutdown`, and after
+  45 s without an answer (cloud-hypervisor waits for the disks there too) a
+  kill of the VMM's unit, which leaves the machine `TERMINATED`. A
+  `vm.pause` under way may delay the hard stop by up to 30 s per disk. Once
+  it began, the guest is never resumed, also not by a POWER_ON: what it had
+  only in its page cache is lost, as at a power cut. **DeleteMachine** kills
+  the VMM at once.
+- A restart of the daemon changes nothing of this: the record names the
+  standstill before the first `vm.pause`, and `events.json` says how far it
+  got. The daemon pauses a VM only while the record, the relay's markers,
+  the events and the VMM agree that it stands still.
+
+What to do: bring the storage back, or power the machine off.
+`events.json` shows `pausing` and then `migration-failed`, without a
+`resumed` after it.
 
 ### A migration stuck RUNNING after Complete
 

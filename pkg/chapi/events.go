@@ -20,6 +20,13 @@ const (
 	EventMigrationCancelled       = "migration-cancelled"
 	EventMigrationReceiveFinished = "migration-receive-finished"
 	EventMigrationReceiveFailed   = "migration-receive-failed"
+
+	// The vCPUs: a pause and a resume each write one event as they start and
+	// one once they are done. A pause that failed leaves "pausing" the last.
+	EventPausing  = "pausing"
+	EventPaused   = "paused"
+	EventResuming = "resuming"
+	EventResumed  = "resumed"
 )
 
 // Event is one event monitor record.

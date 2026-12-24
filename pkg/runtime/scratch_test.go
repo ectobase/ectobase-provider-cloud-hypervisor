@@ -121,7 +121,9 @@ func TestPrepareEmptyDiskKeepsAnEarlierVersionsDisk(t *testing.T) {
 }
 
 // An EmptyDisk that does not fit is INSUFFICIENT_CAPACITY, and leaves
-// nothing behind, not even the machine's scratch directory.
+// nothing behind, not even the machine's scratch directory. It is refused before
+// anything is allocated, on a filesystem of its own (scratchShared is false here)
+// as well: an allocation that ends with ENOSPC has filled the filesystem.
 func TestPrepareEmptyDiskThatDoesNotFit(t *testing.T) {
 	s := scratchServer(t)
 	id := "m1"
@@ -136,6 +138,12 @@ func TestPrepareEmptyDiskThatDoesNotFit(t *testing.T) {
 		t.Fatal(err)
 	}
 	huge := int64(st.Bavail)*int64(st.Bsize) + 1<<40
+	// In a directory that is not there no allocation can begin: it would answer
+	// ENOENT. This comes first, so that a runtime that tries does not fill the
+	// filesystem of whoever runs the test.
+	if err := s.allocateScratch(filepath.Join(s.cfg.ScratchDir, "missing", "disk"), huge); !isInsufficientCapacity(err) {
+		t.Fatalf("an EmptyDisk of %d bytes was to be allocated: %v, want RESOURCE_EXHAUSTED/INSUFFICIENT_CAPACITY before that", huge, err)
+	}
 	v := emptyDisk("huge", huge)
 	err := s.prepareVolume(id, v)
 	if status.Code(err) != codes.ResourceExhausted || eristatus.Reason(err) != eristatus.ReasonInsufficientCapacity {

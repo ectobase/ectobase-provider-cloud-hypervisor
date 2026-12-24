@@ -444,7 +444,9 @@ value keeps none. A disk that would reach into the reserve is
 allocation (a Create resumed, AttachVolume, PrepareMigration). It
 bounds what scratch disks take, not what other writers put on that
 filesystem. A scratch directory on a filesystem of its own keeps no
-reserve: its disks may fill it.
+reserve: its disks may fill it. There too a disk larger than the free space is
+refused before anything is allocated: ext4 would first give it all the space
+that is left, and the other machines' disks would fail meanwhile.
 
 A machine created by an earlier version keeps its `EmptyDisk` as a sparse
 file in its own directory.

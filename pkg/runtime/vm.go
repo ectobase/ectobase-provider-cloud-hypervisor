@@ -165,19 +165,20 @@ func sameFilesystem(a, b string) (bool, error) {
 	return sa.Dev == sb.Dev, nil
 }
 
-// allocateScratch allocates the empty disk path of size bytes in the
-// scratch directory, short of the reserve (scratchRoom), which a
-// filesystem of its own does not keep: there the filesystem's ENOSPC
-// decides.
+// allocateScratch allocates the empty disk path of size bytes in the scratch
+// directory, if it fits in the room there is now (scratchRoom). A disk that does
+// not is refused before anything is allocated, also on a filesystem of the
+// scratch directory's own: ext4 gives a fallocate all it has left before it
+// answers ENOSPC, and until that is undone every other write there fails. ENOSPC
+// remains the answer when the room went meanwhile, or the disk needs a little
+// more than its size.
 func (s *Server) allocateScratch(path string, size int64) error {
-	if s.scratchShared {
-		free, reserve, err := s.scratchRoom()
-		if err != nil {
-			return err
-		}
-		if size > free-reserve {
-			return eristatus.InsufficientCapacity("an empty disk of %d bytes does not fit in the scratch directory %s, which has %d bytes free%s", size, s.cfg.ScratchDir, free, reserved(reserve))
-		}
+	free, reserve, err := s.scratchRoom()
+	if err != nil {
+		return err
+	}
+	if size > free-reserve {
+		return eristatus.InsufficientCapacity("an empty disk of %d bytes does not fit in the scratch directory %s, which has %d bytes free%s", size, s.cfg.ScratchDir, free, reserved(reserve))
 	}
 	return allocate(path, size)
 }

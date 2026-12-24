@@ -6,7 +6,7 @@
 // Package endtoend moves a machine whose boot disk is a ceph-rbd volume of
 // provider-ceph, staged by its krbd VolumePlugin as a block device, between
 // two hosts as core would: live, a live migration cancelled before the
-// hand-off, and offline after a Fence. It runs in the NixOS VM test
+// hand-off, and offline. It runs in the NixOS VM test
 // (nix/vmtest/e2e.py) on hostA, which reaches hostB's providers through
 // forwarded sockets (ECTOBASE_E2E_HOST_B_*).
 package endtoend
@@ -15,8 +15,10 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -30,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
@@ -47,6 +50,10 @@ import (
 const (
 	active = corev1alpha1.GrantMode_GRANT_MODE_ACTIVE
 	target = corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET
+	// flushed: every write that the holder was told of is in the volume.
+	flushed = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED
+	// cellUID is the UID of the ComputeCell both hosts are in.
+	cellUID = "cell-uid"
 	// bindingRevision is the revision of every attachment's one host binding.
 	bindingRevision = 1
 	// stateDir is hostA's MachineRuntime's --state-dir (the default; e2e.py).
@@ -385,13 +392,14 @@ func terminal(m *machinev1alpha1.Machine) bool {
 
 // TestMigrateACephBackedMachine: a machine on hostA whose boot disk is a
 // ceph-rbd volume staged by provider-ceph's krbd VolumePlugin counts on that
-// disk. It live-migrates to hostB (each host its own mapping and kernel
-// client, the image's exclusive lock handed over); a live migration back
+// disk. It live-migrates to hostB: the source lets go of the volume while the
+// guest is paused, and only then the target may write. A live migration back
 // is cancelled before the hand-off and the machine runs on, on hostB; then
-// it moves offline to hostA (stop, Fence, a new epoch). At each step the
-// guest's counter goes on from where it was, and at the end the guest
-// verifies every block it wrote. The guest never runs on both hosts at
-// once.
+// it moves offline to hostA (stop, release, a new epoch). Both hosts are alive
+// throughout: every epoch ends with its host's statement, and nothing is
+// fenced. At each step the guest's counter goes on from where it was, and at
+// the end the guest verifies every block it wrote. The guest never runs on both
+// hosts at once.
 func TestMigrateACephBackedMachine(t *testing.T) {
 	c := vmCluster(t)
 	a, b := dialHost(t, "host_a"), dialHost(t, "host_b")
@@ -410,7 +418,8 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		t.Logf("%s: live-migration %s, migration-group %s", h.name, caps[runtime.CapabilityLiveMigration], caps[runtime.CapabilityMigrationGroup])
 	}
 
-	rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.conf, KeyringPath: c.keyring, Pool: pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)})
+	rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.conf, KeyringPath: c.keyring, Pool: pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler),
+		CellCA: cellCA(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,11 +442,10 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	// stage publishes the volume to a new attachment, authorizes h for it
 	// (its first and only binding) and stages it there with the credential
 	// that answers, as core's volumeprovider and computelet do; it returns
-	// the machine's boot volume, the attachment and the release (Unstage,
-	// then Unpublish). The release's holderReleased is core's
-	// holder_released: true only for a release after the holder's own
-	// Unstage, as the cell confirms it (LM5).
-	stage := func(h *host, epoch int64, mode corev1alpha1.GrantMode) (*machinev1alpha1.Volume, string, func(holderReleased bool)) {
+	// the machine's boot volume, the attachment and its release: Unstage, then
+	// Unpublish with the statement that h's plugin signed. The release answers
+	// the outcome that the backend took from it.
+	stage := func(h *host, epoch int64, mode corev1alpha1.GrantMode) (*machinev1alpha1.Volume, string, func() corev1alpha1.ReleaseOutcome) {
 		t.Helper()
 		att := unique("att")
 		pub, err := vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode})
@@ -449,7 +457,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		}
 		auth, err := vr.AuthorizeHost(ctx, &volumeruntimev1alpha1.AuthorizeHostRequest{
 			AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode,
-			Host: h.incarnation(), Addresses: []string{h.addr}, CellUid: "cell-uid",
+			Host: h.incarnation(), Addresses: []string{h.addr}, CellUid: cellUID,
 			InstanceUid: unique("instance"), MachineEpoch: epoch, BindingRevision: bindingRevision,
 		})
 		if err != nil {
@@ -465,26 +473,44 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 			t.Fatalf("Stage on %s returned %v, want a block_path", h.name, st.GetDevice())
 		}
 		t.Logf("epoch %d staged on %s as %s", epoch, h.name, st.GetDevice().GetBlockPath())
-		var once sync.Once
-		release := func(holderReleased bool) {
-			once.Do(func() {
-				deadline := time.Now().Add(time.Minute)
-				unstaged := false
-				for {
-					_, err := h.vn.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch})
-					if unstaged = err == nil; unstaged || time.Now().After(deadline) {
-						break
-					}
-					time.Sleep(500 * time.Millisecond)
+		released := false
+		letGo := func() (corev1alpha1.ReleaseOutcome, error) {
+			var un *volumepluginv1alpha1.UnstageResponse
+			for deadline := time.Now().Add(time.Minute); ; time.Sleep(500 * time.Millisecond) {
+				var err error
+				un, err = h.vn.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch,
+					Host: h.incarnation(), BindingRevision: bindingRevision})
+				if err == nil {
+					break
 				}
-				_, err := vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch,
-					HolderReleased: holderReleased && unstaged})
-				if holderReleased && (!unstaged || err != nil) {
-					t.Errorf("the release of %s on %s: unstaged %v, Unpublish %v", att, h.name, unstaged, err)
+				if time.Now().After(deadline) {
+					return 0, fmt.Errorf("Unstage: %w", err)
 				}
-			})
+			}
+			resp, err := vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch,
+				Statements: []*corev1alpha1.SignedStatement{un.GetStatement()}})
+			if err != nil {
+				return 0, fmt.Errorf("Unpublish: %w", err)
+			}
+			if resp.GetFenced() {
+				return 0, errors.New("Unpublish: the attachment was fenced")
+			}
+			released = true
+			return resp.GetOutcome(), nil
 		}
-		t.Cleanup(func() { release(false) })
+		t.Cleanup(func() {
+			if !released {
+				_, _ = letGo()
+			}
+		})
+		release := func() corev1alpha1.ReleaseOutcome {
+			t.Helper()
+			outcome, err := letGo()
+			if err != nil {
+				t.Fatalf("the release of %s at epoch %d on %s: %v", att, epoch, h.name, err)
+			}
+			return outcome
+		}
 		return &machinev1alpha1.Volume{Name: "root", Bus: "virtio", Device: st.GetDevice()}, att, release
 	}
 	spec := func(root *machinev1alpha1.Volume) *machinev1alpha1.MachineSpec {
@@ -524,14 +550,13 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	// The counter writes on before the move.
 	conA.advances(t, conA.counter(t)+10)
 
-	// Live to hostB at epoch 2 (live-migration plan LM5): the target is
-	// staged read-only and receives paused; the storage handoff
-	// (VolumeRuntime.Promote, then VolumePlugin.Promote) precedes the
-	// runtime Promote, as core's computelet orders them; then the source
-	// is retired, and its writer-handoff fence released on core's
-	// holder_released.
+	// Live to hostB at epoch 2: the target is staged read-only and receives
+	// paused. Then the source goes: its machine is deleted and its host lets go
+	// of the volume. Only after that does the storage go over
+	// (VolumeRuntime.Promote, then VolumePlugin.Promote), and last the guest
+	// (MachineRuntime.Promote), as core orders them.
 	m2 := ref(2)
-	root2, att2, _ := stage(b, 2, target)
+	root2, att2, release2 := stage(b, 2, target)
 	create(b, m2, target, spec(root2))
 	b.wait(t, m2.Id, "AWAITING_MIGRATION", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
 	prep, err := b.mr.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: m2, AttemptId: "e2e-attempt-1"})
@@ -557,19 +582,44 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		t.Fatalf("the counter on the volume: %d, below the %d the guest wrote before the move", frozen, before)
 	}
 
-	// The storage handoff, before the runtime Promote.
-	if n := handoffObligations(t, rt, vol, att1); n != 0 {
-		t.Fatalf("%d writer-handoff obligations of the source before its handoff", n)
+	// After the hand-off a cancel changes nothing: core rolls forward.
+	if c, err := a.mr.CancelMigration(ctx, &machinev1alpha1.CancelMigrationRequest{Ref: m1, AttemptId: "e2e-attempt-1", TargetEndpoint: endpoint1}); err != nil || c.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
+		t.Fatalf("CancelMigration after the hand-off: %v, %v", c, err)
 	}
+
+	// The storage does not go over while the source holds it.
+	promoteVolume := func() (*volumeruntimev1alpha1.PromoteResponse, error) {
+		return vr.Promote(ctx, &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2,
+			Host: b.incarnation(), BindingRevision: bindingRevision})
+	}
+	if _, err := promoteVolume(); eristatus.Reason(err) != eristatus.ReasonReleaseRequired {
+		t.Fatalf("VolumeRuntime.Promote beside the source: %v, want RELEASE_REQUIRED", err)
+	}
+
+	// The source goes: its VMM closes the device, and hostA lets go of it.
 	t0 := time.Now()
-	if _, err := vr.Promote(ctx, &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2,
-		Host: b.incarnation(), BindingRevision: bindingRevision}); err != nil {
+	if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m1}); err != nil {
+		t.Fatal(err)
+	}
+	sourceDelete := time.Since(t0)
+	t0 = time.Now()
+	if got := release1(); got != flushed {
+		t.Fatalf("the source's release: %v, want FLUSHED", got)
+	}
+	sourceRelease := time.Since(t0)
+	if mapped := mappingsOf(t, vol); len(mapped) != 0 {
+		t.Fatalf("hostA still maps the volume after the source's Unstage: %v", mapped)
+	}
+
+	// The storage handoff, before the runtime Promote.
+	t0 = time.Now()
+	promoted, err := promoteVolume()
+	if err != nil {
 		t.Fatal(err)
 	}
 	runtimePromote := time.Since(t0)
-	fenced := handoffObligations(t, rt, vol, att1)
-	if fenced == 0 {
-		t.Fatal("no writer-handoff obligation cuts the source's client off after VolumeRuntime.Promote")
+	if w := promoted.GetPreviousWriter(); w.GetAttachmentId() != att1 || w.GetEpoch() != 1 || w.GetFenced() || w.GetOutcome() != flushed {
+		t.Fatalf("the writer before the target: %v, want %s at epoch 1, not fenced, FLUSHED", w, att1)
 	}
 	t0 = time.Now()
 	if _, err := b.vn.Promote(ctx, &volumepluginv1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Host: b.incarnation()}); err != nil {
@@ -591,10 +641,6 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	machinePromote := time.Since(t0)
 	b.wait(t, m2.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	resumed := time.Now()
-	// After the hand-off a cancel changes nothing: core rolls forward.
-	if c, err := a.mr.CancelMigration(ctx, &machinev1alpha1.CancelMigrationRequest{Ref: m1, AttemptId: "e2e-attempt-1", TargetEndpoint: endpoint1}); err != nil || c.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
-		t.Fatalf("CancelMigration after the hand-off: %v, %v", c, err)
-	}
 	running(t, b, m2.Id, a, b)
 	conB := b.exec(t, m2)
 	after := conB.counter(t)
@@ -603,26 +649,10 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	}
 	later := conB.advances(t, after)
 	t.Logf("counter: %d on hostA before the move, %d on the volume while paused, %d on hostB after the resume, then %d", before, frozen, after, later)
-	t.Logf("handoff: VolumeRuntime.Promote %v (%d obligations), VolumePlugin.Promote %v, MachineRuntime.Promote %v; paused %v from SUCCEEDED to RUNNING (with a 3 s hold)",
-		runtimePromote.Round(time.Millisecond), fenced, pluginPromote.Round(time.Millisecond), machinePromote.Round(time.Millisecond), resumed.Sub(succeeded).Round(time.Millisecond))
-
-	// The source retires: its machine goes, its staging is unstaged
-	// (unmapped), and core unpublishes it with holder_released, which
-	// releases its writer-handoff obligations.
-	if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m1}); err != nil {
-		t.Fatal(err)
-	}
-	release1(true)
-	if mapped := mappingsOf(t, vol); len(mapped) != 0 {
-		t.Fatalf("hostA still maps the volume after the source's Unstage: %v", mapped)
-	}
-	if n := handoffObligations(t, rt, vol, att1); n != 0 {
-		t.Fatalf("%d writer-handoff obligations of the retired source after its holder_released Unpublish", n)
-	}
-	t.Logf("the source retired: unmapped on hostA, %d writer-handoff obligations released on holder_released", fenced)
-	if later2 := conB.advances(t, later); later2 <= later {
-		t.Fatalf("the guest stopped writing after the source's release: %d, then %d", later, later2)
-	}
+	t.Logf("handoff: DeleteMachine of the source %v, its Unstage and Unpublish %v, VolumeRuntime.Promote %v, VolumePlugin.Promote %v, MachineRuntime.Promote %v; paused %v from SUCCEEDED to RUNNING (with a 3 s hold)",
+		sourceDelete.Round(time.Millisecond), sourceRelease.Round(time.Millisecond), runtimePromote.Round(time.Millisecond), pluginPromote.Round(time.Millisecond),
+		machinePromote.Round(time.Millisecond), resumed.Sub(succeeded).Round(time.Millisecond))
+	notFenced(t, rt, vol)
 
 	// Live back to hostA at epoch 3, cancelled before the hand-off: the
 	// migration stream is slowed by policing hostA's ingress to 40 Mbit/s.
@@ -669,14 +699,14 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m3}); err != nil {
 		t.Fatal(err)
 	}
-	release3(false)
+	t.Logf("the cancelled target let go: %v", release3())
 	b.wait(t, m2.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	running(t, b, m2.Id, a, b)
 	n1 := conB.counter(t)
 	n2 := conB.advances(t, n1)
 	t.Logf("counter on hostB after the rollback: %d, then %d", n1, n2)
 
-	// Offline to hostA at epoch 4: stop, Fence, a new epoch.
+	// Offline to hostA at epoch 4: stop, release, a new epoch.
 	from := len(conB.output())
 	if _, err := b.mr.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: m2, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
 		t.Fatal(err)
@@ -684,15 +714,15 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	b.wait(t, m2.Id, "STOPPED", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
 	m, _ := conB.waitFor(t, regexp.MustCompile(`ECTOBASE-COUNTER-STOPPED (\d+)`), from)
 	stopped := m[1]
-	if _, err := vr.Fence(ctx, &volumeruntimev1alpha1.FenceRequest{VolumeId: vol, UpToEpoch: 2, Reason: "migration"}); err != nil {
+	if _, err := b.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m2}); err != nil {
 		t.Fatal(err)
+	}
+	if got := release2(); got != flushed {
+		t.Fatalf("the release of the stopped machine's volume: %v, want FLUSHED", got)
 	}
 	m4 := ref(4)
 	root4, _, _ := stage(a, 4, active)
 	create(a, m4, active, spec(root4))
-	if _, err := b.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m2}); err != nil {
-		t.Fatal(err)
-	}
 	a.wait(t, m4.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	conA4 := a.exec(t, m4)
 	got, _ := conA4.waitFor(t, regexp.MustCompile(`ECTOBASE-COUNTER-(VERIFIED|BAD) (\d+)`), 0)
@@ -701,24 +731,43 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	}
 	t.Logf("offline to hostA: STOPPED %s on hostB, VERIFIED %s on hostA", stopped, got[2])
 	running(t, a, m4.Id, a, b)
+	notFenced(t, rt, vol)
 }
 
-// handoffObligations counts the standing fence obligations a writer
-// handoff left for attachment att of volume vol (provider-ceph: holder
-// attachment/<att>, reason WriterHandoff).
-func handoffObligations(t *testing.T, rt *rbdruntime.Runtime, vol, att string) int {
+// cellCA is the CA of the hosts' cell, which issued their volume plugins the
+// certificates they sign with (nix/vmtest/e2e.py): provider-ceph's
+// Config.CellCA.
+func cellCA(t *testing.T) func(string) (*x509.CertPool, error) {
+	t.Helper()
+	pem, err := os.ReadFile(os.Getenv("ECTOBASE_E2E_CELL_CA"))
+	if err != nil {
+		t.Fatalf("the cell's CA, ECTOBASE_E2E_CELL_CA: %v", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		t.Fatal("ECTOBASE_E2E_CELL_CA names a file without a certificate")
+	}
+	return func(uid string) (*x509.CertPool, error) {
+		if uid != cellUID {
+			return nil, fmt.Errorf("no CA is known for cell %q", uid)
+		}
+		return roots, nil
+	}
+}
+
+// notFenced fails the test if the backend keeps a client off volume vol: no
+// epoch of it ended by a Fence.
+func notFenced(t *testing.T, rt *rbdruntime.Runtime, vol string) {
 	t.Helper()
 	obs, _, err := rt.FenceObligations(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := 0
 	for _, o := range obs {
-		if o.Volume == vol && o.Holder == "attachment/"+att && o.Reason == "WriterHandoff" {
-			n++
+		if o.Volume == vol {
+			t.Fatalf("a fence of %s stands (%s): both hosts are alive and released the volume", o.Holder, o.Reason)
 		}
 	}
-	return n
 }
 
 // mappingsOf lists this host's krbd mappings of volume vol (its RBD

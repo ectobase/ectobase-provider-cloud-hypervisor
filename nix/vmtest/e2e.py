@@ -29,6 +29,22 @@ for h in hosts:
     for f, mode in [("ca.pem", "0644"), (f"{h.name}.pem", "0644"), (f"{h.name}-key.pem", "0600")]:
         put(h, f"/etc/ectobase/migration/{f}", hostA.succeed(f"cat /tmp/pki/{f}"), mode)
 
+# The cell's CA, and one certificate per host for its volume plugin: it signs
+# with it what the host says when it lets go of a volume, and provider-ceph (in
+# endtoend.test) verifies that. Its CN names the host as the test's
+# HostIncarnations do.
+incarnation = {"hostA": "host_a", "hostB": "host_b"}
+PLUGIN_PKI = "/etc/ectobase/volumeplugin"
+hostA.succeed("mkdir -p /tmp/cell && cd /tmp/cell && "
+              "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca-key.pem -out ca.pem -subj /CN=cell-ca -days 2 2>/dev/null")
+for h in hosts:
+    hostA.succeed(f"cd /tmp/cell && openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout {h.name}-key.pem -out {h.name}.csr "
+                  f"-subj /O=ectobase:volume-plugins/CN=system:volumeplugin:{incarnation[h.name]} 2>/dev/null && "
+                  f"printf 'keyUsage=digitalSignature\\nextendedKeyUsage=codeSigning\\n' > {h.name}.ext && "
+                  f"openssl x509 -req -in {h.name}.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -out {h.name}.pem -days 2 -extfile {h.name}.ext 2>/dev/null")
+    put(h, f"{PLUGIN_PKI}/tls.crt", hostA.succeed(f"cat /tmp/cell/{h.name}.pem"))
+    put(h, f"{PLUGIN_PKI}/tls.key", hostA.succeed(f"cat /tmp/cell/{h.name}-key.pem"), "0600")
+
 # ectobase-guests: the machines whose guest runs here, as the runtime's
 # tests judge it (pkg/runtime, guestRuns): the VMM's unit runs, and the
 # event monitor's last word on the vCPUs is booted or resumed. "end" closes
@@ -51,7 +67,8 @@ for h in hosts:
     for b in ["ectobase-ch-machineruntime", "ectobase-ch-relay", "ectobase-ceph-volumeplugin"]:
         h.copy_from_host(f"{bindir}/{b}", f"/usr/local/bin/{b}")
     put(h, "/usr/local/bin/ectobase-guests", GUESTS, "0755")
-    h.succeed(f"{run} --unit=volumeplugin /usr/local/bin/ectobase-ceph-volumeplugin")
+    h.succeed("/usr/local/bin/ectobase-ceph-volumeplugin state init")  # the host is new
+    h.succeed(f"{run} --unit=volumeplugin /usr/local/bin/ectobase-ceph-volumeplugin --cert-file={PLUGIN_PKI}/tls.crt --key-file={PLUGIN_PKI}/tls.key")
     h.succeed(f"{run} --unit=machineruntime /usr/local/bin/ectobase-ch-machineruntime "
               "--firmware=$ECTOBASE_CH_FIRMWARE --cloud-hypervisor=/run/current-system/sw/bin/cloud-hypervisor "
               "--relay=/usr/local/bin/ectobase-ch-relay "
@@ -86,6 +103,7 @@ env = ("ECTOBASE_CEPH_TEST_CONF=/etc/ceph/ceph.conf ECTOBASE_CEPH_TEST_KEYRING=/
        f"ECTOBASE_E2E_HOST_A_PROBE=127.0.0.1:7102 ECTOBASE_E2E_HOST_A_ADDRESS={ip['hostA']} "
        "ECTOBASE_E2E_HOST_B_MACHINE=/run/hostb/machine.sock ECTOBASE_E2E_HOST_B_VOLUME=/run/hostb/volume.sock "
        f"ECTOBASE_E2E_HOST_B_PROBE={ip['hostB']}:7102 ECTOBASE_E2E_HOST_B_ADDRESS={ip['hostB']} "
+       "ECTOBASE_E2E_CELL_CA=/tmp/cell/ca.pem "
        f"PATH={path}:$PATH")
 status, out = hostA.execute(f"cd /tmp && {env} /root/endtoend.test -test.v -test.count=1 -test.timeout=20m 2>&1", timeout=1500)
 hostA.log(f"=== endtoend.test (exit {status}) ===\n{out}")

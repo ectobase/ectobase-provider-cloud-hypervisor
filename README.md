@@ -11,7 +11,7 @@ its own. It supports:
 - live migration over an mTLS relay that outlives the daemon: off by
   default and not qualified, because of a cloud-hypervisor 55 deadlock
   (docs/operations.md, "Known issue: the device_tree deadlock");
-- offline migration (core's stop, Fence and advance).
+- offline migration (core's stop, release and advance).
 
 It passes core's MachineRuntime conformance suite against real
 cloud-hypervisor on `/dev/kvm`, and an end-to-end test moves a Ceph-backed
@@ -109,8 +109,8 @@ Not live-migratable, refused with `UNSUPPORTED`:
 
 Ceph volumes come from provider-ceph's krbd VolumePlugin as `block_path`s,
 opened `O_DIRECT`. They live-migrate: cloud-hypervisor's virtio-blk drains
-in-flight requests before the switchover, and the two hosts' kernel clients
-hand the image's exclusive lock over (`make spike-krbd`, `make test-vm`).
+in-flight requests before the switchover, and the target may write once the
+source's host let go of the volume (`make test-vm`).
 
 ## Development
 

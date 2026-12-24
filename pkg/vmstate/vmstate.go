@@ -81,6 +81,10 @@ type Record struct {
 	// POWER_OFF sets it and POWER_ON clears it, so a repeated POWER_OFF or
 	// a restart keeps the first deadline.
 	StopDeadline time.Time `json:"stopDeadline,omitzero"`
+	// HardStop: the hard stop of a POWER_OFF began (vm.shutdown, then the
+	// VMM's kill), written before it did. Until the VM is gone the guest is
+	// never booted or resumed.
+	HardStop bool `json:"hardStop,omitempty"`
 	// Detaching are the VMM ids of the devices being hot-removed: the spec
 	// keeps each until the guest ejected it.
 	Detaching []string `json:"detaching,omitempty"`
@@ -135,9 +139,6 @@ type Disk struct {
 type Standstill struct {
 	// Since is when the send's pause stopped the vCPUs.
 	Since time.Time `json:"since"`
-	// Stopping: its hard stop began, written before it did. From then on the
-	// guest is never resumed.
-	Stopping bool `json:"stopping,omitempty"`
 }
 
 // Attempt is a source's migration attempt other than its latest: a

@@ -15,9 +15,9 @@ import (
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
 
-// TestIsBlockDevice: only what is known to be a block device is one, also
+// TestBlockDevice: only what is known to be a block device is one, also
 // where the runtime sees the host's sysfs and not its /dev.
-func TestIsBlockDevice(t *testing.T) {
+func TestBlockDevice(t *testing.T) {
 	old := sysClassBlock
 	sysClassBlock = t.TempDir()
 	t.Cleanup(func() { sysClassBlock = old })
@@ -33,18 +33,18 @@ func TestIsBlockDevice(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[string]bool{
-		"/dev/ectobasetest0":        true,
-		"/dev/ectobasetest1":        false,
-		"/dev/mapper/ectobase-luks": true,
-		"/dev/mapper/ectobase-none": false,
-		"/dev/disk/by-id/ectobase":  false,
-		"/dev/null":                 false, // a character device
-		file:                        false,
-		file + "-gone":              false,
+	for path, want := range map[string]string{
+		"/dev/ectobasetest0":        "ectobasetest0",
+		"/dev/ectobasetest1":        "",
+		"/dev/mapper/ectobase-luks": "dm-7",
+		"/dev/mapper/ectobase-none": "",
+		"/dev/disk/by-id/ectobase":  "",
+		"/dev/null":                 "", // a character device
+		file:                        "",
+		file + "-gone":              "",
 	} {
-		if got := isBlockDevice(path); got != want {
-			t.Errorf("isBlockDevice(%s) = %v, want %v", path, got, want)
+		if got, ok := blockDevice(path); got != want || ok != (want != "") {
+			t.Errorf("blockDevice(%s) = %q, %v, want %q", path, got, ok, want)
 		}
 	}
 }

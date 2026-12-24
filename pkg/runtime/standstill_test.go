@@ -103,7 +103,7 @@ type standingVMM struct {
 	deaf                       bool   // the guest ignores the power button
 	onPaused                   func() // called, without mu, before vm.pause's success is answered
 	pauses, resumes, shutdowns int
-	calledInOrder              []string // of button, resume and shutdown
+	calledInOrder              []string // of button, resume, shutdown and boot
 }
 
 func (v *standingVMM) event(names ...string) {
@@ -178,6 +178,14 @@ func (v *standingVMM) serve(t *testing.T, dir string) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("GET /api/v1/vmm.ping", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, `{"version":"55.0.0"}`) })
+	mux.HandleFunc("PUT /api/v1/vm.boot", func(w http.ResponseWriter, _ *http.Request) {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		v.calledInOrder = append(v.calledInOrder, "boot")
+		v.state = chapi.StateRunning
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("PUT /api/v1/vm.shutdown", func(w http.ResponseWriter, r *http.Request) {
 		v.mu.Lock()
 		v.shutdowns++
@@ -247,9 +255,12 @@ const standingID = "m-1"
 
 func newStanding(t *testing.T, events ...string) *standing {
 	t.Helper()
-	b, bm, st := unstickBackoff, unstickBackoffMax, shutdownTimeout
+	b, bm, st, sb, sbm := unstickBackoff, unstickBackoffMax, shutdownTimeout, stopBackoff, stopBackoffMax
 	unstickBackoff, unstickBackoffMax, shutdownTimeout = 10*time.Millisecond, 50*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { unstickBackoff, unstickBackoffMax, shutdownTimeout = b, bm, st })
+	stopBackoff, stopBackoffMax = unstickBackoff, unstickBackoffMax
+	t.Cleanup(func() {
+		unstickBackoff, unstickBackoffMax, shutdownTimeout, stopBackoff, stopBackoffMax = b, bm, st, sb, sbm
+	})
 	store, err := vmstate.Open(chtest.ShortDir(t, "ss-"))
 	if err != nil {
 		t.Fatal(err)
@@ -676,8 +687,10 @@ func TestNoResumeAfterTheHardStop(t *testing.T) {
 		*p.units.fail = 1000
 		p.await("the standstill", stands)
 		p.power(machinev1alpha1.Power_POWER_OFF)
-		p.await("the hard stop", func(r *vmstate.Record) bool { return r.Standstill.Stopping })
-		p.power(machinev1alpha1.Power_POWER_ON)
+		p.await("the hard stop", func(r *vmstate.Record) bool { return r.HardStop })
+		if _, err := p.s.UpdatePower(t.Context(), &machinev1alpha1.UpdatePowerRequest{Ref: p.ref, Power: machinev1alpha1.Power_POWER_ON}); status.Code(err) != codes.FailedPrecondition {
+			t.Errorf("POWER_ON during the hard stop: %v, want FAILED_PRECONDITION", err)
+		}
 		p.restart()
 		p.vmm.set(func() { p.vmm.diskAnswers = true })
 		time.Sleep(500 * time.Millisecond)

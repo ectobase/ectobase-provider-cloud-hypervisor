@@ -217,10 +217,11 @@ func (s *Server) ListMachines(ctx context.Context, _ *machinev1alpha1.ListMachin
 }
 
 // UpdatePower records the desired power and moves the VM towards it:
-// vm.boot for POWER_ON; for POWER_OFF the ACPI power button, then
-// vm.shutdown after the graceful timeout, in the background; a repeated
-// POWER_OFF joins the stop in progress and keeps its deadline. The VMM
-// stays either way. A received migration target, either value, is
+// vm.boot for POWER_ON; for POWER_OFF the ACPI power button, then the hard
+// stop after the graceful timeout, in the background (poweroff.go); a repeated
+// POWER_OFF joins the stop in progress and keeps its deadline. A POWER_ON
+// takes it back until the hard stop began. The VMM stays, unless the hard stop
+// had to kill it. A received migration target, either value, is
 // PROMOTION_REQUIRED: only Promote resumes it.
 func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePowerRequest) (*machinev1alpha1.UpdatePowerResponse, error) {
 	power := req.GetPower()
@@ -253,6 +254,9 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 	}
 	if power == machinev1alpha1.Power_POWER_ON {
 		if err := s.refuseOn(rec, st); err != nil {
+			return nil, err
+		}
+		if err := refuseHardStop(rec, "a power on"); err != nil {
 			return nil, err
 		}
 	}
@@ -290,8 +294,7 @@ func (s *Server) UpdatePower(ctx context.Context, req *machinev1alpha1.UpdatePow
 					}
 				}
 			case machinev1alpha1.Power_POWER_OFF:
-				deadline := rec.StopDeadline
-				s.startBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id, deadline) })
+				s.startBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id) })
 			}
 		}
 	}

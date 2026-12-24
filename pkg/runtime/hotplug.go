@@ -233,6 +233,9 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 			if err := s.prepareVolume(rec.Ref.ID, vol); err != nil {
 				return nil, statusOr(err, "volume %s: %v", vol.GetName(), err)
 			}
+			if err := staleRequests(vol); err != nil {
+				return nil, unavailable("machine %s: volume %s is not plugged yet: %v", rec.Ref.ID, vol.GetName(), err)
+			}
 			// How it is opened is recorded first: a crash in between never
 			// leaves a disk in the VMM that durableWrites does not count.
 			d := diskConfig(vol)

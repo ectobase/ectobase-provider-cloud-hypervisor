@@ -186,9 +186,12 @@ both, the flags, the host requirements and the operator procedures.
   (related: cloud-hypervisor#9208).
 - **cloud-hypervisor leaves a guest standing still when its storage does not
   answer the switchover's pause.** The daemon repairs it once the storage
-  answers (`docs/operations.md`, *A guest that stands still*). An ordinary
-  POWER_OFF of a guest whose storage is dead can still hang in the VMM's
-  `vm.shutdown`; only DeleteMachine ends that one.
+  answers (`docs/operations.md`, *A guest that stands still*).
+- **A host whose storage does not answer may not finish a power off or a
+  delete.** A thread of the VMM that is in the kernel then outlives its
+  SIGKILL, and the machine stays `PENDING` until the storage answers or cuts
+  the host off (`docs/operations.md`, *A power off while the storage does not
+  answer*). Core goes on with a Fence.
 - **The migration group is strict.** Any difference in CPU flags, the
   cloud-hypervisor version or the firmware splits the group.
 - VF, vDPA and macvtap NICs, native volume connections (`connection`) and

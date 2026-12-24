@@ -11,8 +11,6 @@ import (
 	"path/filepath"
 	"time"
 
-	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
-
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/chapi"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
@@ -181,6 +179,9 @@ const msgVcpusUnknown = "the send ended and nothing was handed over, but the VMM
 // refuseStandstill refuses what a guest that stands still cannot take:
 // FAILED_PRECONDITION, transient, like refuseWhileMigrating.
 func refuseStandstill(rec *vmstate.Record, what string) error {
+	if err := refuseHardStop(rec, what); err != nil {
+		return err
+	}
 	if rec.Standstill == nil {
 		return nil
 	}
@@ -195,10 +196,6 @@ var (
 	// pauseTimeout bounds one vm.pause (30 s per disk). One it cuts off goes
 	// on in the VMM, and the events tell how it ended.
 	pauseTimeout = 2 * time.Minute
-	// shutdownTimeout bounds the vm.shutdown of a guest that stands still. It
-	// covers a vm.pause still running. With the storage dead the VMM never
-	// answers: it waits for the requests before it closes the disks.
-	shutdownTimeout = 45 * time.Second
 )
 
 // startUnstick starts the task that ends machine id's standstill, unless it
@@ -228,46 +225,6 @@ func (s *Server) unstick(ctx context.Context, id string) {
 		}
 		backoff = min(2*backoff, unstickBackoffMax)
 	}
-}
-
-// stopDue reports whether machine id's hard stop is due.
-func (s *Server) stopDue(id string) bool {
-	unlock := s.lock(id)
-	defer unlock()
-	rec, err := s.store.Load(id)
-	return err == nil && hardStopDue(rec)
-}
-
-// hardStopDue: rec's standstill is being stopped hard, or the graceful
-// timeout of its POWER_OFF is over.
-func hardStopDue(rec *vmstate.Record) bool {
-	return rec.Standstill != nil && rec.Standstill.Stopping || wantsOff(rec) && !time.Now().Before(rec.StopDeadline)
-}
-
-// beginHardStop records that machine id's hard stop begins, when it is due,
-// and reports whether it may. Once recorded, a later POWER_ON or a restart
-// does not take it back: the VMM may have the vm.shutdown already.
-func (s *Server) beginHardStop(id string) bool {
-	unlock := s.lock(id)
-	defer unlock()
-	rec, err := s.store.Load(id)
-	if err != nil || rec.Standstill == nil || !hardStopDue(rec) {
-		return false
-	}
-	if rec.Standstill.Stopping {
-		return true
-	}
-	rec.Standstill.Stopping = true
-	if err := s.store.Save(rec); err != nil {
-		s.log.Error("saving the stop of a machine", "id", id, "error", err)
-		return false
-	}
-	return true
-}
-
-func wantsOff(rec *vmstate.Record) bool {
-	spec, err := rec.MachineSpec()
-	return err == nil && spec.GetPower() == machinev1alpha1.Power_POWER_OFF
 }
 
 // unstickOnce is one try. done: the standstill is over, or the machine is.
@@ -302,12 +259,12 @@ func (s *Server) unstickOnce(ctx context.Context, id string) (done bool) {
 		return s.endStandstill(id)
 	}
 	due := hardStopDue(rec)
-	if due && !s.beginHardStop(id) {
+	if due && !s.beginHardStop(ctx, id) {
 		return false // a POWER_ON came first
 	}
 	if due || v == vcpusGone {
 		// Gone: a vm.shutdown began. That the VMM finished it is seen here too.
-		return s.stopStanding(ctx, id) && s.endStandstill(id)
+		return s.endVM(ctx, id) && s.endStandstill(id)
 	}
 	if unit.Frozen || !s.neverForwarded(ctx, id) {
 		s.log.Error("a machine recorded as standing still may have been handed over: it is left as it is", "id", id)
@@ -357,39 +314,6 @@ func (s *Server) resumeStanding(ctx context.Context, id string) bool {
 	return s.clearStandstill(rec, true)
 }
 
-// stopStanding stops machine id, whose guest stands still, hard:
-// vm.shutdown, and where the VMM does not finish
-// it, because the storage still answers nothing, the end of the VMM. It
-// reports whether the VM is gone.
-func (s *Server) stopStanding(ctx context.Context, id string) bool {
-	c := s.client(id)
-	gone := func() bool {
-		info, err := s.client(id).Info(ctx)
-		return errors.Is(err, chapi.ErrNotCreated) || err == nil && info.State == chapi.StateCreated
-	}
-	if gone() {
-		return true
-	}
-	c.Timeout = shutdownTimeout
-	err := c.Shutdown(ctx)
-	if err == nil {
-		return true
-	}
-	if ctx.Err() != nil {
-		return false
-	}
-	if gone() {
-		return true
-	}
-	s.log.Warn("killing the VMM of a machine to be powered off: its guest stands still, and its disks do not answer", "id", id, "error", err)
-	if err := s.cfg.Launcher.Kill(ctx, id); err != nil {
-		s.log.Error("killing the VMM", "id", id, "error", err)
-		return false
-	}
-	st, err := s.cfg.Launcher.Status(ctx, id)
-	return err == nil && st.State != launcher.Running
-}
-
 // endStandstill ends machine id's standstill in its record: its guest runs,
 // or its VM is gone. It reports whether that is saved.
 func (s *Server) endStandstill(id string) bool {
@@ -417,14 +341,15 @@ func (s *Server) clearStandstill(rec *vmstate.Record, runs bool) bool {
 	if runs {
 		rec.Migration.Message += "; the guest runs again since " + time.Now().UTC().Format(time.RFC3339)
 	} else {
+		rec.HardStop = false
 		rec.Migration.Message += "; the VM ended since"
 	}
 	if err := s.store.Save(rec); err != nil {
 		s.log.Error("saving the end of a standstill", "id", id, "error", err)
 		return false
 	}
-	if deadline := rec.StopDeadline; runs && wantsOff(rec) {
-		s.startBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id, deadline) })
+	if runs && wantsOff(rec) {
+		s.startBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id) })
 	}
 	return true
 }

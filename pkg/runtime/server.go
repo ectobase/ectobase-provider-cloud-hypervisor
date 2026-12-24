@@ -582,11 +582,7 @@ func (s *Server) adopt(ctx context.Context) error {
 		}
 		if rec.Created && rec.Mode == subject.Active && spec.GetPower() == machinev1alpha1.Power_POWER_OFF && rec.Standstill == nil {
 			// The stop goes on towards the deadline its first POWER_OFF set.
-			deadline := rec.StopDeadline
-			if deadline.IsZero() {
-				deadline = time.Now().Add(s.cfg.GracefulStopTimeout)
-			}
-			s.startBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id, deadline) })
+			s.startBackground("stop/"+id, func(ctx context.Context) { s.powerOff(ctx, id) })
 		}
 		s.resume(ctx, rec)
 		if rec.Created {
@@ -621,7 +617,10 @@ func (s *Server) adopt(ctx context.Context) error {
 			s.log.Warn("leaving a unit without a record that another state directory started", "unit", id, "stamp", u.Stamp)
 		default:
 			s.log.Warn("killing a unit without a record", "unit", id)
-			if err := s.cfg.Launcher.Kill(ctx, id); err != nil {
+			// One with a thread left in the kernel ends with that.
+			if err := s.cfg.Launcher.Kill(ctx, id); errors.Is(err, launcher.ErrLeft) {
+				s.log.Warn("killing a unit without a record", "unit", id, "error", err)
+			} else if err != nil {
 				return err
 			}
 		}

@@ -388,6 +388,10 @@ func (s *Server) boot(ctx context.Context, c *chapi.Client, rec *vmstate.Record)
 	if err := s.store.Save(rec); err != nil {
 		return unavailable("saving machine %s: %v", rec.Ref.ID, err)
 	}
+	// The last thing before the guest may read and write.
+	if err := staleRequests(spec.GetVolumes()...); err != nil {
+		return unavailable("machine %s is not booted yet: %v", rec.Ref.ID, err)
+	}
 	if err := c.Boot(ctx); err != nil {
 		return unavailable("booting machine %s: %v", rec.Ref.ID, err)
 	}
@@ -451,6 +455,12 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 		m.State, m.Power = machinev1alpha1.MachineState_MACHINE_STATE_PAUSED, machinev1alpha1.Power_POWER_ON
 		return m
 	}
+	if rec.HardStop || st.Ending {
+		// Neither running nor ended. The VMM, which answers nothing while its
+		// disks do not, is not asked.
+		m.State = machinev1alpha1.MachineState_MACHINE_STATE_PENDING
+		return m
+	}
 	info, err := s.client(rec.Ref.ID).Info(ctx)
 	if err != nil {
 		m.State = machinev1alpha1.MachineState_MACHINE_STATE_PENDING
@@ -461,6 +471,10 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 		m.State, m.Power = machinev1alpha1.MachineState_MACHINE_STATE_RUNNING, machinev1alpha1.Power_POWER_ON
 	default:
 		m.State, m.Power = machinev1alpha1.MachineState_MACHINE_STATE_STOPPED, machinev1alpha1.Power_POWER_OFF
+		if spec.GetPower() == machinev1alpha1.Power_POWER_ON && staleRequests(spec.GetVolumes()...) != nil {
+			// Its boot waits (boot), and is asked for again.
+			m.State = machinev1alpha1.MachineState_MACHINE_STATE_PENDING
+		}
 	}
 	// The devices are the record's: a hot-removed one stays in it until
 	// the guest ejected it and the detach finished.
@@ -485,35 +499,6 @@ func migrationStatus(m *vmstate.Migration) *machinev1alpha1.MigrationStatus {
 		Message:         m.Message,
 		AttemptId:       m.AttemptID,
 		TransferStarted: m.Phase == phaseSucceeded,
-	}
-}
-
-// powerOff stops machine id's guest: the ACPI power button, then, at
-// deadline, vm.shutdown. The VMM stays.
-func (s *Server) powerOff(ctx context.Context, id string, deadline time.Time) {
-	c := s.client(id)
-	running := func() bool {
-		info, err := c.Info(ctx)
-		return err == nil && info.State == chapi.StateRunning
-	}
-	if !running() {
-		return
-	}
-	if err := c.PowerButton(ctx); err != nil {
-		s.log.Warn("power button", "id", id, "error", err)
-	}
-	for time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(250 * time.Millisecond):
-		}
-		if !running() {
-			return
-		}
-	}
-	if err := c.Shutdown(ctx); err != nil && running() {
-		s.log.Error("stopping the VM", "id", id, "error", err)
 	}
 }
 

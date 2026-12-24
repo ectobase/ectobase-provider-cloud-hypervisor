@@ -19,7 +19,7 @@ Run one per host, next to core's computelet: the computelet's
 | `--scratch-reserve` | `0` (the larger of 64 MiB and 1 % of the filesystem) | bytes the `EmptyDisk`s leave free when `--scratch-dir` is on `--state-dir`'s filesystem; negative: none (see *Scratch disks*) |
 | `--firmware` | (required) | OVMF-cloud-hypervisor's `CLOUDHV.fd`; resolved through symlinks at startup, and each VM's `firmware.fd` links to the result |
 | `--cloud-hypervisor` | `cloud-hypervisor` on `PATH` | the v55 binary; resolved through symlinks at startup, and the VM units run the result |
-| `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM (`vm.shutdown`) after this. Keep it well below core's offline-migration stop timeout (`--offline-stop-timeout` of the controller manager, 2 min by default): past that, core fences the source anyway, while its guest may still be shutting down |
+| `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM hard after this (`vm.shutdown`, then a kill). Keep it well below core's offline-migration stop timeout (`--offline-stop-timeout` of the controller manager, 2 min by default): past that, core fences the source anyway, while its guest may still be shutting down |
 | `--memory-overhead` | `67108864` (64 MiB) | bytes added to a machine's memory for its unit's `MemoryMax` |
 | `--vm-writable-paths` | (none) | comma-separated paths the VMMs may write besides the state and scratch directories: where file-backed `block_path` volumes live (see *Unit sandboxing*) |
 | `--no-sandbox` | false | run the VM and relay units without systemd's sandboxing |
@@ -321,7 +321,8 @@ There is no metadata service.
   off. Guests should log to `ttyS0`. One `Exec` session per machine at a
   time; a second gets `FAILED_PRECONDITION`.
 - POWER_OFF presses the ACPI power button. A guest without a handler for it
-  is stopped after `--graceful-stop-timeout`. A guest that powers itself
+  is stopped after `--graceful-stop-timeout`, hard if need be (*A power off
+  while the storage does not answer*). A guest that powers itself
   off leaves its VMM running and the machine `STOPPED`.
 - Guest memory is shared (vhost-user devices need it), and it is charged to
   the VM's unit as shmem.
@@ -567,6 +568,44 @@ the same host), with a backoff for a VM that keeps crashing; `Wait`
 fences and holds; `Manual` waits for the operator. The computelet then
 deletes the old epoch's machine. See core's terminated-recovery spec
 (§1).
+
+### A power off while the storage does not answer
+
+After `--graceful-stop-timeout` a power off is a **hard stop**, for a guest
+that runs and for one that stands still (below): `vm.shutdown`, and after
+45 s without an answer a kill of the VMM's unit. cloud-hypervisor waits in
+`vm.shutdown` for the requests its disks have outstanding, so on dead
+storage it is always the kill.
+
+- The hard stop is recorded before it begins, and nothing takes it back: a
+  POWER_ON answers `FAILED_PRECONDITION` until it is over, also after a
+  restart of the daemon. What the guest had only in its page cache is lost,
+  as at a power cut.
+- It waits for the end of a live migration that runs: until then nobody
+  knows whose the guest is.
+- cloud-hypervisor answers nothing while a `vm.pause` runs, which takes up to
+  30 s per disk. One under way (only in a guest that stands still) delays
+  the hard stop by that much.
+- **A killed VMM has not always ended.** A discard is an `ioctl`, and a
+  thread in it does not end before the storage answers, whatever the signal.
+  Until no thread of the VMM's unit is left the machine is `PENDING`, and
+  DeleteMachine answers `UNAVAILABLE` ("the unit has threads left in the
+  kernel"). systemd gives such a process up after a while and calls the unit
+  `failed`; the daemon goes by the unit's `TasksCurrent`. It ends once the
+  storage answers, with an error too: a Ceph client that was blocklisted and
+  reaches Ceph.
+- **A request can outlive even that.** Reads and writes go through io_uring,
+  and the kernel keeps those it has when the VMM is gone. The machine is
+  `TERMINATED` then, or deleted, and its volume is not free yet: that is the
+  volume plugin's to say, and the kernel refuses to unmap a krbd device with
+  such a request (`Device or resource busy`). The daemon boots no VM on, and
+  hot-plugs no disk of, a block device that has requests outstanding:
+  CreateMachine, POWER_ON and AttachVolume answer `UNAVAILABLE` and name the
+  disk, and the machine is `PENDING`. `/sys/class/block/<dev>/inflight` shows
+  them.
+
+What to do: bring the storage back. If the host has lost it for good, the
+machine moves on by a Fence, not by this host.
 
 ## Live migration
 
@@ -834,13 +873,10 @@ The daemon reports this as it is and repairs it:
   `FAILED_PRECONDITION`, and are to be repeated.
 - **POWER_OFF** ends it. If the storage comes back within
   `--graceful-stop-timeout`, the guest goes on, gets the power button and
-  shuts down cleanly. After it comes the hard stop: `vm.shutdown`, and after
-  45 s without an answer (cloud-hypervisor waits for the disks there too) a
-  kill of the VMM's unit, which leaves the machine `TERMINATED`. A
-  `vm.pause` under way may delay the hard stop by up to 30 s per disk. Once
-  it began, the guest is never resumed, also not by a POWER_ON: what it had
-  only in its page cache is lost, as at a power cut. **DeleteMachine** kills
-  the VMM at once.
+  shuts down cleanly. After it comes the hard stop (*A power off while the
+  storage does not answer*), which a `vm.pause` under way may delay by up to
+  30 s per disk. The guest is not resumed any more then. **DeleteMachine**
+  kills the VMM at once.
 - A restart of the daemon changes nothing of this: the record names the
   standstill before the first `vm.pause`, and `events.json` says how far it
   got. The daemon pauses a VM only while the record, the relay's markers,

@@ -168,3 +168,38 @@ func TestBadIDsNameNoDirectory(t *testing.T) {
 		t.Fatalf("the state directory after the Removes: %v", err)
 	}
 }
+
+// TestRemoveIsDurable: Remove fsyncs the directory the machine's was in, or a
+// power loss could bring its record back; one that cannot is an error, also
+// when a repeated Remove finds nothing left to delete.
+func TestRemoveIsDurable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.mkdir("m-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Writable, but not to be opened, so not to be fsynced either.
+	vm := filepath.Join(s.Root(), "vm")
+	if err := os.Chmod(vm, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if err := s.Remove("m-1"); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("Remove %d without the fsync: %v, want its error", i, err)
+		}
+	}
+	if err := os.Chmod(vm, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(s.Dir("m-1")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the machine's directory: %v, want none", err)
+	}
+	if err := s.Remove("m-1"); err != nil {
+		t.Error(err)
+	}
+}

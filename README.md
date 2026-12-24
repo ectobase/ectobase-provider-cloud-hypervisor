@@ -73,8 +73,8 @@ Operating it: [docs/operations.md](docs/operations.md).
   target uses its own tap, whatever it is called.
 - **The epochs.** The node-tier tracker of core's `eri/subject` is kept in
   `<state-dir>/node.json`, tombstones included. DeleteMachine removes the
-  machine's directory but not its subject, so a deleted holder is never
-  re-created.
+  machine's directory but not its subject, so a deleted id is never created
+  again, also one the host never had.
 
 User data, devices, detach, restarts and live migration are described in
 [docs/operations.md](docs/operations.md).

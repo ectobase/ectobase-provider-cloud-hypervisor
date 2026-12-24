@@ -7,7 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"os"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -60,6 +60,9 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 		return nil, eristatus.Conflict("machine %s already exists for machine_id %s", ref.GetId(), rec.Ref.MachineID)
 	}
 	if rec == nil {
+		if s.deletedElsewhere(ref) {
+			return nil, eristatus.Conflict("machine %s was deleted and can't be created again", ref.GetId())
+		}
 		// Only a new machine's devices are checked; a repeated Create's are
 		// ignored (validateIdentity).
 		if err := validateDevices(spec); err != nil {
@@ -112,25 +115,18 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 	return &machinev1alpha1.CreateMachineResponse{Machine: s.observe(ctx, rec)}, nil
 }
 
-// DeleteMachine releases the holder, then kills the machine's VM and its
-// relay unit and removes its directory, also when its record does not
-// load; the subject's tombstones stay. The release comes
-// first, so a Delete that fails midway leaves nothing that acts under the
-// holder, and a repeated Delete finishes. Like every cleanup verb it
-// succeeds for unknown machines.
+// DeleteMachine ends a machine for good: it tombstones the holder, then kills
+// the machine's VM and its relay unit and removes its directory, also when its
+// record does not load. The tombstone comes first, so a Delete that fails
+// midway leaves nothing that acts under the holder, and a repeated Delete
+// finishes. It stays, and bars the id, whatever machine_id a Create names
+// (deletedElsewhere), also of a machine this host never had: a Create still
+// under way finds it once it has the machine's lock. Like every cleanup verb
+// it succeeds for unknown machines.
 func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteMachineRequest) (*machinev1alpha1.DeleteMachineResponse, error) {
 	ref := req.GetRef()
-	release := func(subj string) error {
-		if subj == "" {
-			return nil
-		}
-		return s.withSubject(subj, func(t *subject.Tracker) error { t.Release(subj, ref.GetId()); return nil })
-	}
 	if !vmstate.ValidID(ref.GetId()) {
-		// No record can have that id.
-		if err := release(ref.GetMachineId()); err != nil {
-			return nil, err
-		}
+		// No machine can have that id: CreateMachine refuses it.
 		return &machinev1alpha1.DeleteMachineResponse{}, nil
 	}
 	unlock := s.lock(ref.GetId())
@@ -138,15 +134,16 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 	rec, err := s.store.Load(ref.GetId())
 	if err != nil && !errors.Is(err, vmstate.ErrNoRecord) {
 		// A record that does not load is deleted all the same: its units
-		// and directory go, and the holder named by ref is released.
+		// and directory go, and the holder named by ref is tombstoned.
 		s.log.Error("deleting a machine whose record does not load", "id", ref.GetId(), "error", err)
 		rec = nil
 	}
+	// Without a machine_id it is the subject "", which no Create can name.
 	subj := ref.GetMachineId()
 	if rec != nil {
 		subj = rec.Ref.MachineID
 	}
-	if err := release(subj); err != nil {
+	if err := s.withSubject(subj, func(t *subject.Tracker) error { t.Tombstone(subj, ref.GetId()); return nil }); err != nil {
 		return nil, err
 	}
 	s.stopAllBackground(ref.GetId())
@@ -167,7 +164,7 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 	}
 	// Its scratch first: a Delete that fails midway is repeated while the
 	// directory, which lists the machine, is there.
-	if err := os.RemoveAll(s.scratchDir(ref.GetId())); err != nil {
+	if err := vmstate.RemoveAll(s.scratchDir(ref.GetId())); err != nil {
 		return nil, unavailable("removing machine %s's scratch: %v", ref.GetId(), err)
 	}
 	if err := s.store.Remove(ref.GetId()); err != nil {
@@ -177,6 +174,16 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 	// record.
 	s.forgetAttempts(ref.GetId())
 	return &machinev1alpha1.DeleteMachineResponse{}, nil
+}
+
+// deletedElsewhere reports whether a DeleteMachine of ref's id left its
+// tombstone under another machine_id than ref's, whose own Acquire judges.
+// The id's lock is held.
+func (s *Server) deletedElsewhere(ref *machinev1alpha1.MachineRef) bool {
+	return slices.ContainsFunc(s.tracker.SubjectIDs(), func(subj string) bool {
+		st, _ := s.tracker.Snapshot(subj)
+		return subj != ref.GetMachineId() && slices.Contains(st.ReleasedIDs, ref.GetId())
+	})
 }
 
 // GetMachine is a machine as observed.

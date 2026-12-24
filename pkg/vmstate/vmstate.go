@@ -307,12 +307,21 @@ func (s *Store) mkdir(id string) error {
 	return syncDir(filepath.Join(s.root, "vm"))
 }
 
-// Remove deletes machine id's directory and everything in it.
+// Remove deletes machine id's directory and everything in it, durably.
 func (s *Store) Remove(id string) error {
 	if err := checkID(id); err != nil {
 		return err
 	}
-	return os.RemoveAll(s.Dir(id))
+	return RemoveAll(s.Dir(id))
+}
+
+// RemoveAll deletes the directory dir and everything in it, and fsyncs its
+// parent: a power loss does not bring it back.
+func RemoveAll(dir string) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(dir))
 }
 
 // IDs lists the machines with a directory, sorted.

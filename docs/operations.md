@@ -19,7 +19,7 @@ Run one per host, next to core's computelet: the computelet's
 | `--scratch-reserve` | `0` (the larger of 64 MiB and 1 % of the filesystem) | bytes the `EmptyDisk`s leave free when `--scratch-dir` is on `--state-dir`'s filesystem; negative: none (see *Scratch disks*) |
 | `--firmware` | (required) | OVMF-cloud-hypervisor's `CLOUDHV.fd`; resolved through symlinks at startup, and each VM's `firmware.fd` links to the result |
 | `--cloud-hypervisor` | `cloud-hypervisor` on `PATH` | the v55 binary; resolved through symlinks at startup, and the VM units run the result |
-| `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM hard after this (`vm.shutdown`, then a kill). Keep it well below core's offline-migration stop timeout (`--offline-stop-timeout` of the controller manager, 2 min by default): past that, core fences the source anyway, while its guest may still be shutting down |
+| `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM hard after this (`vm.shutdown`, then a kill). |
 | `--memory-overhead` | `67108864` (64 MiB) | bytes added to a machine's memory for its unit's `MemoryMax` |
 | `--vm-writable-paths` | (none) | comma-separated paths the VMMs may write besides the state and scratch directories: where file-backed `block_path` volumes live (see *Unit sandboxing*) |
 | `--no-sandbox` | false | run the VM and relay units without systemd's sandboxing |

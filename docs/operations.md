@@ -655,6 +655,11 @@ that record and the VMM's `events.json`, also after a restart:
 - anything else, such as a file that is missing or ends in half a record: the
   VMM is killed and the machine is `TERMINATED`.
 
+Keep space free where `--state-dir` is. cloud-hypervisor ignores a failed write
+of an event: on a full disk the whole `booted` can be missing while later events
+are written. If the `vm.boot` outlived its call or the daemon, that reads as
+"never ran", and a guest that ran and powered itself off is booted again.
+
 ## Live migration
 
 **Live migration is experimental and off by default**

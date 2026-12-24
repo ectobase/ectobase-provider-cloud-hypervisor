@@ -28,6 +28,8 @@ import (
 //   - all of the events, and no "booted": the guest never executed an
 //     instruction, as cloud-hypervisor starts the vCPUs last, and says "booted"
 //     when they run. What is left of that VM is cleared, and it is booted again.
+//     (It ignores a failed write of an event: on a full disk a "booted" can be
+//     missing here though the guest ran.)
 //   - anything else proves nothing: the VMM is killed, and the machine is
 //     TERMINATED.
 

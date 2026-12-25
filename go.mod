@@ -5,8 +5,8 @@ go 1.27.4
 require (
 	github.com/ceph/go-ceph v0.42.1
 	github.com/coreos/go-systemd/v22 v22.7.0
-	github.com/ectobase/ectobase-provider-ceph v0.0.0-20261224220241-b50ba6a8f78f
-	github.com/ectobase/ectobase/eri v0.0.0-20261224213739-5e5e5d79c741
+	github.com/ectobase/ectobase-provider-ceph v0.0.0-20261225115120-059a7d4e1e90
+	github.com/ectobase/ectobase/eri v0.0.0-20261225114544-71c2dad6c3d1
 	github.com/godbus/dbus/v5 v5.2.4
 	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.85.1

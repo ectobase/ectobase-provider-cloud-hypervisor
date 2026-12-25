@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -51,6 +52,34 @@ func TestGetInfo(t *testing.T) {
 	other := newHost(t, certtest.NewCA(t))
 	if live.srv.Capabilities()[CapabilityMigrationGroup] != other.srv.Capabilities()[CapabilityMigrationGroup] {
 		t.Fatal("two providers of one host report different migration groups")
+	}
+}
+
+// A probe says which bundle of CAs the host's next migration uses, without a restart, and 0
+// while it could use none.
+func TestProbeNamesTheBundleOfCAs(t *testing.T) {
+	number := filepath.Join(t.TempDir(), "number")
+	h := newHostWith(t, certtest.NewCA(t), func(c *Config) { c.Migration.Files.Number = number })
+	probe := func(want int64) {
+		t.Helper()
+		p, err := identityv1alpha1.NewIdentityClient(h.conn).Probe(t.Context(), &identityv1alpha1.ProbeRequest{})
+		if err != nil || !p.GetReady() || p.GetTrustNumber() != want {
+			t.Fatalf("Probe = %v, %v; want ready, with the number %d", p, err, want)
+		}
+	}
+	probe(0)
+	for _, n := range []int64{1766689000, 1766689001} {
+		if err := os.WriteFile(number, []byte(strconv.FormatInt(n, 10)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		probe(n)
+	}
+	if err := os.WriteFile(h.cfg.Migration.Files.CA, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probe(0)
+	if p, err := identityv1alpha1.NewIdentityClient(newHost(t, nil).conn).Probe(t.Context(), &identityv1alpha1.ProbeRequest{}); err != nil || p.GetTrustNumber() != 0 {
+		t.Fatalf("a host without live migration: %v, %v", p, err)
 	}
 }
 

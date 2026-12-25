@@ -53,9 +53,11 @@ type identity struct {
 	// and never stored (identity.proto, GetInfoResponse.instance_id).
 	instanceID string
 
-	// mu guards running, the launcher check in flight.
+	// mu guards running, the launcher check in flight, and noTrust, why the host's TLS
+	// files were of no use when a probe last read them ("" if they were).
 	mu      sync.Mutex
 	running *check
+	noTrust string
 }
 
 // ProbeReadyDeadline is how long Probe waits for the systemd manager before
@@ -118,11 +120,34 @@ func (i *identity) Probe(ctx context.Context, _ *identityv1alpha1.ProbeRequest) 
 	defer timer.Stop()
 	select {
 	case <-c.done:
-		return &identityv1alpha1.ProbeResponse{Ready: c.ok, InstanceId: i.instanceID}, nil
+		return &identityv1alpha1.ProbeResponse{Ready: c.ok, InstanceId: i.instanceID, TrustNumber: i.trustNumber()}, nil
 	case <-timer.C:
 	case <-ctx.Done():
 	}
 	return &identityv1alpha1.ProbeResponse{Ready: false, InstanceId: i.instanceID}, nil
+}
+
+// trustNumber is the number of the bundle of CAs that a migration which starts now uses:
+// 0 with live migration disabled, and while the host's TLS files are of no use.
+func (i *identity) trustNumber() int64 {
+	if i.s.cfg.Migration == nil {
+		return 0
+	}
+	_, number, err := i.s.cfg.Migration.Files.Load()
+	var why string
+	if err != nil {
+		why = err.Error()
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if why != i.noTrust { // once for each reason: a probe comes every few seconds
+		if i.noTrust = why; why != "" {
+			i.s.log.Error("this host cannot migrate live, and reports that it has no CAs", "error", err)
+		} else {
+			i.s.log.Info("this host has what it needs to migrate live", "CAs", number)
+		}
+	}
+	return number
 }
 
 // check is one launcher check: ok is set before done is closed.

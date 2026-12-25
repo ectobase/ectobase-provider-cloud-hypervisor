@@ -575,15 +575,13 @@ never starts its VM again, not at startup and not on request:
 A source that migrated away is `TERMINATED` as well, and `POWER_ON` is
 `FAILED_PRECONDITION` for it too.
 
-**Core.** Core recovers a `TERMINATED` machine per its recovery policy.
+**Core.** Core recovers a `TERMINATED` machine by itself.
 The computelet reports a machine that stays `TERMINATED` past its grace
 (`--terminated-grace`, default 30 s), outside a migration, as a recovery
-request. The host is alive, so nothing is cut off. Under `FenceAndRecover`
-core releases the epoch: the computelet deletes its machine and lets go of
-what it had, and the Machine goes on at the next epoch with a new VM (maybe
-on the same host), with a backoff for a VM that keeps crashing. Under `Wait`
-and `Manual` core does nothing until an operator orders the recovery, and
-the disks stay where they are.
+request. The host is alive, so nothing is cut off. Core releases the epoch:
+the computelet deletes its machine and lets go of what it had, and the
+Machine goes on at the next epoch with a new VM (maybe on the same host),
+with a backoff for a VM that keeps crashing.
 
 ### A power off while the storage does not answer
 

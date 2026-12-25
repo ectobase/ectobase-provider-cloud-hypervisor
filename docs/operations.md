@@ -275,6 +275,21 @@ would kill every VM on the host:
   get past the refusal, as it holds the epochs (tombstones included) that
   keep stale callers stale.
 
+### What stays, and who removes it
+
+This is the machine runtime's part of core's guide *Who cleans up what*
+(`docs/cleanup.md`). What is below in bold has no end of its own.
+
+| State | Removed when, and by whom | If it stays |
+|---|---|---|
+| VM unit, relay unit, the directory `vm/<id>` and the scratch disks of a machine | by the daemon, at `DeleteMachine`. A delete that was cut off is finished when core repeats it, or when the daemon starts | a machine that the cell does not know is named in the Host's `foreignMachines`, and an operator ends it: core's guide *Operating a cell* |
+| Unit with this daemon's stamp and without a record | by the daemon, at its start | – |
+| Unit without a stamp, or with another directory's | **stays until an operator stops it.** The daemon only logs it | stop it when nothing needs it |
+| **Epochs of a machine in `node.json`**, with the ids of all that were deleted | never, also not after a reboot. The file grows with every machine that the host ever had, and is written anew at each change | nothing to do. Never delete the file while a unit runs |
+| **Entry in `promotions.json`** for a machine that migrated live to this host | when the same Machine migrates to this host again. Else never | as above: one short entry for each such Machine |
+| Earlier versions in `/opt/ectobase` | by the chart's init container, once no VM uses them | *Deployment* |
+| Temporary files `.tmp-*` in the state directory, after a power cut while one was written | **stay until an operator deletes them.** Those in a machine's directory go with it | safe to delete while the daemon is stopped |
+
 ## User data: the config disk
 
 Every machine gets `config.img`, a deterministic 2 MiB vfat image, attached

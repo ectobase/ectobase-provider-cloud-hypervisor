@@ -1,9 +1,10 @@
 ---
 # Source: ectobase-provider-cloud-hypervisor/templates/machineruntime.yaml
+# The MachineRuntime of host host-1.
 apiVersion: apps/v1
-kind: DaemonSet
+kind: Deployment
 metadata:
-  name: ectobase-provider-cloud-hypervisor-machineruntime
+  name: ectobase-provider-cloud-hypervisor-machineruntime-host-1
   namespace: ectobase-system
   labels:
     app.kubernetes.io/instance: ectobase-provider-cloud-hypervisor
@@ -11,16 +12,17 @@ metadata:
     app.kubernetes.io/name: ectobase-provider-cloud-hypervisor
     app.kubernetes.io/version: "e2e"
     app.kubernetes.io/managed-by: Helm
+    ectobase.dev/machineruntime-host: host-1
 spec:
+  replicas: 1
+  # One daemon at a time on the host's socket and state directory.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/instance: ectobase-provider-cloud-hypervisor
       app.kubernetes.io/component: machineruntime
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 0
-      maxUnavailable: 1
+      ectobase.dev/machineruntime-host: host-1
   template:
     metadata:
       labels:
@@ -29,6 +31,7 @@ spec:
         app.kubernetes.io/name: ectobase-provider-cloud-hypervisor
         app.kubernetes.io/version: "e2e"
         app.kubernetes.io/managed-by: Helm
+        ectobase.dev/machineruntime-host: host-1
     spec:
       # The VMs run as transient units on the host's systemd, in the host's
       # namespaces. The pod shares the host's network (the migration port);
@@ -45,13 +48,12 @@ spec:
           type: RuntimeDefault
       nodeSelector:
         ectobase.dev/host: "true"
+        kubernetes.io/hostname: e2e-a-worker
       initContainers:
         # Copies the host bundle (cloud-hypervisor, the firmware, the relay)
         # to /opt/ectobase on the host, creates the state directory, and
-        # installs this node's migration TLS files on the host: the units
-        # read them at the same paths. It removes the earlier bundles that
-        # no transient unit (the host's /run/systemd/transient) and no VM
-        # directory names.
+        # removes the earlier bundles that no transient unit (the host's
+        # /run/systemd/transient) and no VM directory names.
         - name: install-host
           image: ghcr.io/ectobase/ectobase-ch-machineruntime:e2e
           imagePullPolicy: IfNotPresent
@@ -59,14 +61,6 @@ spec:
             - ectobase-ch-install-host
             - --state-dir=/var/lib/ectobase-ch
             - --units-dir=/run/systemd/transient
-            - --tls-from=/run/secrets/ectobase-migration
-            - --tls-to=/etc/ectobase/migration
-            - --node=$(NODE_NAME)
-          env:
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
           resources:
             limits:
               memory: 512Mi
@@ -89,11 +83,6 @@ spec:
             - name: transient-units
               mountPath: /run/systemd/transient
               readOnly: true
-            - name: migration-tls
-              mountPath: /etc/ectobase/migration
-            - name: migration-secret
-              mountPath: /run/secrets/ectobase-migration
-              readOnly: true
       containers:
         - name: machineruntime
           image: ghcr.io/ectobase/ectobase-ch-machineruntime:e2e
@@ -106,9 +95,10 @@ spec:
             - "--log-level=info"
             - "--memory-overhead=67108864"
             - "--migration-advertise=$(HOST_IP):7461"
-            - "--migration-ca=/etc/ectobase/migration/ca.pem"
-            - "--migration-cert=/etc/ectobase/migration/host.pem"
-            - "--migration-key=/etc/ectobase/migration/host-key.pem"
+            - "--migration-ca=/etc/ectobase/central-trust/cell-ca.crt"
+            - "--migration-ca-number=/etc/ectobase/central-trust/number"
+            - "--migration-cert=/etc/ectobase/migration/tls.crt"
+            - "--migration-key=/etc/ectobase/migration/tls.key"
             - "--migration-listen=:7461"
             - "--migration-token-ttl=10m"
             - "--no-sandbox=false"
@@ -164,6 +154,9 @@ spec:
             - name: migration-tls
               mountPath: /etc/ectobase/migration
               readOnly: true
+            - name: central-trust
+              mountPath: /etc/ectobase/central-trust
+              readOnly: true
             - name: run
               mountPath: /run/ectobase
             - name: systemd-bus
@@ -186,14 +179,226 @@ spec:
           hostPath:
             path: /run/systemd/transient
             type: DirectoryOrCreate
+        # Both are optional: without them the daemon still serves the VMs
+        # that the host has, and the host says that it has no CAs yet.
         - name: migration-tls
-          hostPath:
-            path: /etc/ectobase/migration
-            type: DirectoryOrCreate
-        - name: migration-secret
           secret:
-            secretName: ectobase-migration-tls
+            secretName: ectobase-migration-host-1
             defaultMode: 0400
+            optional: true
+        - name: central-trust
+          configMap:
+            name: ectobase-central-trust
+            optional: true
+        - name: run
+          hostPath:
+            path: /run/ectobase
+            type: DirectoryOrCreate
+        - name: systemd-bus
+          hostPath:
+            path: /run/systemd/private
+            type: Socket
+        - name: kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        - name: tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice
+
+---
+# Source: ectobase-provider-cloud-hypervisor/templates/machineruntime.yaml
+# The MachineRuntime of host host-2.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ectobase-provider-cloud-hypervisor-machineruntime-host-2
+  namespace: ectobase-system
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-cloud-hypervisor
+    app.kubernetes.io/component: machineruntime
+    app.kubernetes.io/name: ectobase-provider-cloud-hypervisor
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+    ectobase.dev/machineruntime-host: host-2
+spec:
+  replicas: 1
+  # One daemon at a time on the host's socket and state directory.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: ectobase-provider-cloud-hypervisor
+      app.kubernetes.io/component: machineruntime
+      ectobase.dev/machineruntime-host: host-2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: ectobase-provider-cloud-hypervisor
+        app.kubernetes.io/component: machineruntime
+        app.kubernetes.io/name: ectobase-provider-cloud-hypervisor
+        app.kubernetes.io/version: "e2e"
+        app.kubernetes.io/managed-by: Helm
+        ectobase.dev/machineruntime-host: host-2
+    spec:
+      # The VMs run as transient units on the host's systemd, in the host's
+      # namespaces. The pod shares the host's network (the migration port);
+      # not its PIDs: the daemon reaches systemd over a socket and reads no
+      # host process.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # A stop of the pod touches no VM (they are the host's units).
+      terminationGracePeriodSeconds: 30
+      # RuntimeDefault applies to the unprivileged init container only: a
+      # privileged container (machineruntime) always runs without seccomp.
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      nodeSelector:
+        ectobase.dev/host: "true"
+        kubernetes.io/hostname: e2e-a-worker2
+      initContainers:
+        # Copies the host bundle (cloud-hypervisor, the firmware, the relay)
+        # to /opt/ectobase on the host, creates the state directory, and
+        # removes the earlier bundles that no transient unit (the host's
+        # /run/systemd/transient) and no VM directory names.
+        - name: install-host
+          image: ghcr.io/ectobase/ectobase-ch-machineruntime:e2e
+          imagePullPolicy: IfNotPresent
+          command:
+            - ectobase-ch-install-host
+            - --state-dir=/var/lib/ectobase-ch
+            - --units-dir=/run/systemd/transient
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          # Root (the host paths are root's), without capabilities: it copies
+          # files into directories root owns.
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: host-bundle
+              mountPath: /opt/ectobase
+            - name: state
+              mountPath: /var/lib/ectobase-ch
+            - name: transient-units
+              mountPath: /run/systemd/transient
+              readOnly: true
+      containers:
+        - name: machineruntime
+          image: ghcr.io/ectobase/ectobase-ch-machineruntime:e2e
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--disable-live-migration=false"
+            - "--endpoint=unix:///run/ectobase/eri/machine.sock"
+            - "--graceful-stop-timeout=1m"
+            - "--live-migration-min-uptime=10s"
+            - "--log-level=info"
+            - "--memory-overhead=67108864"
+            - "--migration-advertise=$(HOST_IP):7461"
+            - "--migration-ca=/etc/ectobase/central-trust/cell-ca.crt"
+            - "--migration-ca-number=/etc/ectobase/central-trust/number"
+            - "--migration-cert=/etc/ectobase/migration/tls.crt"
+            - "--migration-key=/etc/ectobase/migration/tls.key"
+            - "--migration-listen=:7461"
+            - "--migration-token-ttl=10m"
+            - "--no-sandbox=false"
+            - "--scratch-reserve=0"
+            - "--slice=ectobase-vms.slice"
+            - "--state-dir=/var/lib/ectobase-ch"
+            - "--systemd-private=true"
+            - "--unit-prefix=ectobase-vm-"
+          env:
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+          ports:
+            - name: migration
+              containerPort: 7461
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          # On the ERI socket: startup and liveness call GetInfo, that the
+          # daemon answers (it may adopt many VMs first) without asking its
+          # systemd manager; readiness calls Identity.Probe, which reports
+          # not ready when the manager has not answered within 2 s.
+          startupProbe:
+            exec:
+              command: [ectobase-ch-machineruntime, probe, "--endpoint=unix:///run/ectobase/eri/machine.sock", --timeout=4s]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            exec:
+              command: [ectobase-ch-machineruntime, probe, "--endpoint=unix:///run/ectobase/eri/machine.sock", --timeout=4s]
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: [ectobase-ch-machineruntime, probe, "--endpoint=unix:///run/ectobase/eri/machine.sock", --ready, --timeout=4s]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # Privileged: no seccomp (see the pod's securityContext).
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: host-bundle
+              mountPath: /opt/ectobase
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/ectobase-ch
+            - name: migration-tls
+              mountPath: /etc/ectobase/migration
+              readOnly: true
+            - name: central-trust
+              mountPath: /etc/ectobase/central-trust
+              readOnly: true
+            - name: run
+              mountPath: /run/ectobase
+            - name: systemd-bus
+              mountPath: /run/systemd/private
+            - name: kvm
+              mountPath: /dev/kvm
+            - name: tun
+              mountPath: /dev/net/tun
+      volumes:
+        - name: host-bundle
+          hostPath:
+            path: /opt/ectobase
+            type: DirectoryOrCreate
+        - name: state
+          hostPath:
+            path: /var/lib/ectobase-ch
+            type: DirectoryOrCreate
+        # systemd creates it with its first transient unit.
+        - name: transient-units
+          hostPath:
+            path: /run/systemd/transient
+            type: DirectoryOrCreate
+        # Both are optional: without them the daemon still serves the VMs
+        # that the host has, and the host says that it has no CAs yet.
+        - name: migration-tls
+          secret:
+            secretName: ectobase-migration-host-2
+            defaultMode: 0400
+            optional: true
+        - name: central-trust
+          configMap:
+            name: ectobase-central-trust
+            optional: true
         - name: run
           hostPath:
             path: /run/ectobase

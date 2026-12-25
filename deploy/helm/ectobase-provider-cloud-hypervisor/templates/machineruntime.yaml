@@ -4,9 +4,13 @@
 {{- $v := .Values.machineruntime }}
 {{- $flags := deepCopy $v.flags }}
 {{- $live := not (get $flags "disable-live-migration") }}
+{{- /* The host's certificate, and the CAs of all cells with their number. */}}
 {{- $tlsDir := "/etc/ectobase/migration" }}
+{{- $caDir := "/etc/ectobase/central-trust" }}
+{{- if not $v.hosts }}
+{{- fail "machineruntime.hosts is required: the cell's hosts, as in core's cell.hosts" }}
+{{- end }}
 {{- if $live }}
-{{- $_ := required "machineruntime.migrationTLSSecret is required with flags.disable-live-migration false" $v.migrationTLSSecret }}
 {{- if eq (toString (get $flags "migration-listen")) "" }}
 {{- /* Every address of either family: the node may be IPv6. */}}
 {{- $_ := set $flags "migration-listen" (printf ":%d" (int $v.migrationPort)) }}
@@ -14,9 +18,10 @@
 {{- if eq (toString (get $flags "migration-advertise")) "" }}
 {{- $_ := set $flags "migration-advertise" (printf "$(HOST_IP):%d" (int $v.migrationPort)) }}
 {{- end }}
-{{- $_ := set $flags "migration-ca" (printf "%s/ca.pem" $tlsDir) }}
-{{- $_ := set $flags "migration-cert" (printf "%s/host.pem" $tlsDir) }}
-{{- $_ := set $flags "migration-key" (printf "%s/host-key.pem" $tlsDir) }}
+{{- $_ := set $flags "migration-ca" (printf "%s/cell-ca.crt" $caDir) }}
+{{- $_ := set $flags "migration-ca-number" (printf "%s/number" $caDir) }}
+{{- $_ := set $flags "migration-cert" (printf "%s/tls.crt" $tlsDir) }}
+{{- $_ := set $flags "migration-key" (printf "%s/tls.key" $tlsDir) }}
 {{- end }}
 {{- $bus := "" }}
 {{- if eq $v.systemdBus "system" }}
@@ -29,26 +34,38 @@
 {{- end }}
 {{- $state := get $flags "state-dir" }}
 {{- $scratch := get $flags "scratch-dir" }}
+{{- $seen := dict }}
+{{- range $h := $v.hosts }}
+{{- $name := required "machineruntime.hosts[].name is required" $h.name }}
+{{- $node := required "machineruntime.hosts[].node is required" $h.node }}
+{{- range list (printf "name %s" $name) (printf "node %s" $node) }}
+{{- if hasKey $seen . }}{{ fail (printf "two of machineruntime.hosts have the %s" .) }}{{ end }}
+{{- $_ := set $seen . true }}
+{{- end }}
+---
+# The MachineRuntime of host {{ $name }}.
 apiVersion: apps/v1
-kind: DaemonSet
+kind: Deployment
 metadata:
-  name: {{ .Release.Name }}-machineruntime
-  namespace: {{ .Release.Namespace }}
+  name: {{ $.Release.Name }}-machineruntime-{{ $name }}
+  namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "ectobase.labels" (list . "machineruntime") | nindent 4 }}
+    {{- include "ectobase.labels" (list $ "machineruntime") | nindent 4 }}
+    ectobase.dev/machineruntime-host: {{ $name }}
 spec:
+  replicas: 1
+  # One daemon at a time on the host's socket and state directory.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
-      {{- include "ectobase.selectorLabels" (list . "machineruntime") | nindent 6 }}
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 0
-      maxUnavailable: 1
+      {{- include "ectobase.selectorLabels" (list $ "machineruntime") | nindent 6 }}
+      ectobase.dev/machineruntime-host: {{ $name }}
   template:
     metadata:
       labels:
-        {{- include "ectobase.labels" (list . "machineruntime") | nindent 8 }}
+        {{- include "ectobase.labels" (list $ "machineruntime") | nindent 8 }}
+        ectobase.dev/machineruntime-host: {{ $name }}
     spec:
       # The VMs run as transient units on the host's systemd, in the host's
       # namespaces. The pod shares the host's network (the migration port);
@@ -63,10 +80,11 @@ spec:
       securityContext:
         seccompProfile:
           type: RuntimeDefault
-      {{- with $v.nodeSelector }}
       nodeSelector:
+        {{- with $v.nodeSelector }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
+        kubernetes.io/hostname: {{ $node }}
       {{- with $v.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
@@ -74,27 +92,15 @@ spec:
       initContainers:
         # Copies the host bundle (cloud-hypervisor, the firmware, the relay)
         # to /opt/ectobase on the host, creates the state directory, and
-        # installs this node's migration TLS files on the host: the units
-        # read them at the same paths. It removes the earlier bundles that
-        # no transient unit (the host's /run/systemd/transient) and no VM
-        # directory names.
+        # removes the earlier bundles that no transient unit (the host's
+        # /run/systemd/transient) and no VM directory names.
         - name: install-host
-          image: {{ include "ectobase.image" (list . $v.image) }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "ectobase.image" (list $ $v.image) }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
           command:
             - ectobase-ch-install-host
             - --state-dir={{ $state }}
             - --units-dir=/run/systemd/transient
-            {{- if $live }}
-            - --tls-from=/run/secrets/ectobase-migration
-            - --tls-to={{ $tlsDir }}
-            - --node=$(NODE_NAME)
-            {{- end }}
-          env:
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
           resources:
             {{- toYaml $v.resources | nindent 12 }}
           # Root (the host paths are root's), without capabilities: it copies
@@ -113,17 +119,10 @@ spec:
             - name: transient-units
               mountPath: /run/systemd/transient
               readOnly: true
-            {{- if $live }}
-            - name: migration-tls
-              mountPath: {{ $tlsDir }}
-            - name: migration-secret
-              mountPath: /run/secrets/ectobase-migration
-              readOnly: true
-            {{- end }}
       containers:
         - name: machineruntime
-          image: {{ include "ectobase.image" (list . $v.image) }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "ectobase.image" (list $ $v.image) }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
           args:
             {{- include "ectobase.flags" $flags | trim | nindent 12 }}
             {{- with $v.extraArgs }}
@@ -179,6 +178,9 @@ spec:
             - name: migration-tls
               mountPath: {{ $tlsDir }}
               readOnly: true
+            - name: central-trust
+              mountPath: {{ $caDir }}
+              readOnly: true
             {{- end }}
             - name: run
               mountPath: /run/ectobase
@@ -209,14 +211,17 @@ spec:
             type: DirectoryOrCreate
         {{- end }}
         {{- if $live }}
+        # Both are optional: without them the daemon still serves the VMs
+        # that the host has, and the host says that it has no CAs yet.
         - name: migration-tls
-          hostPath:
-            path: {{ $tlsDir }}
-            type: DirectoryOrCreate
-        - name: migration-secret
           secret:
-            secretName: {{ $v.migrationTLSSecret }}
+            secretName: ectobase-migration-{{ $name }}
             defaultMode: 0400
+            optional: true
+        - name: central-trust
+          configMap:
+            name: ectobase-central-trust
+            optional: true
         {{- end }}
         - name: run
           hostPath:
@@ -234,3 +239,4 @@ spec:
           hostPath:
             path: /dev/net/tun
             type: CharDevice
+{{- end }}

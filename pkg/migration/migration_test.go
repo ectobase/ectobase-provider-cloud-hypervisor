@@ -51,10 +51,21 @@ func TestEndpoint(t *testing.T) {
 // hostRelay is a target host's router, its relay TLS, and a client config
 // of the source host, from one CA.
 type hostRelay struct {
+	ca    *certtest.CA
 	l     *Listener
 	sconf *tls.Config
 	cconf *tls.Config
 	log   *slog.Logger
+}
+
+// load is what the relay of a migration that starts now uses of h.
+func load(t *testing.T, h certtest.Host) TLS {
+	t.Helper()
+	conf, _, err := Files{CA: h.CA, Cert: h.Cert, Key: h.Key}.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conf
 }
 
 func relay(t *testing.T) *hostRelay {
@@ -67,11 +78,11 @@ func relayLog(t *testing.T, log *slog.Logger) *hostRelay {
 	t.Helper()
 	ca := certtest.NewCA(t)
 	th, sh := ca.Host(t, "target"), ca.Host(t, "source")
-	sconf, err := ServerConfig(th.CA, th.Cert, th.Key)
+	sconf, err := load(t, th).Server()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cconf, err := ClientConfig(sh.CA, sh.Cert, sh.Key)
+	cconf, err := load(t, sh).Client()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +91,7 @@ func relayLog(t *testing.T, log *slog.Logger) *hostRelay {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.Close() })
-	return &hostRelay{l: l, sconf: sconf, cconf: cconf, log: log}
+	return &hostRelay{ca: ca, l: l, sconf: sconf, cconf: cconf, log: log}
 }
 
 // shortDir is a directory short enough for unix sockets.
@@ -352,7 +363,7 @@ func TestRelayRefuses(t *testing.T) {
 
 	// A client certificate of another CA fails the TLS handshake.
 	other := certtest.NewCA(t).Host(t, "intruder")
-	oconf, err := ClientConfig(other.CA, other.Cert, other.Key)
+	oconf, err := load(t, other).Client()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,6 +376,24 @@ func TestRelayRefuses(t *testing.T) {
 	c, err := Dial(t.Context(), h.endpoint(tg.token), "m", testAttempt, h.cconf)
 	if err != nil {
 		t.Fatalf("the token after a refused client: %v", err)
+	}
+	_ = c.Close()
+
+	// So does a certificate of the CA that is no host's for migrations. (With TLS 1.3
+	// the client learns it when it reads.)
+	own := h.ca.HostFor(t, "system:computelet:a", []string{"ectobase:computelets"}, []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	cert, err := tls.LoadX509KeyPair(own.Cert, own.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := h.cconf.Clone()
+	wrong.Certificates = []tls.Certificate{cert}
+	tg1 := h.prepare(t, "m", receiver(t), time.Now().Add(time.Minute))
+	if _, err := Dial(t.Context(), h.endpoint(tg1.token), "m", testAttempt, wrong); err == nil {
+		t.Fatal("a certificate of another group was admitted")
+	}
+	if c, err = Dial(t.Context(), h.endpoint(tg1.token), "m", testAttempt, h.cconf); err != nil {
+		t.Fatalf("the token after a client of another group: %v", err)
 	}
 	_ = c.Close()
 
@@ -467,14 +496,17 @@ func spy(t *testing.T, h certtest.Host) (addr string, seen func() (route, inside
 
 func TestDialSendsTheTokenOnlyToTheTarget(t *testing.T) {
 	h := relay(t)
+	const otherCA = "a listener of another CA"
 	for name, host := range map[string]certtest.Host{
-		"a listener of another CA":             certtest.NewCA(t).Host(t, "target"),
-		"a certificate not valid for the host": certtest.NewCA(t).HostFor(t, "target", []string{"elsewhere"}, nil),
+		otherCA:                                certtest.NewCA(t).Host(t, "target"),
+		"a certificate not valid for the host": certtest.NewCA(t).HostFor(t, "target", []string{Group}, []string{"elsewhere"}, nil),
+		"a certificate of another group": certtest.NewCA(t).HostFor(t, "target", []string{"ectobase:computelets"}, []string{"localhost"},
+			[]net.IP{net.ParseIP("127.0.0.1")}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			conf := h.cconf.Clone()
-			if name == "a certificate not valid for the host" {
-				// Trust its CA: only the name check may fail.
+			if name != otherCA {
+				// Trust its CA: only the check of the name, or of the group, may fail.
 				pool := x509.NewCertPool()
 				pem, err := os.ReadFile(host.CA)
 				if err != nil {

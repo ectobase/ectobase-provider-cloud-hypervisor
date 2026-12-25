@@ -34,7 +34,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -43,7 +42,6 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -105,52 +103,6 @@ func ParseEndpoint(endpoint string) (hostport, token string, err error) {
 		return "", "", fmt.Errorf("migration endpoint: want %s://host:port/token", Scheme)
 	}
 	return u.Host, token, nil
-}
-
-// loadPool reads a PEM CA bundle.
-func loadPool(caFile string) (*x509.CertPool, error) {
-	pem, err := os.ReadFile(caFile)
-	if err != nil {
-		return nil, err
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pem) {
-		return nil, fmt.Errorf("%s: no certificate", caFile)
-	}
-	return pool, nil
-}
-
-// ServerConfig is the listener's TLS: TLS 1.3, the host's certificate, and
-// a client certificate of the CA required.
-func ServerConfig(caFile, certFile, keyFile string) (*tls.Config, error) {
-	pool, err := loadPool(caFile)
-	if err != nil {
-		return nil, err
-	}
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
-		return nil, err
-	}
-	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
-		ClientCAs:    pool,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-	}, nil
-}
-
-// ClientConfig is the source's TLS: TLS 1.3, the host's certificate, and
-// the target's certificate verified against the CA and the endpoint's host.
-func ClientConfig(caFile, certFile, keyFile string) (*tls.Config, error) {
-	pool, err := loadPool(caFile)
-	if err != nil {
-		return nil, err
-	}
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
-		return nil, err
-	}
-	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, RootCAs: pool}, nil
 }
 
 // Route is where the router hands a registered token's connections: the
@@ -390,7 +342,7 @@ func readLine(c io.Reader) (string, error) {
 }
 
 // Dial connects to endpoint's router, is routed to the target relay of
-// its token, and, inside TLS with conf (ClientConfig), presents the token
+// its token, and, inside TLS with conf (TLS.Client), presents the token
 // for machineID and the migration attempt. The connection then carries
 // the stream. Only the token's hash goes in the clear; the token goes only
 // to a relay whose certificate the CA issued for the endpoint's host.

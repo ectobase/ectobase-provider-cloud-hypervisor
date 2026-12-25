@@ -106,9 +106,9 @@ type MigrationConfig struct {
 	// Advertise is the host:port of Listener that other hosts dial: the
 	// host of PrepareMigration's endpoints.
 	Advertise string
-	// CA, Cert and Key are this host's migration TLS files: the CA bundle,
-	// the host's certificate and its key. The relay units read them.
-	CA, Cert, Key string
+	// Files are this host's TLS files. The daemon reads them for each migration and
+	// hands their content to its relay.
+	Files migration.Files
 	// Relay is the relay command: the ectobase-ch-relay binary (an
 	// absolute path) and any arguments before its relay.json, which it
 	// runs in a unit of its own per migration (<prefix><id>:relay).
@@ -233,8 +233,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, errors.New("runtime: Config.Firmware is required")
 	case cfg.Migration != nil && (len(cfg.Migration.Relay) == 0 || !filepath.IsAbs(cfg.Migration.Relay[0])):
 		return nil, errors.New("runtime: Config.Migration.Relay needs the relay binary's absolute path")
-	case cfg.Migration != nil && (cfg.Migration.CA == "" || cfg.Migration.Cert == "" || cfg.Migration.Key == ""):
-		return nil, errors.New("runtime: Config.Migration needs CA, Cert and Key")
+	case cfg.Migration != nil && (cfg.Migration.Files.CA == "" || cfg.Migration.Files.Cert == "" || cfg.Migration.Files.Key == ""):
+		return nil, errors.New("runtime: Config.Migration.Files needs CA, Cert and Key")
 	}
 	if err := checkStateDir(cfg.StateDir); err != nil {
 		return nil, fmt.Errorf("runtime: Config.StateDir: %w", err)

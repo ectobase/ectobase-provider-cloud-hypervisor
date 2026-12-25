@@ -67,8 +67,8 @@ func run(ctx context.Context, c *config, log *slog.Logger) error {
 	cfg := c.runtime
 	cfg.Launcher, cfg.Log = l, log
 	if !c.disableLive {
-		// The listener is a router: it does no TLS. The relay units read
-		// the TLS files themselves.
+		// The listener is a router: it does no TLS. The relay units do, with
+		// what the TLS files hold when their migration starts.
 		ln, err := migration.Listen(c.listen, log)
 		if err != nil {
 			return fmt.Errorf("migration listener: %w", err)
@@ -76,7 +76,7 @@ func run(ctx context.Context, c *config, log *slog.Logger) error {
 		defer func() { _ = ln.Close() }()
 		cfg.Migration = &runtime.MigrationConfig{
 			Listener: ln, Advertise: c.advertise,
-			CA: c.ca, Cert: c.cert, Key: c.key,
+			Files: c.files,
 			Relay: c.relay, TokenTTL: c.tokenTTL, MinUptime: c.minUptime,
 		}
 		log.Info("migration router listening", "address", ln.Addr().String(), "advertise", c.advertise, "relay", c.relay[0], "min-uptime", c.minUptime)

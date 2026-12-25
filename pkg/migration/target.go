@@ -32,7 +32,7 @@ type TargetConfig struct {
 	Expires   time.Time
 	// Socket is the target VMM's receive socket (unix).
 	Socket string
-	// TLS is the host's server config (ServerConfig).
+	// TLS is the host's server config (TLS.Server).
 	TLS *tls.Config
 	// Claimed checks that the receive is bound to the source's attempt
 	// and records the claim durably; it runs before the source gets its

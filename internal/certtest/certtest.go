@@ -73,16 +73,16 @@ func NewCA(t testing.TB) *CA {
 
 var serial int64 = 1
 
-// Host issues a host certificate named name, for both TLS server and
+// Host issues a host's migration certificate named name, for both TLS server and
 // client use, valid for localhost and 127.0.0.1.
 func (ca *CA) Host(t testing.TB, name string) Host {
 	t.Helper()
-	return ca.HostFor(t, name, []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	return ca.HostFor(t, name, []string{"ectobase:migration"}, []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
 }
 
-// HostFor issues a host certificate named name valid for dnsNames and ips
-// only.
-func (ca *CA) HostFor(t testing.TB, name string, dnsNames []string, ips []net.IP) Host {
+// HostFor issues a certificate named name, of the organizations groups, valid for
+// dnsNames and ips only.
+func (ca *CA) HostFor(t testing.TB, name string, groups, dnsNames []string, ips []net.IP) Host {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -91,7 +91,7 @@ func (ca *CA) HostFor(t testing.TB, name string, dnsNames []string, ips []net.IP
 	serial++
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(serial),
-		Subject:      pkix.Name{CommonName: name},
+		Subject:      pkix.Name{CommonName: name, Organization: groups},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,

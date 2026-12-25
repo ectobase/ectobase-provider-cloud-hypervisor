@@ -148,7 +148,7 @@ func newHostWith(t *testing.T, ca *certtest.CA, mod func(*Config)) *host {
 		t.Cleanup(func() { _ = ln.Close() })
 		h.cfg.Migration = &MigrationConfig{
 			Listener: ln, Advertise: ln.Addr().String(),
-			CA: hc.CA, Cert: hc.Cert, Key: hc.Key, Relay: relayCommand(t),
+			Files: migration.Files{CA: hc.CA, Cert: hc.Cert, Key: hc.Key}, Relay: relayCommand(t),
 			MinUptime: testMinUptime,
 		}
 	}

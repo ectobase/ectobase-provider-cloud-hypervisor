@@ -19,11 +19,14 @@ import (
 
 const chart = "../../deploy/helm/ectobase-provider-cloud-hypervisor"
 
+// oneHost is the values' smallest list of hosts.
+const oneHost = "machineruntime.hosts[0].name=host-1,machineruntime.hosts[0].node=worker-1"
+
 // templateSet are the flags the chart's template sets from other values
-// (migrationPort, migrationTLSSecret, systemdBus).
+// (migrationPort, systemdBus).
 var templateSet = []string{
-	"migration-listen", "migration-advertise", "migration-ca", "migration-cert",
-	"migration-key", "systemd-private",
+	"migration-listen", "migration-advertise", "migration-ca", "migration-ca-number",
+	"migration-cert", "migration-key", "systemd-private",
 }
 
 // fakeExecutable is an executable file in a directory of the test's own.
@@ -44,9 +47,9 @@ func TestChartFlagsAreTheDefaults(t *testing.T) {
 	for _, bus := range []string{"system", "private"} {
 		t.Run(bus, func(t *testing.T) {
 			objs := charttest.Render(t, chart,
-				"--set", "machineruntime.migrationTLSSecret=migration-tls",
+				"--set", oneHost,
 				"--set", "machineruntime.systemdBus="+bus)
-			args := charttest.ContainerArgs(t, charttest.Find(t, objs, "DaemonSet", charttest.Release+"-machineruntime"), "machineruntime")
+			args := charttest.ContainerArgs(t, charttest.Find(t, objs, "Deployment", charttest.Release+"-machineruntime-host-1"), "machineruntime")
 			if len(args) == 0 {
 				t.Fatal("the chart renders no args")
 			}
@@ -122,12 +125,12 @@ func TestParseFlagsBracketsAnIPv6Advertise(t *testing.T) {
 }
 
 // podSpec renders the chart with live migration on and returns its
-// DaemonSet's pod spec.
+// host's pod spec.
 func podSpec(t *testing.T, args ...string) map[string]any {
 	t.Helper()
-	objs := charttest.Render(t, chart, append([]string{"--set", "machineruntime.migrationTLSSecret=migration-tls",
+	objs := charttest.Render(t, chart, append([]string{"--set", oneHost,
 		"--set", "machineruntime.flags.disable-live-migration=false"}, args...)...)
-	ds := charttest.Find(t, objs, "DaemonSet", charttest.Release+"-machineruntime")
+	ds := charttest.Find(t, objs, "Deployment", charttest.Release+"-machineruntime-host-1")
 	spec := ds
 	for _, k := range []string{"spec", "template", "spec"} {
 		spec, _ = spec[k].(map[string]any)
@@ -223,8 +226,8 @@ func TestChartResourcesAndSeccomp(t *testing.T) {
 
 // The router listens on every address of either family.
 func TestChartMigrationListenIsDualStack(t *testing.T) {
-	objs := charttest.Render(t, chart, "--set", "machineruntime.migrationTLSSecret=migration-tls", "--set", "machineruntime.flags.disable-live-migration=false")
-	args := charttest.ContainerArgs(t, charttest.Find(t, objs, "DaemonSet", charttest.Release+"-machineruntime"), "machineruntime")
+	objs := charttest.Render(t, chart, "--set", oneHost, "--set", "machineruntime.flags.disable-live-migration=false")
+	args := charttest.ContainerArgs(t, charttest.Find(t, objs, "Deployment", charttest.Release+"-machineruntime-host-1"), "machineruntime")
 	if !slices.Contains(args, "--migration-listen=:7461") {
 		t.Fatalf("args %v, want --migration-listen=:7461", args)
 	}
@@ -259,4 +262,48 @@ func TestChartInstallHostSeesTheTransientUnits(t *testing.T) {
 		}
 	}
 	t.Errorf("no volume %v", mount["name"])
+}
+
+// Each host has a Deployment of its own, on its node, and mounts only its own key. What
+// the daemon reads for migrations is mounted as directories, so that it changes in the
+// running pod.
+func TestChartHasOneDeploymentPerHost(t *testing.T) {
+	const second = "machineruntime.hosts[1].name=host-2,machineruntime.hosts[1].node=worker-2"
+	args := []string{"--set", oneHost, "--set", second, "--set", "machineruntime.flags.disable-live-migration=false"}
+	objs := charttest.Render(t, chart, args...)
+	for host, node := range map[string]string{"host-1": "worker-1", "host-2": "worker-2"} {
+		d := charttest.Find(t, objs, "Deployment", charttest.Release+"-machineruntime-"+host)
+		if at(d, "spec", "strategy", "type") != "Recreate" || at(d, "spec", "selector", "matchLabels", "ectobase.dev/machineruntime-host") != host {
+			t.Errorf("%s: spec %v", host, d["spec"])
+		}
+		if got := at(d, "spec", "template", "spec", "nodeSelector", "kubernetes.io/hostname"); got != node {
+			t.Errorf("%s runs on node %v, want %s", host, got, node)
+		}
+		vols, _ := at(d, "spec", "template", "spec", "volumes").([]any)
+		var secrets []any
+		for _, v := range vols {
+			if s := at(v.(map[string]any), "secret", "secretName"); s != nil {
+				secrets = append(secrets, s)
+			}
+		}
+		if !slices.Equal(secrets, []any{"ectobase-migration-" + host}) {
+			t.Errorf("%s mounts the Secrets %v, want its own only", host, secrets)
+		}
+		mounts, _ := charttest.Container(t, d, "machineruntime")["volumeMounts"].([]any)
+		dirs := map[string]bool{}
+		for _, m := range mounts {
+			if m := m.(map[string]any); m["subPath"] == nil {
+				dirs[m["mountPath"].(string)] = true
+			}
+		}
+		for _, a := range charttest.ContainerArgs(t, d, "machineruntime") {
+			name, path, _ := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+			switch name {
+			case "migration-ca", "migration-ca-number", "migration-cert", "migration-key":
+				if !dirs[filepath.Dir(path)] {
+					t.Errorf("%s: %s is in no mounted directory", host, a)
+				}
+			}
+		}
+	}
 }

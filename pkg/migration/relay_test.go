@@ -44,11 +44,11 @@ func newRelayHosts(t *testing.T) *relayHosts {
 		srcRun: make(chan error, 1), dstRun: make(chan error, 1),
 	}
 	h.scfg = RelayConfig{
-		Role: RoleSource, CA: sh.CA, Cert: sh.Cert, Key: sh.Key, MachineID: "m", Epoch: 1,
+		Role: RoleSource, TLS: load(t, sh), MachineID: "m", Epoch: 1,
 		Socket: "relay.sock", Endpoint: FormatEndpoint(l.Addr().String(), tok), AcceptTimeout: 5 * time.Second, Attempt: "attempt-1",
 	}
 	h.dcfg = RelayConfig{
-		Role: RoleTarget, CA: th.CA, Cert: th.Cert, Key: th.Key, MachineID: "m", Epoch: 2,
+		Role: RoleTarget, TLS: load(t, th), MachineID: "m", Epoch: 2,
 		Socket: "migrate.sock", TokenHash: HashToken(tok), Expires: time.Now().Add(time.Minute),
 	}
 	if err := BindAttempt(h.dst, "attempt-1"); err != nil {
@@ -286,7 +286,8 @@ func TestSourceRelayStrandedAfterComplete(t *testing.T) {
 
 func TestRelayConfigRoundTrips(t *testing.T) {
 	dir := shortDir(t)
-	cfg := RelayConfig{Role: RoleTarget, MachineID: "m", TokenHash: "h", Socket: "migrate.sock", Expires: time.Now().UTC().Round(0)}
+	cfg := RelayConfig{Role: RoleTarget, MachineID: "m", TokenHash: "h", Socket: "migrate.sock", Expires: time.Now().UTC().Round(0),
+		TLS: TLS{CA: "ca\n", Cert: "cert\n", Key: "key\n"}}
 	if err := WriteRelayConfig(dir, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +296,7 @@ func TestRelayConfigRoundTrips(t *testing.T) {
 		t.Fatalf("the config file: %v, %v", fi, err)
 	}
 	got, err := ReadRelayConfig(filepath.Join(dir, RelayConfigFile))
-	if err != nil || got.TokenHash != "h" || !got.Expires.Equal(cfg.Expires) {
+	if err != nil || got.TokenHash != "h" || got.TLS != cfg.TLS || !got.Expires.Equal(cfg.Expires) {
 		t.Fatalf("ReadRelayConfig = %+v, %v", got, err)
 	}
 }

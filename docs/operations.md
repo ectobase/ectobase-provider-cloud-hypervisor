@@ -30,8 +30,9 @@ Run one per host, next to core's computelet: the computelet's
 | `--relay` | `ectobase-ch-relay` next to this binary | the relay binary, an absolute path; checked only with live migration |
 | `--migration-listen` | (required) | `host:port` of the router, the one port incoming migrations use |
 | `--migration-advertise` | (required) | `host:port` other hosts dial; it must be in this host's certificate. A bare IPv6 host (`fd00::1:7461`, what `$(HOST_IP):<port>` renders on an IPv6 node) is bracketed |
-| `--migration-ca` | (required) | PEM: the migration CA |
-| `--migration-cert`, `--migration-key` | (required) | PEM: this host's certificate and key, for both TLS server and client use |
+| `--migration-ca` | (required) | PEM: the CAs of the hosts of all cells, core's `cell-ca.crt`. This file and the next three are read anew for every migration |
+| `--migration-ca-number` | (none) | file with the number of that bundle, core's `number`. The daemon reports it to the computelet: a host behind its cell gets nothing new. Without it the daemon reports 0 |
+| `--migration-cert`, `--migration-key` | (required) | PEM: this host's certificate, of the organization `ectobase:migration`, and its key, for both TLS server and client use |
 | `--migration-token-ttl` | `10m` | how long a prepared target admits its source |
 | `--disable-live-migration` | true | report no live migration and refuse PrepareMigration and Migrate; the `--migration-*` flags and `--relay` are then not needed, and a `--migration-*` flag given anyway is an error. True by default until live migration is qualified (see *Known issue: the device_tree deadlock*); qualification and reproduction environments pass `--disable-live-migration=false` |
 | `--live-migration-min-uptime` | `10s` | Migrate refuses a new attempt, transiently (`FAILED_PRECONDITION`, which the computelet retries), while the guest has run less than this since its latest boot or reboot: a mitigation of the deadlock, not a fix (see *Known issue: the device_tree deadlock*). `0` turns it off |
@@ -46,7 +47,8 @@ Both are supported. The example unit is
 [deploy/systemd](../deploy/systemd/ectobase-ch-machineruntime.service). On
 Kubernetes, the Helm chart
 [deploy/helm/ectobase-provider-cloud-hypervisor](../deploy/helm/ectobase-provider-cloud-hypervisor)
-runs the daemon as a DaemonSet (`launcher: systemd`, the only launcher):
+runs the daemon as one Deployment per entry of `machineruntime.hosts`, the
+hosts of core's `cell.hosts` (`launcher: systemd`, the only launcher):
 privileged, on the host network (not its PID namespace: the daemon reaches
 systemd over a socket and reads no host process), `/dev/kvm`,
 `/dev/net/tun`, `/run/ectobase` (the ERI socket, shared with the computelet),
@@ -92,11 +94,6 @@ container (`ectobase-ch-install-host`) copies it to the host:
 - `--state-dir`, created 0700, mounted at its own path. `--scratch-dir`, a
   hostPath the kubelet creates 0755, is made 0700 by the daemon at
   startup.
-- the migration TLS files from `machineruntime.migrationTLSSecret`:
-  `ca.pem`, and `<node>.pem`/`<node>-key.pem` for the pod's node if the
-  Secret has them, else `host.pem`/`host-key.pem` (whose certificate must
-  then name every host's advertise address); installed in
-  `/etc/ectobase/migration` (key 0600), each by a rename.
 
 The init container also removes what earlier versions left in
 `/opt/ectobase`:
@@ -113,12 +110,21 @@ The init container also removes what earlier versions left in
   alone. Run one release of the chart per host: two releases of different
   versions would each remove the other's bundle whenever no unit names it.
 
-**Certificate rotation.** The TLS files are copied by the init container,
-which runs only when the pod is created: a changed Secret takes effect
-after `kubectl -n <namespace> rollout restart daemonset/<release>-machineruntime`
-(the pods are replaced one at a time; a pod restart touches no VM). A
-relay reads the files when its unit starts, so a migration in progress
-keeps the certificate it started with.
+**The certificates for live migration.** Install the chart in the namespace of
+core's cell release. With `disable-live-migration: false` each pod mounts two
+objects of it:
+- the Secret `ectobase-migration-<host>`, with the host's own certificate and key
+  (`tls.crt`, `tls.key`), which core's chart has cert-manager issue from the
+  cell's CA;
+- the ConfigMap `ectobase-central-trust`, in which core's broker keeps the CAs of
+  all cells (`cell-ca.crt`) and the number of that bundle (`number`).
+
+Nothing is copied to the host and nothing needs a restart: the daemon reads the
+files when it prepares or starts a migration, and hands their content to the relay.
+A migration in progress keeps what it started with. While a file is missing or
+cannot be used, the host migrates nothing live, the daemon logs why, and reports
+the number 0; core then takes the host as not ready once its cell counts on a
+bundle. The daemon still serves the VMs that the host has.
 
 The migration router listens on `machineruntime.migrationPort` (7461) on
 every address of either family (`:7461`); `--migration-advertise`
@@ -135,10 +141,10 @@ It takes no flags. The daemon writes `relay.json` (mode 0600) into the VM's
 directory and starts the relay in a transient unit,
 `<prefix><id>:relay.service` (for example `ectobase-vm-m1:relay.service`),
 in the VMs' slice, with that directory as its working directory. The file
-names:
+has:
 - the role (source or target);
-- the paths of the host's migration CA, certificate and key, which the
-  relay reads itself;
+- the host's certificate and key for migrations and the CAs, as they were when
+  the migration started;
 - the machine and its epoch;
 - for a source, the target's endpoint and the VMM's unit, which it freezes;
 - for a target, the token's hash and its expiry.
@@ -157,16 +163,15 @@ VM unit. Install the relay next to the daemon, or name it with `--relay`.
   opens the host's taps (`CAP_NET_ADMIN`), and its VMMs use `/dev/kvm`.
   Root's manager is also what lets the relay units' `OOMScoreAdjust=-1000`
   take effect. A user manager cannot lower a score below its own and leaves
-  it as it is, so `--systemd-user` is for development and tests. As a
-  privileged DaemonSet, mount the host's `/run/dbus/system_bus_socket`
+  it as it is, so `--systemd-user` is for development and tests. In a
+  privileged pod, mount the host's `/run/dbus/system_bus_socket`
   (or, with `--systemd-private`, `/run/systemd/private`),
   `/dev/kvm`, `/dev/net/tun`, the state directory and the scratch
   directory, and use the host's network namespace. **The paths must be the
   host's.** The units run on the host, under the host's systemd, in the
   host's mount namespace, not the container's: the cloud-hypervisor binary
   (`--cloud-hypervisor`, as resolved), the relay (`--relay`), the firmware
-  (`--firmware`, as resolved), `--state-dir`, `--scratch-dir` and the TLS
-  files must exist at the same paths on the host as in the container (for
+  (`--firmware`, as resolved), `--state-dir` and `--scratch-dir` must exist at the same paths on the host as in the container (for
   example a hostPath mount of `/nix/store` or `/opt/ectobase` at the same
   path). A path that exists only in the container makes every VM unit
   fail to start.
@@ -634,9 +639,9 @@ storage it is always the kill.
   - *systemd unit*: a stop lasts until systemd gives the process up. The daemon
     let go of its state directory and ports at the SIGTERM, so it can be started
     again then.
-  - *chart*: the old pod stays `Terminating`, and the DaemonSet starts no new
-    one on that node and goes on to no other. The node has no MachineRuntime
-    until then.
+  - *chart*: the old pod stays `Terminating`, and a rollout starts no new one for
+    that host until it is gone. The host has no MachineRuntime until then. The
+    other hosts' Deployments go on.
   - *a daemon that was killed, or crashed*: its state directory and ports stay
     taken, and no new one starts until then.
 
@@ -721,13 +726,15 @@ A migration's two halves each run in a relay unit
    and validating cloud-hypervisor's framing: the VMM receives the guest
    paused (*Paused receive and Promote*).
 
-### mTLS and the CA
+### mTLS and the CAs
 
-Use one CA dedicated to migration. Every host gets a certificate for both
-TLS server and client use, valid for the host of its
-`--migration-advertise` (an IP or DNS SAN). The source's relay verifies the
-target's certificate against the endpoint's host. The target's relay
-requires a client certificate of the CA. TLS 1.2 and older are refused.
+Every host has a certificate of its own cell's CA for both TLS server and
+client use, of the organization `ectobase:migration`, valid for the host of its
+`--migration-advertise` (an IP or DNS SAN), and trusts the CAs of all cells. The
+source's relay verifies the target's certificate against the endpoint's host.
+The target's relay requires a client certificate. Both refuse a certificate that
+is not of `ectobase:migration`: a cell's CA also issues those of the cell's other
+clients. TLS 1.2 and older are refused.
 cloud-hypervisor 55 has its own migration TLS; the relay is kept anyway for
 the one-time tokens, the single port, and the switchover markers.
 
@@ -735,8 +742,8 @@ the one-time tokens, the single port, and the switchover markers.
 
 A token admits one source for one machine, once, within
 `--migration-token-ttl` (10 min by default):
-- only its hash travels in the clear, and it admits nobody without a CA
-  certificate and the token itself;
+- only its hash travels in the clear, and it admits nobody without a
+  host's migration certificate and the token itself;
 - the token goes only inside TLS, as `TOKEN <token> <machine id>
   <attempt>`, and is compared in constant time;
 - a wrong token is refused and spends nothing, and so is a source of
@@ -751,9 +758,8 @@ the control plane: it is in the target's PrepareMigration answer, the
 source's Migrate request, the source's `GetMachine` (the migration's
 `target_endpoint`), and core's MachineInstance and Machine status. Whoever
 reads those within the token's lifetime can claim it, but only with a
-certificate of the migration CA: the CA, not the token, keeps other
-parties out. Keep `--migration-token-ttl` short, and the CA's keys on the
-hosts.
+host's migration certificate: that, not the token, keeps other parties
+out. Keep `--migration-token-ttl` short, and the hosts' keys on the hosts.
 
 A repeated PrepareMigration of the attempt returns the same endpoint while
 the receive is waiting, under way or received. One of another attempt

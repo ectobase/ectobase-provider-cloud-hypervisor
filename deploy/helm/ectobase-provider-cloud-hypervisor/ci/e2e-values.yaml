@@ -4,9 +4,11 @@
 image:
   tag: e2e
 machineruntime:
+  hosts:
+    - {name: host-1, node: e2e-a-worker}
+    - {name: host-2, node: e2e-a-worker2}
   nodeSelector:
     ectobase.dev/host: "true"
   systemdBus: private
-  migrationTLSSecret: ectobase-migration-tls
   flags:
     disable-live-migration: false

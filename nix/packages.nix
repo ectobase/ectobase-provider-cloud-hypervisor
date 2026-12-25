@@ -3,7 +3,7 @@
 { pkgs, rev }:
 let
   lib = pkgs.lib;
-  # Where the host bundle lives on the host, and in the DaemonSet's pods
+  # Where the host bundle lives on the host, and in the chart's pods
   # (a hostPath at the same path): the VM and relay units run on the host,
   # so the paths the daemon gives them must be the host's.
   hostRoot = "/opt/ectobase";

@@ -8,9 +8,21 @@ image:
 # manager) is the only launcher.
 launcher: systemd
 
-# The MachineRuntime on every host (DaemonSet), next to core's computelet.
+# The MachineRuntime on a cell's hosts, next to core's computelets: one
+# Deployment per entry of hosts, pinned to its node.
 machineruntime:
   image: ectobase-ch-machineruntime
+  # The hosts, as in core's cell.hosts. The release is installed in the
+  # namespace of core's cell release: with live migration, each host mounts
+  # only its own Secret ectobase-migration-<name> (tls.crt, tls.key), which
+  # core's chart has cert-manager issue from the cell's CA (O
+  # ectobase:migration, for the node's address, server and client use), and the
+  # ConfigMap ectobase-central-trust, in which core keeps the CAs of all cells.
+  # A renewed certificate and a new CA need no restart.
+  hosts: []
+  # - name: host-1
+  #   node: worker-1
+  # Further node selection, besides the host's node.
   nodeSelector: {}
   tolerations: []
   # How the daemon reaches the host's systemd: "system", the D-Bus system
@@ -20,13 +32,9 @@ machineruntime:
   # The live-migration router's port (--migration-listen, and
   # --migration-advertise with the node's IP, unless set in flags).
   migrationPort: 7461
-  # The migration certificates: a Secret with ca.pem, and per node
-  # <node>.pem and <node>-key.pem, or host.pem and host-key.pem for all.
-  # Required with flags.disable-live-migration false.
-  migrationTLSSecret: ""
   # The flags of ectobase-ch-machineruntime, by name, with its defaults.
   # cloud-hypervisor, firmware and relay "" are the image's (its host
-  # bundle under /opt/ectobase); the migration TLS files are the Secret's.
+  # bundle under /opt/ectobase); the migration TLS files are the mounted ones.
   # endpoint is what core's computelet.flags.machine-runtime-endpoint must
   # name (core's default is unix:///run/ectobase/machine-runtime.sock).
   flags:
@@ -34,7 +42,7 @@ machineruntime:
     # Live migration stays off in the supported configuration until it is
     # qualified on cloud-hypervisor (docs/operations.md, "Known issue: the
     # device_tree deadlock"); qualification and reproduction environments
-    # set it to false, with migrationTLSSecret.
+    # set it to false.
     disable-live-migration: true
     endpoint: unix:///run/ectobase/eri/machine.sock
     firmware: ""
@@ -44,6 +52,7 @@ machineruntime:
     memory-overhead: 67108864
     migration-advertise: ""
     migration-ca: ""
+    migration-ca-number: ""
     migration-cert: ""
     migration-key: ""
     migration-listen: ""

@@ -32,7 +32,7 @@ const (
 // The files a relay keeps in its VM's directory.
 const (
 	// RelayConfigFile is the relay's RelayConfig (0600: it holds the
-	// endpoint, token and all).
+	// endpoint, token and all, and the host's key).
 	RelayConfigFile = "relay.json"
 	// HandoffSocket is a target relay's socket for the router.
 	HandoffSocket = "handoff.sock"
@@ -64,10 +64,9 @@ const DefaultAcceptTimeout = 30 * time.Second
 // RelayConfig configures a relay process (Run): one migration's half.
 type RelayConfig struct {
 	Role string `json:"role"`
-	// CA, Cert and Key are the host's migration TLS files.
-	CA   string `json:"ca"`
-	Cert string `json:"cert"`
-	Key  string `json:"key"`
+	// TLS is the host's certificate and key, and the CAs, as the daemon found them
+	// when the migration started.
+	TLS TLS `json:"tls"`
 	// MachineID and Epoch name the migrating machine.
 	MachineID string `json:"machineID"`
 	Epoch     int64  `json:"epoch"`
@@ -218,7 +217,7 @@ func Run(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logger) err
 }
 
 func runTarget(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logger) error {
-	conf, err := ServerConfig(cfg.CA, cfg.Cert, cfg.Key)
+	conf, err := cfg.TLS.Server()
 	if err != nil {
 		return err
 	}
@@ -304,7 +303,7 @@ func thawBounded(ctx context.Context, ctl vmmControl, timeout time.Duration, log
 }
 
 func runSource(ctx context.Context, dir string, cfg RelayConfig, log *slog.Logger) error {
-	conf, err := ClientConfig(cfg.CA, cfg.Cert, cfg.Key)
+	conf, err := cfg.TLS.Client()
 	if err != nil {
 		return err
 	}

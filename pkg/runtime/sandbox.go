@@ -31,8 +31,8 @@ func (s *Server) vmmSandbox() *launcher.Sandbox {
 }
 
 // relaySandbox confines a relay unit: it writes only the state directory
-// (its markers, in the VM's directory), and opens no device. It reads the
-// TLS files and reaches the manager's bus.
+// (its markers, in the VM's directory), and opens no device. It
+// reaches the manager's bus.
 func (s *Server) relaySandbox() *launcher.Sandbox {
 	if s.cfg.NoSandbox || s.relayUnsandboxed {
 		return nil

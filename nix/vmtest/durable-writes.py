@@ -48,7 +48,7 @@ hostA.succeed("mkdir -p /tmp/pki && cd /tmp/pki && "
               "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca-key.pem -out ca.pem -subj /CN=migration-ca -days 2 2>/dev/null")
 run = "systemd-run --collect -p KillMode=process -p Environment=PATH=/run/current-system/sw/bin"
 for h in hosts:
-    hostA.succeed(f"cd /tmp/pki && openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout {h.name}-key.pem -out {h.name}.csr -subj /CN={h.name} 2>/dev/null && "
+    hostA.succeed(f"cd /tmp/pki && openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout {h.name}-key.pem -out {h.name}.csr -subj /O=ectobase:migration/CN={h.name} 2>/dev/null && "
                   f"printf 'subjectAltName=IP:{ip[h.name]}\\nextendedKeyUsage=serverAuth,clientAuth\\n' > {h.name}.ext && "
                   f"openssl x509 -req -in {h.name}.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -out {h.name}.pem -days 2 -extfile {h.name}.ext 2>/dev/null")
     for f, mode in [("ca.pem", "0644"), (f"{h.name}.pem", "0644"), (f"{h.name}-key.pem", "0600")]:

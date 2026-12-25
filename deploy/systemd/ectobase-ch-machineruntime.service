@@ -9,8 +9,8 @@
 # the daemon's own executable). The relay is no service of its own: the
 # daemon runs one ectobase-ch-relay per migration half, in a transient unit
 # ectobase-vm-<id>:relay.service, with the path of that migration's
-# relay.json. It reads the --migration-ca, --migration-cert and
-# --migration-key files itself.
+# relay.json. The daemon reads the --migration-ca, --migration-cert and
+# --migration-key files for every migration and hands it their content.
 #
 # Units. Each VM runs in a transient unit of its own,
 # ectobase-vm-<id>.service, and each migration's relay beside it, both in
@@ -64,9 +64,10 @@ AssertControlGroupController=v2
 #   --relay=/usr/bin/ectobase-ch-relay \
 #   --migration-listen=:7461 \
 #   --migration-advertise=%H:7461 \
-#   --migration-ca=/etc/ectobase/migration/ca.pem \
-#   --migration-cert=/etc/ectobase/migration/host.pem \
-#   --migration-key=/etc/ectobase/migration/host-key.pem
+#   --migration-ca=/etc/ectobase/migration/cell-ca.crt \
+#   --migration-ca-number=/etc/ectobase/migration/number \
+#   --migration-cert=/etc/ectobase/migration/tls.crt \
+#   --migration-key=/etc/ectobase/migration/tls.key
 ExecStart=/usr/bin/ectobase-ch-machineruntime \
   --firmware=/usr/share/cloud-hypervisor/CLOUDHV.fd \
   --cloud-hypervisor=/usr/bin/cloud-hypervisor \

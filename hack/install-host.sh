@@ -1,10 +1,7 @@
-# ectobase-ch-install-host: the DaemonSet's init container. It copies each
+# ectobase-ch-install-host: the pod's init container. It copies each
 # directory of the host bundle that the host root lacks, once and by
-# rename (running VMs keep the one they started with), creates
-# --state-dir (mode 0700), and installs the migration TLS files from
-# --tls-from (the Secret) into --tls-to: ca.pem, and <node>.pem with
-# <node>-key.pem when the Secret has them for --node, else host.pem with
-# host-key.pem, each by rename. The host root is /opt/ectobase, where the
+# rename (running VMs keep the one they started with), and creates
+# --state-dir (mode 0700). The host root is /opt/ectobase, where the
 # bundle's binaries expect it; ECTOBASE_HOST_ROOT moves it for tests only.
 #
 # It removes what earlier runs left in the host root:
@@ -20,13 +17,10 @@
 #   kept. Other directories in the host root are left alone.
 root=${ECTOBASE_HOST_ROOT:-/opt/ectobase}
 bundle=@bundle@
-state="" tlsfrom="" tlsto="" node="" units=""
+state="" units=""
 for arg in "$@"; do
   case $arg in
     --state-dir=*) state=${arg#*=} ;;
-    --tls-from=*) tlsfrom=${arg#*=} ;;
-    --tls-to=*) tlsto=${arg#*=} ;;
-    --node=*) node=${arg#*=} ;;
     --units-dir=*) units=${arg#*=} ;;
     *) echo "ectobase-ch-install-host: unknown argument $arg" >&2; exit 2 ;;
   esac
@@ -79,27 +73,4 @@ if [ -n "$units" ]; then
       rm -rf -- "$d"
       echo "removed the unused $d"
     done
-fi
-
-# put SRC DST MODE: installs SRC at DST by rename, so that DST is never
-# partly written.
-put() {
-  tmp=$(mktemp "$(dirname "$2")/.$(basename "$2").XXXXXX")
-  install -m "$3" "$1" "$tmp"
-  mv -f "$tmp" "$2"
-}
-
-if [ -n "$tlsfrom" ]; then
-  if [ -z "$tlsto" ]; then
-    echo "ectobase-ch-install-host: --tls-from needs --tls-to" >&2
-    exit 2
-  fi
-  cert=$tlsfrom/host.pem key=$tlsfrom/host-key.pem
-  if [ -n "$node" ] && [ -e "$tlsfrom/$node.pem" ]; then
-    cert=$tlsfrom/$node.pem key=$tlsfrom/$node-key.pem
-  fi
-  install -d -m 0700 "$tlsto"
-  put "$tlsfrom/ca.pem" "$tlsto/ca.pem" 0644
-  put "$cert" "$tlsto/host.pem" 0644
-  put "$key" "$tlsto/host-key.pem" 0600
 fi

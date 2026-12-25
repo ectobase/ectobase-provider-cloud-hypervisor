@@ -4,10 +4,14 @@
 package runtime
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -123,6 +127,34 @@ func TestPrepareMigrationRefusals(t *testing.T) {
 	off.create(t, r, target, spec(""))
 	if _, err := off.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: r, AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported {
 		t.Errorf("PrepareMigration with live migration disabled: %v, want UNSUPPORTED", err)
+	}
+}
+
+// A host whose TLS files are not there yet prepares nothing, and the computelet tries again.
+// Once they are, it prepares, without a restart.
+func TestPrepareMigrationTakesTheTLSFilesAsTheyAre(t *testing.T) {
+	bundle := filepath.Join(t.TempDir(), "cell-ca.crt")
+	var given string
+	h := newHostWith(t, certtest.NewCA(t), func(c *Config) { given, c.Migration.Files.CA = c.Migration.Files.CA, bundle })
+	ctx := t.Context()
+	r := ref(unique("m"), unique("machine"), 2)
+	h.create(t, r, target, spec("", guestVolume(t)))
+	req := &machinev1alpha1.PrepareMigrationRequest{Ref: r, AttemptId: unique("attempt")}
+	if _, err := h.client.PrepareMigration(ctx, req); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "TLS files") {
+		t.Fatalf("PrepareMigration without the CAs: %v, want UNAVAILABLE", err)
+	}
+	if st, _ := h.cfg.Launcher.Status(ctx, r.Id); st.State != launcher.Unknown {
+		t.Fatalf("it started the target's VMM: %v", st.State)
+	}
+	data, err := os.ReadFile(given)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bundle, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.PrepareMigration(ctx, req); err != nil {
+		t.Fatalf("PrepareMigration with them: %v", err)
 	}
 }
 

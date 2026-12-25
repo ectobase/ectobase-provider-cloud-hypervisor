@@ -86,8 +86,8 @@ relay unit waiting for a one-time token. It returns the endpoint
 `ch-migrate://<--migration-advertise>/<token>`. The source's `Migrate`
 starts a source relay unit that takes the VMM's stream. That unit dials the
 target's router port, which passes the connection to the target relay unit.
-The two relays then speak TLS 1.3 with client certificates of the migration
-CA.
+The two relays then speak TLS 1.3, each with its host's certificate of
+`ectobase:migration` from its own cell's CA.
 
 The source relay reads cloud-hypervisor's migration framing. Before it
 forwards `Complete` it freezes the source VMM (cgroup v2 freezer) and
@@ -155,7 +155,7 @@ The example unit is
 [deploy/systemd/ectobase-ch-machineruntime.service](deploy/systemd/ectobase-ch-machineruntime.service):
 root on the system manager, `KillMode=process`, cgroup v2. The Helm chart
 [deploy/helm/ectobase-provider-cloud-hypervisor](deploy/helm/ectobase-provider-cloud-hypervisor)
-runs it as a DaemonSet. See [docs/operations.md](docs/operations.md) for
+runs it as one Deployment per host. See [docs/operations.md](docs/operations.md) for
 both, the flags, the host requirements and the operator procedures.
 
 ## Known gaps

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/runtime"
 )
 
@@ -40,9 +41,7 @@ type config struct {
 	disableLive bool
 	listen      string
 	advertise   string
-	ca          string
-	cert        string
-	key         string
+	files       migration.Files
 	relay       []string
 	// relayFlag is --relay as given.
 	relayFlag string
@@ -92,9 +91,10 @@ func newFlagSet() (*flag.FlagSet, *config) {
 	fs.BoolVar(&c.disableLive, "disable-live-migration", true, "Report no live migration, and refuse PrepareMigration and Migrate. The default until live migration on cloud-hypervisor is qualified (docs/operations.md, \"Known issue: the device_tree deadlock\"): qualification and reproduction environments pass --disable-live-migration=false.")
 	fs.StringVar(&c.listen, "migration-listen", "", "host:port of the live-migration router: the one port incoming migrations use. Required unless --disable-live-migration.")
 	fs.StringVar(&c.advertise, "migration-advertise", "", "host:port other hosts dial for the router: the host of PrepareMigration's endpoints. It must be in this host's certificate; a bare IPv6 host (fd00::1:7461, as $(HOST_IP):<port> renders) is bracketed. Required unless --disable-live-migration.")
-	fs.StringVar(&c.ca, "migration-ca", "", "PEM CA of the hosts' migration certificates. Required unless --disable-live-migration.")
-	fs.StringVar(&c.cert, "migration-cert", "", "PEM certificate of this host, for TLS server and client use. Required unless --disable-live-migration.")
-	fs.StringVar(&c.key, "migration-key", "", "PEM key of --migration-cert. Required unless --disable-live-migration.")
+	fs.StringVar(&c.files.CA, "migration-ca", "", "PEM CAs of the hosts' migration certificates: those of all cells. This file, --migration-cert and --migration-key are read anew for every migration. Required unless --disable-live-migration.")
+	fs.StringVar(&c.files.Number, "migration-ca-number", "", "File with the number of the bundle in --migration-ca, which the daemon reports to the computelet: a host whose number is behind its cell's gets nothing new. Core's ConfigMap ectobase-central-trust has both files. Default: none, reported as 0.")
+	fs.StringVar(&c.files.Cert, "migration-cert", "", "PEM certificate of this host, of the organization "+migration.Group+", for TLS server and client use. Required unless --disable-live-migration.")
+	fs.StringVar(&c.files.Key, "migration-key", "", "PEM key of --migration-cert. Required unless --disable-live-migration.")
 	fs.StringVar(&c.relayFlag, "relay", defaultRelay(), "The ectobase-ch-relay binary, an absolute path, run in a unit of its own per migration. Default: next to this binary.")
 	fs.DurationVar(&c.tokenTTL, "migration-token-ttl", runtime.DefaultTokenTTL, "How long a prepared target admits its source.")
 	fs.DurationVar(&c.minUptime, "live-migration-min-uptime", runtime.DefaultMinUptime, "Migrate refuses a new attempt (FAILED_PRECONDITION, which the computelet retries) while the guest has run less than this since its latest boot or reboot: a temporary mitigation of a cloud-hypervisor deadlock during the guest's early boot, which it makes rarer and does not remove (docs/operations.md). 0 turns it off.")
@@ -138,7 +138,7 @@ func parseFlags(args []string) (*config, error) {
 		// default would silently not migrate.
 		for _, f := range []struct{ name, v string }{
 			{"--migration-listen", c.listen}, {"--migration-advertise", c.advertise},
-			{"--migration-ca", c.ca}, {"--migration-cert", c.cert}, {"--migration-key", c.key},
+			{"--migration-ca", c.files.CA}, {"--migration-ca-number", c.files.Number}, {"--migration-cert", c.files.Cert}, {"--migration-key", c.files.Key},
 		} {
 			if f.v != "" {
 				return nil, fmt.Errorf("%s is set, but live migration is disabled (--disable-live-migration defaults to true until it is qualified): pass --disable-live-migration=false to enable it", f.name)
@@ -148,7 +148,7 @@ func parseFlags(args []string) (*config, error) {
 	}
 	for _, f := range []struct{ name, v string }{
 		{"--migration-listen", c.listen}, {"--migration-advertise", c.advertise},
-		{"--migration-ca", c.ca}, {"--migration-cert", c.cert}, {"--migration-key", c.key},
+		{"--migration-ca", c.files.CA}, {"--migration-cert", c.files.Cert}, {"--migration-key", c.files.Key},
 	} {
 		if f.v == "" {
 			return nil, fmt.Errorf("%s is required unless --disable-live-migration", f.name)

@@ -186,6 +186,10 @@ func (s *Server) PrepareMigration(ctx context.Context, req *machinev1alpha1.Prep
 		}
 	}
 
+	conf, _, err := s.cfg.Migration.Files.Load()
+	if err != nil {
+		return nil, unavailable("%v", err)
+	}
 	// A fresh receiver. Its relay goes first, so no claim comes while the
 	// VMM is replaced.
 	s.withdrawReceive(rec)
@@ -254,9 +258,8 @@ func (s *Server) PrepareMigration(ctx context.Context, req *machinev1alpha1.Prep
 	if err := s.store.Save(rec); err != nil {
 		return nil, unavailable("saving machine %s: %v", id, err)
 	}
-	m := s.cfg.Migration
 	cfg := migration.RelayConfig{
-		Role: migration.RoleTarget, CA: m.CA, Cert: m.Cert, Key: m.Key,
+		Role: migration.RoleTarget, TLS: conf,
 		MachineID: rec.Ref.MachineID, Epoch: rec.Ref.Epoch, Socket: migrateSocket,
 		TokenHash: migration.HashToken(token), Expires: rec.Receive.Expires,
 	}

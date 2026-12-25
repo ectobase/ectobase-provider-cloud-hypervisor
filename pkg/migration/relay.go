@@ -32,7 +32,8 @@ const (
 // The files a relay keeps in its VM's directory.
 const (
 	// RelayConfigFile is the relay's RelayConfig (0600: it holds the
-	// endpoint, token and all, and the host's key).
+	// endpoint, token and all, and the host's key). The relay removes it
+	// once it has read it.
 	RelayConfigFile = "relay.json"
 	// HandoffSocket is a target relay's socket for the router.
 	HandoffSocket = "handoff.sock"
@@ -119,17 +120,40 @@ func WriteRelayConfig(dir string, cfg RelayConfig) error {
 	return vmstate.WriteFileAtomic(filepath.Join(dir, RelayConfigFile), data)
 }
 
-// ReadRelayConfig reads a RelayConfig.
-func ReadRelayConfig(path string) (RelayConfig, error) {
+// TakeRelayConfig reads the RelayConfig at path and removes it, for a VM's directory
+// outlives its migrations by far, and the host's key is not to stay in it.
+func TakeRelayConfig(path string) (RelayConfig, error) {
 	var cfg RelayConfig
 	data, err := os.ReadFile(path)
 	if err != nil {
+		return cfg, err
+	}
+	if err := os.Remove(path); err != nil {
 		return cfg, err
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, nil
+}
+
+// DropRelayConfig removes the RelayConfig in dir that no relay has taken, also one that was
+// only half written when the daemon died, and reports whether there was one.
+func DropRelayConfig(dir string) (bool, error) {
+	parts, err := filepath.Glob(filepath.Join(dir, vmstate.TemporaryOf(RelayConfigFile)))
+	if err != nil {
+		return false, err
+	}
+	dropped := false
+	for _, f := range append(parts, filepath.Join(dir, RelayConfigFile)) {
+		switch err := os.Remove(f); {
+		case err == nil:
+			dropped = true
+		case !errors.Is(err, os.ErrNotExist):
+			return dropped, err
+		}
+	}
+	return dropped, nil
 }
 
 // ReadStatus reads dir's relay status; os.ErrNotExist when there is none.
@@ -173,7 +197,7 @@ func Main(args []string) int {
 		log.Error("relay config", "error", err)
 		return 2
 	}
-	cfg, err := ReadRelayConfig(path)
+	cfg, err := TakeRelayConfig(path)
 	if err != nil {
 		log.Error("relay config", "error", err)
 		return 2

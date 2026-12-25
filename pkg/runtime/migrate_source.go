@@ -51,7 +51,7 @@ const msgUnanswered = "Complete was forwarded to the target and its answer never
 const resolveForwarded = "if the target has migration-receive-finished and its VMM still runs, roll it forward (ectobase-ch-machineruntime roll-forward); " +
 	"otherwise (also when the target VMM died after the receive) kill the target VMM, then resolve it with compute.ectobase.dev/recover"
 
-// relayWait bounds the wait for a relay's socket.
+// relayWait bounds the waits for a relay: that it takes its config, and its socket.
 var relayWait = 10 * time.Second
 
 // Migrate starts sending an ACTIVE machine to a target endpoint, as the
@@ -238,42 +238,84 @@ func syncDir(dir string) error {
 }
 
 // startRelay writes machine id's relay config and starts its relay unit,
-// replacing a leftover one.
+// replacing a leftover one, and waits until the relay has taken the config: the host's key
+// is in it, so none stays behind, whatever becomes of the migration (see dropRelayConfig for
+// a daemon that dies in here).
 func (s *Server) startRelay(ctx context.Context, id string, cfg migration.RelayConfig) error {
-	dir := s.store.Dir(id)
-	if err := migration.WriteRelayConfig(dir, cfg); err != nil {
-		return err
-	}
-	rid := launcher.RelayID(id)
+	dir, rid := s.store.Dir(id), launcher.RelayID(id)
 	spec := launcher.Spec{Argv: append(append([]string(nil), s.cfg.Migration.Relay...), migration.RelayConfigFile), Dir: dir,
 		// Its death, while it holds a source VMM, is not to come from the OOM
 		// killer. A user manager cannot lower it, and leaves it.
 		OOMScoreAdjust: -1000, Stamp: s.cfg.StateDir, Sandbox: s.relaySandbox()}
-	err := s.cfg.Launcher.Start(ctx, rid, spec)
-	if errors.Is(err, launcher.ErrExists) {
-		if err := s.replaceable(ctx, rid); err != nil {
+	start := func() error {
+		if err := migration.WriteRelayConfig(dir, cfg); err != nil {
 			return err
 		}
-		if err := s.cfg.Launcher.Kill(ctx, rid); err != nil {
-			return err
-		}
-		err = s.cfg.Launcher.Start(ctx, rid, spec)
+		return s.cfg.Launcher.Start(ctx, rid, spec)
 	}
+	err := start()
+	if errors.Is(err, launcher.ErrExists) {
+		if err = s.replaceable(ctx, rid); err == nil {
+			err = s.cfg.Launcher.Kill(ctx, rid)
+		}
+		if err == nil {
+			err = start()
+		}
+	}
+	started := err == nil
+	if started {
+		// Not the caller's to cut short: it takes as long as the relay to start.
+		err = s.waitUnit(context.WithoutCancel(ctx), rid, "does not take its configuration", func() bool {
+			_, err := os.Stat(filepath.Join(dir, migration.RelayConfigFile))
+			return errors.Is(err, os.ErrNotExist)
+		})
+	}
+	if err != nil {
+		dropped, derr := migration.DropRelayConfig(dir)
+		if derr != nil {
+			return errors.Join(err, derr)
+		}
+		if started && !dropped {
+			return nil // it took it just now
+		}
+	}
+	return err
+}
+
+// dropRelayConfig removes a relay config of machine id that its relay will not take, as the
+// daemon or the host died before the relay ran. One that runs takes it itself.
+func (s *Server) dropRelayConfig(ctx context.Context, id string) error {
+	switch st, err := s.cfg.Launcher.Status(ctx, launcher.RelayID(id)); {
+	case err != nil:
+		return err
+	case st.State == launcher.Running:
+		return nil
+	}
+	_, err := migration.DropRelayConfig(s.store.Dir(id))
 	return err
 }
 
 // waitSocket waits up to relayWait for the socket path, while unit runs.
 func (s *Server) waitSocket(ctx context.Context, unit, path string) error {
+	return s.waitUnit(ctx, unit, "does not listen on "+filepath.Base(path), func() bool {
+		_, err := os.Stat(path)
+		return err == nil
+	})
+}
+
+// waitUnit waits up to relayWait until done, while unit runs. missing is what the unit does
+// not do if it takes longer.
+func (s *Server) waitUnit(ctx context.Context, unit, missing string, done func() bool) error {
 	deadline := time.Now().Add(relayWait)
 	for {
-		if _, err := os.Stat(path); err == nil {
+		if done() {
 			return nil
 		}
 		if st, err := s.cfg.Launcher.Status(ctx, unit); err == nil && st.State != launcher.Running {
 			return fmt.Errorf("%s ended (%s)", unit, exitString(st))
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%s does not listen on %s", unit, filepath.Base(path))
+			return fmt.Errorf("%s %s", unit, missing)
 		}
 		select {
 		case <-ctx.Done():

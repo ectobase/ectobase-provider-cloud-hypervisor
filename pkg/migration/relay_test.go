@@ -295,9 +295,29 @@ func TestRelayConfigRoundTrips(t *testing.T) {
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("the config file: %v, %v", fi, err)
 	}
-	got, err := ReadRelayConfig(filepath.Join(dir, RelayConfigFile))
+	got, err := TakeRelayConfig(filepath.Join(dir, RelayConfigFile))
 	if err != nil || got.TokenHash != "h" || got.TLS != cfg.TLS || !got.Expires.Equal(cfg.Expires) {
-		t.Fatalf("ReadRelayConfig = %+v, %v", got, err)
+		t.Fatalf("TakeRelayConfig = %+v, %v", got, err)
+	}
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+		t.Fatalf("the relay has its config, and %v, %v is left", left, err)
+	}
+	if dropped, err := DropRelayConfig(dir); dropped || err != nil {
+		t.Fatalf("DropRelayConfig of a taken one = %t, %v", dropped, err)
+	}
+
+	// One that no relay took, and one that the daemon died in.
+	if err := WriteRelayConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".tmp-relay.json-1"), []byte("half"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if dropped, err := DropRelayConfig(dir); !dropped || err != nil {
+		t.Fatalf("DropRelayConfig = %t, %v", dropped, err)
+	}
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+		t.Fatalf("%v, %v is left", left, err)
 	}
 }
 

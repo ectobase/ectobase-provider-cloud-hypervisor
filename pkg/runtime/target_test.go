@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -156,6 +157,47 @@ func TestPrepareMigrationTakesTheTLSFilesAsTheyAre(t *testing.T) {
 	if _, err := h.client.PrepareMigration(ctx, req); err != nil {
 		t.Fatalf("PrepareMigration with them: %v", err)
 	}
+}
+
+// A relay's configuration holds the host's key. One that its relay does not take is removed:
+// by the call that wrote it, or, if the daemon died in there, at its next start. That none
+// is left by any other migration is checked at the end of every test (noKeyIn).
+func TestARelayConfigurationThatNobodyTakesIsRemoved(t *testing.T) {
+	wait := relayWait
+	relayWait = 500 * time.Millisecond
+	t.Cleanup(func() { relayWait = wait })
+	for name, command := range map[string][]string{"it ends": {"false"}, "it hangs": {"sleep", "60"}} {
+		t.Run(name, func(t *testing.T) {
+			path, err := exec.LookPath(command[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := newHostWith(t, certtest.NewCA(t), func(c *Config) {
+				// The configuration's name comes after it: an argument of sh.
+				c.Migration.Relay = []string{"/bin/sh", "-c", strings.Join(append([]string{path}, command[1:]...), " ")}
+			})
+			r := ref(unique("m"), unique("machine"), 2)
+			h.create(t, r, target, spec("", guestVolume(t)))
+			req := &machinev1alpha1.PrepareMigrationRequest{Ref: r, AttemptId: unique("attempt")}
+			if _, err := h.client.PrepareMigration(t.Context(), req); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "starting the relay") {
+				t.Fatalf("PrepareMigration: %v, want UNAVAILABLE", err)
+			}
+			noKeyIn(t, h.cfg.StateDir)
+		})
+	}
+
+	h := newHost(t, certtest.NewCA(t))
+	r := ref(unique("m"), unique("machine"), 2)
+	h.create(t, r, target, spec("", guestVolume(t)))
+	dir := filepath.Join(h.cfg.StateDir, "vm", r.Id)
+	if err := migration.WriteRelayConfig(dir, migration.RelayConfig{TLS: migration.TLS{Key: "PRIVATE KEY"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".tmp-relay.json-1"), []byte("PRIVATE KEY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.restart(t)
+	noKeyIn(t, h.cfg.StateDir)
 }
 
 // TestLiveMigrationNeedsThePinnedVMM: the paused receive is implemented

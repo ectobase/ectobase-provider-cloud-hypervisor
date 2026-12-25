@@ -27,7 +27,7 @@ Operating it: [docs/operations.md](docs/operations.md).
 | Binary | What it is |
 |---|---|
 | `ectobase-ch-machineruntime` | The daemon, one per host, next to core's computelet. It serves ERI on a unix socket (mode 0600), runs the VMs in transient systemd units, and routes incoming live-migration streams on one TCP port. Its flags are in [docs/operations.md](docs/operations.md#ectobase-ch-machineruntime). |
-| `ectobase-ch-relay` | One live migration's relay half. It is not a service: the daemon starts one per migration half, in a unit of its own, as `ectobase-ch-relay <vm dir>/relay.json`. Install it next to the daemon (`--relay`). |
+| `ectobase-ch-relay` | One live migration's relay half. It is not a service: the daemon starts one per migration half, in a unit of its own, as `ectobase-ch-relay <vm dir>/relay.json`, and the relay removes that file once it has read it. Install it next to the daemon (`--relay`). |
 
 ## How a machine runs
 

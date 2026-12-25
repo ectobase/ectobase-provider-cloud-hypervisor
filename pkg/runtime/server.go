@@ -565,6 +565,9 @@ func (s *Server) adopt(ctx context.Context) error {
 		// A record that does not load is left as it is, its VM too: one
 		// machine does not keep the others from being adopted.
 		known[id] = true
+		if err := s.dropRelayConfig(ctx, id); err != nil {
+			s.log.Error("a relay's configuration, with the host's key, may be left in the machine's directory", "id", id, "error", err)
+		}
 		if err != nil {
 			s.log.Error("skipping a machine whose record does not load", "id", id, "error", err)
 			continue

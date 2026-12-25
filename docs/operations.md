@@ -149,6 +149,10 @@ has:
 - for a source, the target's endpoint and the VMM's unit, which it freezes;
 - for a target, the token's hash and its expiry.
 
+The relay removes the file as soon as it has read it, as the host's key is in it. If no
+relay takes it, the daemon removes it: at once, or, if the daemon died in between, at its
+next start.
+
 `:` is in no machine id, so a relay unit's name is never another machine's
 VM unit. Install the relay next to the daemon, or name it with `--relay`.
 

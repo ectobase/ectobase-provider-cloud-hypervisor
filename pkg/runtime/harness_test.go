@@ -4,10 +4,13 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,8 +158,31 @@ func newHostWith(t *testing.T, ca *certtest.CA, mod func(*Config)) *host {
 	if mod != nil {
 		mod(&h.cfg)
 	}
+	t.Cleanup(func() { noKeyIn(t, h.cfg.StateDir) })
 	h.start(t)
 	return h
+}
+
+// noKeyIn fails t if a file below dir holds a private key: whatever became of a migration,
+// the relay's configuration is not left. Disks are larger than what it reads.
+func noKeyIn(t *testing.T, dir string) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(path string, e fs.DirEntry, err error) error {
+		if err != nil || !e.Type().IsRegular() {
+			return err
+		}
+		if fi, err := e.Info(); err != nil || fi.Size() > 1<<20 {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if bytes.Contains(data, []byte("PRIVATE KEY")) {
+			t.Errorf("a private key is left in %s", path)
+		}
+		return err
+	})
+	if err != nil && !errors.Is(err, fs.ErrNotExist) { // the VMs may still run
+		t.Errorf("looking for private keys: %v", err)
+	}
 }
 
 type heldCreate struct {

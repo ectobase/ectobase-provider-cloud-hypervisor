@@ -393,12 +393,16 @@ func (s *Store) SaveSubjects(subjects map[string]subject.SubjectState) error {
 	return WriteFileAtomic(filepath.Join(s.root, "node.json"), data)
 }
 
+// TemporaryOf is the pattern of the temporary files that a WriteFileAtomic of the file name
+// leaves beside it if the process dies in it.
+func TemporaryOf(name string) string { return ".tmp-" + name + "-*" }
+
 // WriteFileAtomic writes data to path with mode 0600: a temporary file in
 // the same directory, fsynced, renamed over path, and the directory
 // fsynced, so a crash leaves the old or the new content.
 func WriteFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".tmp-"+filepath.Base(path)+"-")
+	f, err := os.CreateTemp(dir, TemporaryOf(filepath.Base(path)))
 	if err != nil {
 		return err
 	}

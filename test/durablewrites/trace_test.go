@@ -54,7 +54,7 @@ func trace(t *testing.T) {
 		sh(t, "mount -t tracefs tracefs "+tracing)
 	}
 	for _, s := range [][2]string{
-		{"tracing_on", "0"}, {"trace_clock", "mono"}, {"buffer_size_kb", "16384"}, {"saved_cmdlines_size", "8192"},
+		{"tracing_on", "0"}, {"trace_clock", "mono"}, {"buffer_size_kb", "65536"}, {"saved_cmdlines_size", "8192"},
 		{"options/record-tgid", "1"}, {"trace", "\n"},
 		{"events/block/block_io_start/enable", "1"}, {"events/block/block_io_done/enable", "1"},
 		{"events/block/block_bio_frontmerge/enable", "1"}, {"events/block/block_rq_merge/enable", "1"},

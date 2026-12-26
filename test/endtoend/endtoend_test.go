@@ -442,6 +442,18 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	}
 	c.writeImage(t, vol, guest)
 
+	// Central gives the volume to the cell of both hosts, which has the epochs after
+	// the first. The cell takes and gives back every attachment below.
+	delegation := &corev1alpha1.Delegation{AssignmentUid: unique("assignment"), CellUid: cellUID, BaseAttachmentId: unique("att"), BaseEpoch: 1, UpToEpoch: 1000}
+	cell := &corev1alpha1.DelegationRef{AssignmentUid: delegation.GetAssignmentUid(), CellUid: cellUID}
+	if _, err := vr.Delegate(ctx, &volumeruntimev1alpha1.DelegateRequest{VolumeId: vol, Delegation: delegation}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: delegation.GetBaseAttachmentId(), VolumeId: vol, Epoch: delegation.GetBaseEpoch(),
+			EndsDelegation: &corev1alpha1.EndedDelegation{AssignmentUid: delegation.GetAssignmentUid(), UpToEpoch: delegation.GetUpToEpoch()}})
+	})
+
 	// stage publishes the volume to a new attachment, authorizes h for it
 	// (its first and only binding) and stages it there with the credential
 	// that answers, as core's volumeprovider and computelet do; it returns
@@ -450,8 +462,8 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	// the outcome that the backend took from it.
 	stage := func(h *host, epoch int64, mode corev1alpha1.GrantMode) (*machinev1alpha1.Volume, string, func() corev1alpha1.ReleaseOutcome) {
 		t.Helper()
-		att := unique("att")
-		pub, err := vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode})
+		att := fmt.Sprintf("%s.%d", delegation.GetBaseAttachmentId(), epoch)
+		pub, err := vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Delegation: cell})
 		if err != nil {
 			t.Fatalf("Publish at epoch %d: %v", epoch, err)
 		}
@@ -461,7 +473,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		auth, err := vr.AuthorizeHost(ctx, &volumeruntimev1alpha1.AuthorizeHostRequest{
 			AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode,
 			Host: h.incarnation(), Addresses: []string{h.addr}, CellUid: cellUID,
-			InstanceUid: unique("instance"), MachineEpoch: epoch, BindingRevision: bindingRevision,
+			InstanceUid: unique("instance"), MachineEpoch: epoch, BindingRevision: bindingRevision, Delegation: cell,
 		})
 		if err != nil {
 			t.Fatalf("AuthorizeHost of %s at epoch %d: %v", h.name, epoch, err)
@@ -491,7 +503,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 				}
 			}
 			resp, err := vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch,
-				Statements: []*corev1alpha1.SignedStatement{un.GetStatement()}})
+				Statements: []*corev1alpha1.SignedStatement{un.GetStatement()}, Delegation: cell})
 			if err != nil {
 				return 0, fmt.Errorf("Unpublish: %w", err)
 			}
@@ -538,9 +550,9 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		return &machinev1alpha1.MachineRef{Id: unique("m"), MachineId: mid, Epoch: epoch}
 	}
 
-	// Epoch 1 on hostA; the guest counts.
-	m1 := ref(1)
-	root1, att1, release1 := stage(a, 1, active)
+	// Epoch 2 on hostA; the guest counts.
+	m1 := ref(2)
+	root1, att1, release1 := stage(a, 2, active)
 	create(a, m1, active, spec(root1))
 	a.wait(t, m1.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	conA := a.exec(t, m1)
@@ -553,13 +565,13 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	// The counter writes on before the move.
 	conA.advances(t, conA.counter(t)+10)
 
-	// Live to hostB at epoch 2: the target is staged read-only and receives
+	// Live to hostB at epoch 3: the target is staged read-only and receives
 	// paused. Then the source goes: its machine is deleted and its host lets go
 	// of the volume. Only after that does the storage go over
 	// (VolumeRuntime.Promote, then VolumePlugin.Promote), and last the guest
 	// (MachineRuntime.Promote), as core orders them.
-	m2 := ref(2)
-	root2, att2, release2 := stage(b, 2, target)
+	m2 := ref(3)
+	root2, att2, release2 := stage(b, 3, target)
 	create(b, m2, target, spec(root2))
 	b.wait(t, m2.Id, "AWAITING_MIGRATION", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
 	prep, err := b.mr.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: m2, AttemptId: "e2e-attempt-1"})
@@ -592,8 +604,8 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 
 	// The storage does not go over while the source holds it.
 	promoteVolume := func() (*volumeruntimev1alpha1.PromoteResponse, error) {
-		return vr.Promote(ctx, &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2,
-			Host: b.incarnation(), BindingRevision: bindingRevision})
+		return vr.Promote(ctx, &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 3,
+			Host: b.incarnation(), BindingRevision: bindingRevision, Delegation: cell})
 	}
 	if _, err := promoteVolume(); eristatus.Reason(err) != eristatus.ReasonReleaseRequired {
 		t.Fatalf("VolumeRuntime.Promote beside the source: %v, want RELEASE_REQUIRED", err)
@@ -621,11 +633,11 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtimePromote := time.Since(t0)
-	if w := promoted.GetPreviousWriter(); w.GetAttachmentId() != att1 || w.GetEpoch() != 1 || w.GetFenced() || w.GetOutcome() != flushed {
-		t.Fatalf("the writer before the target: %v, want %s at epoch 1, not fenced, FLUSHED", w, att1)
+	if w := promoted.GetPreviousWriter(); w.GetAttachmentId() != att1 || w.GetEpoch() != 2 || w.GetFenced() || w.GetOutcome() != flushed {
+		t.Fatalf("the writer before the target: %v, want %s at epoch 2, not fenced, FLUSHED", w, att1)
 	}
 	t0 = time.Now()
-	if _, err := b.vn.Promote(ctx, &volumepluginv1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Host: b.incarnation()}); err != nil {
+	if _, err := b.vn.Promote(ctx, &volumepluginv1alpha1.PromoteRequest{AttachmentId: att2, VolumeId: vol, Epoch: 3, Host: b.incarnation()}); err != nil {
 		t.Fatal(err)
 	}
 	pluginPromote := time.Since(t0)
@@ -657,14 +669,14 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		machinePromote.Round(time.Millisecond), resumed.Sub(succeeded).Round(time.Millisecond))
 	notFenced(t, rt, vol)
 
-	// Live back to hostA at epoch 3, cancelled before the hand-off: the
+	// Live back to hostA at epoch 4, cancelled before the hand-off: the
 	// migration stream is slowed by policing hostA's ingress to 40 Mbit/s.
 	if out, err := exec.Command("sh", "-c", "tc qdisc add dev eth1 handle ffff: ingress && tc filter add dev eth1 parent ffff: protocol ip u32 match u32 0 0 police rate 40mbit burst 256k drop").CombinedOutput(); err != nil {
 		t.Fatalf("slowing hostA's ingress: %v: %s", err, out)
 	}
 	t.Cleanup(func() { _ = exec.Command("tc", "qdisc", "del", "dev", "eth1", "ingress").Run() })
-	m3 := ref(3)
-	root3, _, release3 := stage(a, 3, target)
+	m3 := ref(4)
+	root3, _, release3 := stage(a, 4, target)
 	create(a, m3, target, spec(root3))
 	a.wait(t, m3.Id, "AWAITING_MIGRATION", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
 	prep, err = a.mr.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: m3, AttemptId: "e2e-attempt-2"})
@@ -709,7 +721,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	n2 := conB.advances(t, n1)
 	t.Logf("counter on hostB after the rollback: %d, then %d", n1, n2)
 
-	// Offline to hostA at epoch 4: stop, release, a new epoch.
+	// Offline to hostA at epoch 5: stop, release, a new epoch.
 	from := len(conB.output())
 	if _, err := b.mr.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: m2, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
 		t.Fatal(err)
@@ -723,8 +735,8 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	if got := release2(); got != flushed {
 		t.Fatalf("the release of the stopped machine's volume: %v, want FLUSHED", got)
 	}
-	m4 := ref(4)
-	root4, _, _ := stage(a, 4, active)
+	m4 := ref(5)
+	root4, _, _ := stage(a, 5, active)
 	create(a, m4, active, spec(root4))
 	a.wait(t, m4.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	conA4 := a.exec(t, m4)

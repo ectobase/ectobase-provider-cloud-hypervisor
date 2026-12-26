@@ -246,6 +246,9 @@ func (t *targetRelay) handle(raw net.Conn) {
 		return
 	}
 	if err := t.cfg.Claimed(attempt); err != nil {
+		// Before the answer: the source of the bound attempt may come at once.
+		_ = vmm.Close()
+		t.release()
 		why := "the target cannot record the claim"
 		if errors.Is(err, ErrOtherAttempt) {
 			why = ErrOtherAttempt.Error()
@@ -255,8 +258,6 @@ func (t *targetRelay) handle(raw net.Conn) {
 		}
 		_, _ = io.WriteString(c, "ERR "+why+"\n")
 		_ = c.Close()
-		_ = vmm.Close()
-		t.release()
 		return
 	}
 	_ = t.ln.Close() // no more claims

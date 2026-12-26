@@ -12,3 +12,5 @@ machineruntime:
   systemdBus: private
   flags:
     disable-live-migration: false
+    # The provider for local ephemeral disks.
+    vm-writable-paths: /var/lib/ectobase/local-ephemeral/disks

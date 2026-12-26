@@ -177,8 +177,11 @@ func validateDevices(spec *machinev1alpha1.MachineSpec) error {
 // --vm-writable-paths, /dev/null). A path the runtime cannot see is taken
 // for a block device: the VM runs as a host unit and may see devices the
 // runtime does not (the runtime in a pod without the host's /dev, a krbd
-// mapping in the host's). If it is not one after all, the VMM's open
-// fails visibly; buffered writes to shared storage never happen.
+// mapping in the host's). So buffered writes to shared storage never happen.
+// A file that the runtime cannot see works too, but the VMM (v55) then gives
+// the guest a disk whose logical blocks are at least as large as the file's
+// direct I/O alignment. That can be 4096 bytes, and an image partitioned for
+// 512 does not boot from it.
 func direct(path string) bool {
 	fi, err := os.Stat(path)
 	return err != nil || fi.Mode()&os.ModeDevice != 0 && fi.Mode()&os.ModeCharDevice == 0

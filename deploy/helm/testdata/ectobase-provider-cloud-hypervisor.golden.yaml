@@ -106,6 +106,7 @@ spec:
             - "--state-dir=/var/lib/ectobase-ch"
             - "--systemd-private=true"
             - "--unit-prefix=ectobase-vm-"
+            - "--vm-writable-paths=/var/lib/ectobase/local-ephemeral/disks"
           env:
             - name: HOST_IP
               valueFrom:
@@ -150,6 +151,10 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/ectobase-ch
+            - name: vm-writable-0
+              mountPath: /var/lib/ectobase/local-ephemeral/disks
+              readOnly: true
+              mountPropagation: HostToContainer
             - name: migration-tls
               mountPath: /etc/ectobase/migration
               readOnly: true
@@ -178,6 +183,11 @@ spec:
           hostPath:
             path: /run/systemd/transient
             type: DirectoryOrCreate
+        # Not created: its owner does that, with the rights that it needs.
+        - name: vm-writable-0
+          hostPath:
+            path: /var/lib/ectobase/local-ephemeral/disks
+            type: Directory
         # Both are optional: without them the daemon still serves the VMs
         # that the host has, and the host says that it has no CAs yet.
         - name: migration-tls
@@ -314,6 +324,7 @@ spec:
             - "--state-dir=/var/lib/ectobase-ch"
             - "--systemd-private=true"
             - "--unit-prefix=ectobase-vm-"
+            - "--vm-writable-paths=/var/lib/ectobase/local-ephemeral/disks"
           env:
             - name: HOST_IP
               valueFrom:
@@ -358,6 +369,10 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/ectobase-ch
+            - name: vm-writable-0
+              mountPath: /var/lib/ectobase/local-ephemeral/disks
+              readOnly: true
+              mountPropagation: HostToContainer
             - name: migration-tls
               mountPath: /etc/ectobase/migration
               readOnly: true
@@ -386,6 +401,11 @@ spec:
           hostPath:
             path: /run/systemd/transient
             type: DirectoryOrCreate
+        # Not created: its owner does that, with the rights that it needs.
+        - name: vm-writable-0
+          hostPath:
+            path: /var/lib/ectobase/local-ephemeral/disks
+            type: Directory
         # Both are optional: without them the daemon still serves the VMs
         # that the host has, and the host says that it has no CAs yet.
         - name: migration-tls

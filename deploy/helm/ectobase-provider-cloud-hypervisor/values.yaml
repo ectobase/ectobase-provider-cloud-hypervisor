@@ -62,6 +62,9 @@ machineruntime:
     slice: ectobase-vms.slice
     state-dir: /var/lib/ectobase-ch
     unit-prefix: ectobase-vm-
+    # Comma-separated. The daemon's pod mounts each of them, read-only and at the
+    # same path, to tell a file from a block device. It waits while one is
+    # missing on its host.
     vm-writable-paths: ""
   extraArgs: []
   # The daemon's and its init container's. The VMs run in the host's units,

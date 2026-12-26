@@ -264,6 +264,46 @@ func TestChartInstallHostSeesTheTransientUnits(t *testing.T) {
 	t.Errorf("no volume %v", mount["name"])
 }
 
+// The pod sees the files that the VMs write, and nothing around them, so that the
+// daemon does not take one for a block device. A path that the host lacks is not made.
+func TestChartMountsTheWritablePaths(t *testing.T) {
+	for _, tt := range []struct {
+		value string
+		want  []string
+	}{
+		{"", nil},
+		{`/srv/disks\,/data\,/data`, []string{"/srv/disks", "/data"}},
+		{"{/srv/disks,/data}", []string{"/srv/disks", "/data"}},
+	} {
+		spec := podSpec(t, "--set", "machineruntime.flags.vm-writable-paths="+tt.value)
+		paths := map[any]any{}
+		vols, _ := spec["volumes"].([]any)
+		for _, v := range vols {
+			vm := v.(map[string]any)
+			if at(vm, "hostPath", "type") == "Directory" {
+				paths[vm["name"]] = at(vm, "hostPath", "path")
+			}
+		}
+		c := charttest.Container(t, map[string]any{"spec": map[string]any{"template": map[string]any{"spec": spec}}}, "machineruntime")
+		var got []string
+		mounts, _ := c["volumeMounts"].([]any)
+		for _, m := range mounts {
+			mm := m.(map[string]any)
+			path, ok := paths[mm["name"]]
+			if !ok {
+				continue
+			}
+			if mm["mountPath"] != path || mm["readOnly"] != true || mm["mountPropagation"] != "HostToContainer" {
+				t.Errorf("%q: the mount %v of the host's %v", tt.value, mm, path)
+			}
+			got = append(got, path.(string))
+		}
+		if !slices.Equal(got, tt.want) || len(paths) != len(tt.want) {
+			t.Errorf("%q: mounts %v of the volumes %v, want %v", tt.value, got, paths, tt.want)
+		}
+	}
+}
+
 // Each host has a Deployment of its own, on its node, and mounts only its own key. What
 // the daemon reads for migrations is mounted as directories, so that it changes in the
 // running pod.

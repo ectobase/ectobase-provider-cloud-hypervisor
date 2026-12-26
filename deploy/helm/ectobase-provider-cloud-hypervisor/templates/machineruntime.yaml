@@ -33,6 +33,11 @@
 {{- fail "machineruntime.systemdBus must be \"system\" or \"private\"" }}
 {{- end }}
 {{- $state := get $flags "state-dir" }}
+{{- $writable := get $flags "vm-writable-paths" }}
+{{- if not (kindIs "slice" $writable) }}
+{{- $writable = splitList "," (toString $writable) }}
+{{- end }}
+{{- $writable = $writable | compact | uniq }}
 {{- $seen := dict }}
 {{- range $h := $v.hosts }}
 {{- $name := required "machineruntime.hosts[].name is required" $h.name }}
@@ -169,6 +174,12 @@ spec:
               readOnly: true
             - name: state
               mountPath: {{ $state }}
+            {{- range $i, $p := $writable }}
+            - name: vm-writable-{{ $i }}
+              mountPath: {{ $p }}
+              readOnly: true
+              mountPropagation: HostToContainer
+            {{- end }}
             {{- if $live }}
             - name: migration-tls
               mountPath: {{ $tlsDir }}
@@ -199,6 +210,13 @@ spec:
           hostPath:
             path: /run/systemd/transient
             type: DirectoryOrCreate
+        {{- range $i, $p := $writable }}
+        # Not created: its owner does that, with the rights that it needs.
+        - name: vm-writable-{{ $i }}
+          hostPath:
+            path: {{ $p }}
+            type: Directory
+        {{- end }}
         {{- if $live }}
         # Both are optional: without them the daemon still serves the VMs
         # that the host has, and the host says that it has no CAs yet.

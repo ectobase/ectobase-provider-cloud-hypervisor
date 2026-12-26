@@ -216,6 +216,8 @@ The VM and relay units run under systemd's sandboxing:
 A **file-backed `block_path`** must be under one of the writable paths,
 or the guest cannot write it: name its directory in `--vm-writable-paths`.
 The disks of the provider for local ephemeral disks are such files.
+The chart also mounts each of these paths into the daemon's pod, read-only and
+at the same path, and the pod waits while one is missing on its host.
 Block devices need nothing, as long as their driver was loaded first.
 
 **Load `rbd` at boot on a host with krbd volumes.** systemd resolves
@@ -396,10 +398,15 @@ VM config names relatively:
   the daemon started. `make test-vm-durable-writes` tests what it promises.
 - **The daemon need not see the device.** The VMM runs as a host unit, and
   the daemon may run where the host's `/dev` is not mounted (the chart's
-  pod). A `block_path` the daemon cannot see is opened `O_DIRECT` as a
-  block device; if it is not one, the VMM's open fails. Only a path the
-  daemon sees to be something else (a file-backed volume, which must be
-  under `--vm-writable-paths`) is opened through the page cache.
+  pod). A `block_path` the daemon cannot see is taken for a block device
+  and opened `O_DIRECT`. Only a path the daemon sees to be something else
+  (a file-backed volume, which must be under `--vm-writable-paths`) is
+  opened through the page cache.
+- **The daemon must see a file-backed volume.** cloud-hypervisor opens a file
+  `O_DIRECT` too, but the guest's disk then has logical blocks of at least
+  the file's direct I/O alignment. On XFS that can be 4096 bytes for a file
+  cloned from an image, and an image partitioned for 512-byte blocks does not
+  boot from such a disk.
 - **vhost-user-blk volumes** work for create, hot-plug, power and offline
   migration. **They do not live-migrate**: PrepareMigration and Migrate
   answer `UNSUPPORTED` ("vhost-user-blk live migration unsupported").

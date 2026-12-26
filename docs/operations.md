@@ -902,7 +902,7 @@ cloud-hypervisor answers it from a copy taken when the send started.
 | Evidence | Phase |
 |---|---|
 | `complete-acked`, or the VMM's `migration-finished` event | SUCCEEDED |
-| `complete-forwarded` without `complete-acked` | RUNNING; once the relay is stranded or gone, or after a minute without an answer, with a message naming `compute.ectobase.dev/recover` |
+| `complete-forwarded` without `complete-acked` | RUNNING; once the relay is stranded or gone, or after a minute without an answer, with a message that says what to do; if the VMM is gone too, core recovers the VM by itself |
 | no `complete-forwarded`, relay unit running | RUNNING (Complete may still come) |
 | no `complete-forwarded`, relay ended, VMM gone | FAILED ("Complete never reached the target") |
 | no `complete-forwarded`, relay ended, VMM still sending | RUNNING |
@@ -910,7 +910,7 @@ cloud-hypervisor answers it from a copy taken when the send started.
 | the same, but its events show that the send's pause failed (`pausing`, then the send's end) | FAILED, or CANCELLED after a CancelMigration, and the machine `PAUSED` (*A guest that stands still*) |
 | the same, but its events do not say | RUNNING, after a few seconds with the operator's message; nothing is done to the VM |
 | no `complete-forwarded`, relay ended, VM `Paused` | RUNNING (cloud-hypervisor resumes after a failed send) |
-| no `complete-forwarded`, relay ended, VM `Created` or none, after `migration-starting`, unless its events show it shut down after the send had failed (then FAILED) | RUNNING with the operator's message (never FAILED: the VM may have been handed over) |
+| no `complete-forwarded`, relay ended, VM `Created` or none, after `migration-starting`, unless its events show it shut down after the send had failed (then FAILED) | RUNNING (never FAILED: the VM may have been handed over), and core recovers the VM by itself |
 | VM `Created` or none, with no `migration-starting` since the send | FAILED (the guest powered off first) |
 
 FAILED and CANCELLED say that nothing was handed over and never will be
@@ -974,13 +974,21 @@ and one of these messages:
   runs, roll it forward (ectobase-ch-machineruntime roll-forward);
   otherwise (also when the target VMM died after the receive) kill the
   target VMM, then resolve it with compute.ectobase.dev/recover";
-- "… the source VMM is gone (…): the target may hold the guest, paused;
-  …";
+- "… the source VMM is gone (…): core recovers the VM from its volumes by
+  itself, unless it is rolled forward before …";
 - "… and the source resumed the guest: both hosts may have run it; the
   source VMM is frozen now; …".
 
-Core keeps waiting: the source's word is definitive, and neither time nor
-silence is an answer. The guest's memory may now be on the target alone,
+**If the source VMM is gone, there is nothing you have to do.** The source's host
+sees that its machine ended and asks core for the recovery, 30 seconds later: the
+VM starts again from its volumes, at a new epoch, and the target is given up. Only if
+you want to keep the guest's memory, roll forward (below) before that. The same goes
+for a source whose VMM has no VM any more, or one that is `Created`, though Complete
+never reached the target: only its recovery is left.
+
+As long as the source VMM is there, frozen, core keeps waiting: the source's word is
+definitive, and neither time nor silence is an answer. The guest's memory may now
+be on the target alone,
 paused: the target never resumes it without a Promote, and core promotes
 only after the source's SUCCEEDED.
 
@@ -1057,13 +1065,14 @@ grants still being listed. So:
    is no longer `active`. If the target host cannot be reached, fence it
    or power it off (out of band: IPMI, the hypervisor, the switch port)
    before going on.
-2. Annotate the Machine with `compute.ectobase.dev/recover: "<N>"`, where
-   `<N>` is the Machine's `status.epoch` (the source's epoch). Core's
-   recovery then:
+2. Annotate the Machine in central with `compute.ectobase.dev/recover: "<N>"`,
+   where `<N>` is its `status.epoch` there. The epoch in the names of the
+   cell's instances may be higher: a cell counts on from it by itself. The
+   annotation takes the RBAC verb `recover` on `machines`. Core's recovery then:
    - ends the migration;
-   - fences epoch N, whose grants are the source's, and the burned
-     target epochs above it;
-   - advances the Machine to a new epoch, skipping the burned target epoch.
+   - fences epoch N and every one above it that was given out, so the source's
+     and the target's;
+   - starts the Machine at a new epoch above all of them.
 
 The guest restarts on a new placement from its volumes; anything only in
 memory is lost. If the source guest resumed after the send (the third

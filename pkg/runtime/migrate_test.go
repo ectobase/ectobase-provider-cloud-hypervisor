@@ -388,7 +388,7 @@ func TestSendOutcome(t *testing.T) {
 			vmm: fakeVMM{cancel: 204, state: "Paused"}, want: phRunning, wantFreeze: true, wantMessage: "compute.ectobase.dev/recover"},
 		{name: "forwarded without an ack, the relay gone, CH resumed and failed", events: []string{starting, failed}, markers: markers{true, false, false}, relay: exited(0, 9), unit: running,
 			vmm: fakeVMM{cancel: 409, state: "Running"}, want: phRunning, wantFreeze: true, wantMessage: "compute.ectobase.dev/recover"},
-		{name: "forwarded without an ack, the VMM exited 1", events: []string{starting}, markers: markers{true, false, false}, relay: exited(1, 0), unit: exited(1, 0), want: phRunning, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "forwarded without an ack, the VMM exited 1", events: []string{starting}, markers: markers{true, false, false}, relay: exited(1, 0), unit: exited(1, 0), want: phRunning, wantMessage: "by itself"},
 		{name: "forwarded without an ack, after a cancel", events: []string{starting, cancelled}, markers: markers{true, false, false}, relay: gone, unit: running,
 			vmm: fakeVMM{cancel: 409, state: "Running"}, cancelRequested: true, want: phRunning, wantFreeze: true, wantMessage: "compute.ectobase.dev/recover"},
 		// Not forwarded, but the relay may still forward Complete.
@@ -412,8 +412,8 @@ func TestSendOutcome(t *testing.T) {
 		{name: "the send never started, a cancel requested", relay: gone, unit: running, vmm: fakeVMM{cancel: 409, state: "Running"}, cancelRequested: true, want: phCancelled, wantCancel: true},
 		{name: "failed, the guest still paused", events: []string{starting, failed}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Paused"}, want: phRunning, wantCancel: true},
 		// I1: a VM handed over (Created) or gone (404) is never FAILED.
-		{name: "probe, 409, Created", events: []string{starting}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Created"}, want: phRunning, wantCancel: true, wantMessage: "compute.ectobase.dev/recover"},
-		{name: "probe, 409, no VM", events: []string{starting}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409}, want: phRunning, wantCancel: true, wantMessage: "compute.ectobase.dev/recover"},
+		{name: "probe, 409, Created", events: []string{starting}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Created"}, want: phRunning, wantCancel: true, wantMessage: "by itself"},
+		{name: "probe, 409, no VM", events: []string{starting}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409}, want: phRunning, wantCancel: true, wantMessage: "by itself"},
 		// The freeze (spec §9.17): a VMM whose Complete went out stays frozen
 		// until the OK is in its connection.
 		{name: "acked and delivered, the relay gone before it thawed", events: []string{starting}, markers: markers{true, true, true}, relay: gone, unit: frozen, want: phSucceeded, wantThaw: true},

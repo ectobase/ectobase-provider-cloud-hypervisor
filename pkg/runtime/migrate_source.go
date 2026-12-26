@@ -51,6 +51,10 @@ const msgUnanswered = "Complete was forwarded to the target and its answer never
 const resolveForwarded = "if the target has migration-receive-finished and its VMM still runs, roll it forward (ectobase-ch-machineruntime roll-forward); " +
 	"otherwise (also when the target VMM died after the receive) kill the target VMM, then resolve it with compute.ectobase.dev/recover"
 
+// recoversItself ends the message of a source that ended: its host asks core for the
+// recovery, which needs no order then.
+const recoversItself = "core recovers the VM from its volumes by itself"
+
 // relayWait bounds the waits for a relay: that it takes its config, and its socket.
 var relayWait = 10 * time.Second
 
@@ -511,7 +515,7 @@ func (s *Server) sendOutcome(ctx context.Context, id string, m *vmstate.Migratio
 		// The guest powered off before the send: nothing was sent.
 		return outcome{phase: phaseFailed, message: "the VM is not running: the send never started"}
 	case errors.Is(err, chapi.ErrNotCreated):
-		return outcome{message: "the VMM has no VM though Complete never reached the target; resolve it with compute.ectobase.dev/recover"}
+		return outcome{message: "the VMM has no VM though Complete never reached the target; " + recoversItself}
 	case err != nil:
 		return outcome{}
 	case info.State == chapi.StateRunning && runs == vcpusRun:
@@ -527,7 +531,7 @@ func (s *Server) sendOutcome(ctx context.Context, id string, m *vmstate.Migratio
 		}
 		return outcome{message: msgVcpusUnknown}
 	case info.State == chapi.StateCreated:
-		return outcome{message: "the VM is Created though Complete never reached the target; resolve it with compute.ectobase.dev/recover"}
+		return outcome{message: "the VM is Created though Complete never reached the target; " + recoversItself}
 	}
 	// Paused: the VMM resumes the guest after a failed send.
 	return outcome{}
@@ -566,7 +570,8 @@ func (s *Server) unanswered(ctx context.Context, id, dir string, relay, unit lau
 			"both hosts may have run it; the source VMM is frozen now; resolve it with compute.ectobase.dev/recover"}
 	case unit.State != launcher.Running:
 		return outcome{message: "Complete was forwarded to the target and its answer never came back; the source VMM is gone (" +
-			exitString(unit) + "): the target may hold the guest, paused; resolve it: " + resolveForwarded}
+			exitString(unit) + "): " + recoversItself + ", unless it is rolled forward before (ectobase-ch-machineruntime roll-forward), " +
+			"which needs a target that has migration-receive-finished and whose VMM still runs"}
 	}
 	return outcome{message: msgUnanswered}
 }

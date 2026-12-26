@@ -217,7 +217,8 @@ A **file-backed `block_path`** must be under one of the writable paths,
 or the guest cannot write it: name its directory in `--vm-writable-paths`.
 The disks of the provider for local ephemeral disks are such files.
 The chart also mounts each of these paths into the daemon's pod, read-only and
-at the same path, and the pod waits while one is missing on its host.
+at the same path. The pod waits while one is missing, and the daemon stays off
+that host with it: list a directory only if every host of the release has it.
 Block devices need nothing, as long as their driver was loaded first.
 
 **Load `rbd` at boot on a host with krbd volumes.** systemd resolves

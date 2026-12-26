@@ -616,3 +616,139 @@ func TestRefCarriesThePrivateSocket(t *testing.T) {
 		t.Fatalf("json = %s", got)
 	}
 }
+
+// stuckConn is a manager with one unit whose processes ended while it was frozen or
+// thawed, as systemd 262 behaves: a stop job ends as "frozen" until the unit's freezer
+// state is "running", a "thawing" unit refuses another thaw, and without a cgroup freeze
+// and thaw take effect at once.
+type stuckConn struct {
+	*fakeConn
+	unit string
+}
+
+func newStuckConn(unit, state, cgroup string, pid uint32, tasks uint64) *stuckConn {
+	f := newFakeConn()
+	f.unit[unit] = map[string]any{"LoadState": "loaded", "ActiveState": "active", "SubState": "exited", "FreezerState": state}
+	f.service[unit] = map[string]any{"Slice": DefaultSlice, "MainPID": pid, "ControlGroup": cgroup, "TasksCurrent": tasks}
+	return &stuckConn{fakeConn: f, unit: unit}
+}
+
+func (c *stuckConn) set(state string) { c.fakeConn.unit[c.unit]["FreezerState"] = state }
+
+func (c *stuckConn) state() any { return c.fakeConn.unit[c.unit]["FreezerState"] }
+
+func (c *stuckConn) StopUnitContext(_ context.Context, name, _ string, ch chan<- string) (int, error) {
+	if c.state() != "running" {
+		ch <- "frozen"
+		return 1, nil
+	}
+	c.stopped = append(c.stopped, name)
+	delete(c.fakeConn.unit, c.unit)
+	delete(c.service, c.unit)
+	ch <- "done"
+	return 1, nil
+}
+
+func (c *stuckConn) FreezeUnit(_ context.Context, unit string) error {
+	c.frozen = append(c.frozen, unit)
+	c.set("frozen")
+	return nil
+}
+
+func (c *stuckConn) ThawUnit(_ context.Context, unit string) error {
+	if c.state() == "thawing" {
+		return godbus.Error{Name: "org.freedesktop.systemd1.UnitBusy"}
+	}
+	c.thawed = append(c.thawed, unit)
+	c.set("running")
+	return nil
+}
+
+// A unit whose processes ended while they were frozen or thawed stops, whatever its freezer
+// state says, and nothing is left of it.
+func TestAUnitThatEndedInTheFreezerStops(t *testing.T) {
+	const unit = "ectobase-vm-m.service"
+	for _, state := range []string{"thawing", "freezing", "frozen"} {
+		for name, end := range map[string]func(*Systemd) error{
+			"Stop": func(s *Systemd) error { return s.Stop(t.Context(), "m") },
+			"Kill": func(s *Systemd) error { return s.Kill(t.Context(), "m") },
+		} {
+			c := newStuckConn(unit, state, "", 0, noCgroup)
+			s := newSystemd(c, SystemdOptions{})
+			if st, err := s.Status(t.Context(), "m"); err != nil || st.State != Exited || st.Frozen {
+				t.Errorf("Status of a unit that is %s: %+v, %v; want exited", state, st, err)
+			}
+			if err := end(s); err != nil || !slices.Equal(c.stopped, []string{unit}) {
+				t.Errorf("%s of a unit that is %s: %v, stopped %v", name, state, err, c.stopped)
+			}
+			if st, err := s.Status(t.Context(), "m"); err != nil || st.State != Unknown {
+				t.Errorf("after %s: %+v, %v", name, st, err)
+			}
+		}
+	}
+}
+
+// As long as systemd does not say that no process is left, a unit in that state is not
+// touched, and Stop and Kill fail.
+func TestAUnitInTheFreezerWithAProcessLeftDoesNotStop(t *testing.T) {
+	const unit, cgroup = "ectobase-vm-m.service", "/ectobase-vms.slice/ectobase-vm-m.service"
+	for name, c := range map[string]*stuckConn{
+		"a cgroup with a task": newStuckConn(unit, "thawing", cgroup, 0, 1),
+		"a cgroup":             newStuckConn(unit, "thawing", cgroup, 0, 0),
+		"a main process":       newStuckConn(unit, "thawing", "", 4711, noCgroup),
+	} {
+		s := newSystemd(c, SystemdOptions{})
+		if err := s.Stop(t.Context(), "m"); err == nil {
+			t.Errorf("%s: Stop succeeded", name)
+		}
+		if err := s.Kill(t.Context(), "m"); err == nil {
+			t.Errorf("%s: Kill succeeded", name)
+		}
+		if len(c.frozen) != 0 || len(c.stopped) != 0 || c.state() != "thawing" {
+			t.Errorf("%s: frozen %v, stopped %v, state %v; want it left alone", name, c.frozen, c.stopped, c.state())
+		}
+	}
+	// Nor is it if systemd does not answer about its processes.
+	c := newStuckConn(unit, "thawing", "", 0, noCgroup)
+	delete(c.service[unit], "MainPID")
+	if err := newSystemd(c, SystemdOptions{}).Stop(t.Context(), "m"); err == nil {
+		t.Error("Stop succeeded without a word on the main process")
+	}
+}
+
+// muteConn never answers a freeze or a thaw. Its unit's processes end at once.
+type muteConn struct{ *stuckConn }
+
+func (c muteConn) FreezeUnit(ctx context.Context, _ string) error { <-ctx.Done(); return ctx.Err() }
+func (c muteConn) ThawUnit(ctx context.Context, _ string) error   { <-ctx.Done(); return ctx.Err() }
+
+// systemd never answers a freeze or a thaw during which the unit's processes end. A thaw has
+// done its work then; a freeze has not.
+func TestAFreezerCallEndsWithTheProcesses(t *testing.T) {
+	c := muteConn{newStuckConn("ectobase-vm-m.service", "thawing", "", 0, noCgroup)}
+	s, ctl := newSystemd(c, SystemdOptions{}), &Control{conn: c, unit: "ectobase-vm-m.service"}
+	if err := s.Thaw(t.Context(), "m"); err != nil {
+		t.Errorf("Thaw: %v", err)
+	}
+	if err := ctl.Thaw(t.Context()); err != nil {
+		t.Errorf("Control.Thaw: %v", err)
+	}
+	if err := s.Freeze(t.Context(), "m"); !errors.Is(err, errEnded) {
+		t.Errorf("Freeze: %v, want errEnded", err)
+	}
+	if err := ctl.Freeze(t.Context()); !errors.Is(err, errEnded) {
+		t.Errorf("Control.Freeze: %v, want errEnded", err)
+	}
+	// So it is for a process that a signal ended.
+	c.fakeConn.unit["ectobase-vm-m.service"] = map[string]any{"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed", "FreezerState": "thawing"}
+	if err := s.Thaw(t.Context(), "m"); err != nil {
+		t.Errorf("Thaw of a killed process: %v", err)
+	}
+	// With a process there, only the caller's context ends the wait.
+	c = muteConn{newStuckConn("ectobase-vm-m.service", "thawing", "/a", 1, 1)}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*endedPoll)
+	defer cancel()
+	if err := newSystemd(c, SystemdOptions{}).Thaw(ctx, "m"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Thaw with a process left: %v", err)
+	}
+}

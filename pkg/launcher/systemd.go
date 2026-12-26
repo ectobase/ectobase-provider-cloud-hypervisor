@@ -315,6 +315,8 @@ func (s *Systemd) Stop(ctx context.Context, id string) error {
 		return err
 	}
 	unit := s.Unit(id)
+	// If this fails, so does the stop job, and Stop is repeated.
+	_ = s.call(ctx, func(c dbusConn) error { return unstick(ctx, c, unit) })
 	ch := make(chan string, 1)
 	if err := s.call(ctx, func(c dbusConn) error {
 		_, err := c.StopUnitContext(ctx, unit, "replace", ch)
@@ -364,7 +366,7 @@ func (s *Systemd) Kill(ctx context.Context, id string) error {
 	// stop job fails ("frozen") until then. Thawed after the SIGKILL, they
 	// run no more code of their own. A unit not frozen (or gone) refuses the
 	// thaw, which is fine.
-	_ = s.call(ctx, func(c dbusConn) error { return c.ThawUnit(ctx, unit) })
+	_ = s.call(ctx, func(c dbusConn) error { return freezer(ctx, c, unit, c.ThawUnit) })
 	// A process that SIGKILL ends is gone at once. systemd's stop job waits
 	// four times StopTimeout for one that it does not.
 	sctx, cancel := context.WithTimeout(ctx, s.o.StopTimeout)
@@ -374,6 +376,68 @@ func (s *Systemd) Kill(ctx context.Context, id string) error {
 		return fmt.Errorf("%s: %w: it did not end within %s", unit, ErrLeft, s.o.StopTimeout)
 	}
 	return err
+}
+
+// errEnded: a unit's processes ended while they were frozen or thawed.
+var errEnded = errors.New("the unit's processes ended meanwhile")
+
+// endedPoll is how often freezer looks whether the unit's processes ended.
+const endedPoll = 100 * time.Millisecond
+
+// freezer calls do, FreezeUnit or ThawUnit of c, on unit. systemd answers once the kernel
+// says that the unit's cgroup is frozen, or thawed. If the last process ends first, systemd
+// removes the cgroup, never hears that, and never answers: that is errEnded.
+func freezer(ctx context.Context, c dbusConn, unit string, do func(context.Context, string) error) error {
+	dctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- do(dctx, unit) }()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(endedPoll):
+			if ended, err := noProcess(ctx, c, unit); err == nil && ended {
+				return errEnded
+			}
+		}
+	}
+}
+
+// noProcess reports whether systemd itself says that the loaded unit's process ended (its
+// unit is "exited", or "failed" after a signal) and that no process is left: it has no cgroup
+// any more, which systemd gives up only once it is empty.
+func noProcess(ctx context.Context, c dbusConn, unit string) (bool, error) {
+	u, err := c.GetUnitPropertiesContext(ctx, unit)
+	if err != nil || u["SubState"] != "exited" && u["SubState"] != "failed" {
+		return false, err
+	}
+	p, err := c.GetUnitTypePropertiesContext(ctx, unit, "Service")
+	if err != nil {
+		return false, err
+	}
+	return p["MainPID"] == uint32(0) && p["ControlGroup"] == "", nil
+}
+
+// unstick lets a unit stop whose processes ended while they were frozen or thawed (see
+// freezer). It stays "freezing", "frozen" or "thawing" for good then, and systemd starts no
+// stop job for it, nor thaws one that is "thawing". But it can be frozen, and thawed after
+// that: without a cgroup both only set the state, at once. A unit that may still have a
+// process is left alone, and so is a failed one, which stops as it is.
+func unstick(ctx context.Context, c dbusConn, unit string) error {
+	u, err := c.GetUnitPropertiesContext(ctx, unit)
+	if err != nil || u["SubState"] != "exited" || u["FreezerState"] == "running" {
+		return err
+	}
+	if ended, err := noProcess(ctx, c, unit); err != nil || !ended {
+		return err
+	}
+	if u["FreezerState"] == "thawing" {
+		if err := c.FreezeUnit(ctx, unit); err != nil {
+			return err
+		}
+	}
+	return c.ThawUnit(ctx, unit)
 }
 
 // tasks is the number of threads in a unit's cgroup, by its service
@@ -532,7 +596,7 @@ func (s *Systemd) Freeze(ctx context.Context, id string) error {
 		return err
 	}
 	unit := s.Unit(id)
-	if err := s.call(ctx, func(c dbusConn) error { return c.FreezeUnit(ctx, unit) }); err != nil {
+	if err := s.call(ctx, func(c dbusConn) error { return freezer(ctx, c, unit, c.FreezeUnit) }); err != nil {
 		return fmt.Errorf("freezing %s: %w", unit, err)
 	}
 	return nil
@@ -543,7 +607,7 @@ func (s *Systemd) Thaw(ctx context.Context, id string) error {
 		return err
 	}
 	unit := s.Unit(id)
-	if err := s.call(ctx, func(c dbusConn) error { return c.ThawUnit(ctx, unit) }); err != nil {
+	if err := s.call(ctx, func(c dbusConn) error { return freezer(ctx, c, unit, c.ThawUnit) }); err != nil && !errors.Is(err, errEnded) {
 		return fmt.Errorf("thawing %s: %w", unit, err)
 	}
 	return nil
@@ -578,7 +642,7 @@ func connect(ctx context.Context, user, private bool) (*sd.Conn, error) {
 // Control freezes and thaws one unit by its UnitRef: for a process other
 // than the launcher's (a migration's relay).
 type Control struct {
-	conn *sd.Conn
+	conn dbusConn
 	unit string
 }
 
@@ -593,15 +657,15 @@ func NewControl(ctx context.Context, ref UnitRef) (*Control, error) {
 
 // Freeze freezes the unit; it returns once its processes are frozen.
 func (c *Control) Freeze(ctx context.Context) error {
-	if err := c.conn.FreezeUnit(ctx, c.unit); err != nil {
+	if err := freezer(ctx, c.conn, c.unit, c.conn.FreezeUnit); err != nil {
 		return fmt.Errorf("freezing %s: %w", c.unit, err)
 	}
 	return nil
 }
 
-// Thaw thaws the unit.
+// Thaw thaws the unit. That its processes end as they are thawed is no error.
 func (c *Control) Thaw(ctx context.Context) error {
-	if err := c.conn.ThawUnit(ctx, c.unit); err != nil {
+	if err := freezer(ctx, c.conn, c.unit, c.conn.ThawUnit); err != nil && !errors.Is(err, errEnded) {
 		return fmt.Errorf("thawing %s: %w", c.unit, err)
 	}
 	return nil

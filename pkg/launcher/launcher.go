@@ -123,7 +123,8 @@ type Launcher interface {
 	// Freeze freezes the processes of the unit of id (the cgroup freezer):
 	// they stop where they are, until Thaw; SIGKILL still ends them.
 	Freeze(ctx context.Context, id string) error
-	// Thaw thaws the unit of id.
+	// Thaw thaws the unit of id. That its processes end as they are thawed is
+	// no error.
 	Thaw(ctx context.Context, id string) error
 	// Ref names the unit of id for another process (NewControl).
 	Ref(id string) UnitRef

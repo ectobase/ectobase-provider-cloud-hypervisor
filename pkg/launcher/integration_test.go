@@ -7,9 +7,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -163,5 +166,62 @@ func TestSandboxOnTheUserManager(t *testing.T) {
 	}
 	if st := waitState(t, s, "sandboxed", launcher.Exited); st.ExitCode != 0 || st.Signal != 0 {
 		t.Fatalf("the sandboxed unit: %+v (1: its writable path is not; 2: the rest is writable; 3: no /dev/kvm)", st)
+	}
+}
+
+// A process that ends as it is thawed, as a source VMM does after a migration, or that is
+// killed while it is frozen, leaves nothing of its unit. systemd often misses the end of
+// the thaw then: it does not answer it, and refuses to stop the unit for good.
+func TestAProcessThatEndsAsItIsThawed(t *testing.T) {
+	s := userSystemd(t)
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl := func(id string) *launcher.Control {
+		c, err := launcher.NewControl(t.Context(), s.Ref(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		return c
+	}
+	for i := range 20 {
+		for _, killed := range []bool{false, true} {
+			fifo := filepath.Join(t.TempDir(), "go")
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.OpenFile(fifo, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := fmt.Sprintf("thawed-%d-%v", i, killed)
+			t.Cleanup(func() { _ = s.Kill(context.Background(), id) })
+			if err := s.Start(t.Context(), id, launcher.Spec{Argv: []string{sh, "-c", "read x < " + fifo}}); err != nil {
+				t.Fatal(err)
+			}
+			relay := ctl(id)
+			time.Sleep(20 * time.Millisecond) // until sh reads
+			if err := relay.Freeze(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if !killed {
+				if _, err := f.WriteString("x\n"); err != nil {
+					t.Fatal(err)
+				}
+				if err := relay.Thaw(t.Context()); err != nil {
+					t.Fatalf("%s: Thaw: %v", id, err)
+				}
+				if st := waitState(t, s, id, launcher.Exited); st.ExitCode != 0 || st.Signal != 0 {
+					t.Fatalf("%s: %+v", id, st)
+				}
+			}
+			if err := s.Kill(t.Context(), id); err != nil {
+				t.Fatalf("%s: Kill: %v", id, err)
+			}
+			waitState(t, s, id, launcher.Unknown)
+			_ = f.Close()
+		}
 	}
 }

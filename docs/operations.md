@@ -816,6 +816,16 @@ If it finds the VMM thawed past `complete-forwarded` without
 `Complete` stays frozen until DeleteMachine, which kills it and only then
 thaws its unit. Never thaw it by hand.
 
+**A VMM that ends while it is thawed.** The source VMM ends as soon as it has read
+the OK, often before systemd (seen with 262) heard that its unit is thawed. systemd
+then removes the empty cgroup, never answers the thaw, and shows the unit as
+`thawing` for good, with `SubState=exited`: it refuses to stop it ("Cannot stop
+frozen unit") and to thaw it again. The daemon and the relay know this state. They
+take it for an ended VMM only if systemd says that the unit has no main process and
+no cgroup any more. DeleteMachine then freezes and thaws the unit once more, which
+without a cgroup only sets its state, and stops it as any other. A unit that may still
+have a process is not touched, and DeleteMachine is `UNAVAILABLE` until it is gone.
+
 ### Paused receive and Promote
 
 The received guest executes nothing on the target until a validated

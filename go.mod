@@ -5,8 +5,8 @@ go 1.27.4
 require (
 	github.com/ceph/go-ceph v0.42.1
 	github.com/coreos/go-systemd/v22 v22.7.0
-	github.com/ectobase/ectobase-provider-ceph v0.0.0-20261225115120-059a7d4e1e90
-	github.com/ectobase/ectobase/eri v0.0.0-20261226041719-a3937dbc9b0a
+	github.com/ectobase/ectobase-provider-ceph v0.0.0-20261226165405-5f05e3ec12f5
+	github.com/ectobase/ectobase/eri v0.0.0-20261226180604-8f42d467a7a7
 	github.com/godbus/dbus/v5 v5.2.4
 	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.85.1
@@ -15,6 +15,7 @@ require (
 )
 
 require (
+	github.com/ectobase/ectobase v0.0.0-20261226180604-8f42d467a7a7 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
 	github.com/opencontainers/image-spec v1.1.1 // indirect

@@ -245,6 +245,19 @@ func blockVolume(name, path string) *machinev1alpha1.Volume {
 		Kind: &corev1alpha1.VolumeDevice_BlockPath{BlockPath: path}}}
 }
 
+// fileDisk is a volume on a new, sparse file of size bytes.
+func fileDisk(t *testing.T, name string, size int64) *machinev1alpha1.Volume {
+	t.Helper()
+	path := filepath.Join(chtest.ShortDir(t, "disk-"), name+".raw")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, size); err != nil {
+		t.Fatal(err)
+	}
+	return blockVolume(name, path)
+}
+
 // tapInterface is an interface on a new tap.
 func tapInterface(name string) *machinev1alpha1.Interface {
 	return &machinev1alpha1.Interface{Name: name, Model: "virtio", Mac: "52:54:00:12:34:56",

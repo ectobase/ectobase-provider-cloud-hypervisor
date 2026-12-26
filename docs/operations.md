@@ -15,13 +15,11 @@ Run one per host, next to core's computelet: the computelet's
 |---|---|---|
 | `--endpoint` | `unix:///run/ectobase/eri/machine.sock` | the ERI socket (MachineRuntime and Identity), mode 0600 |
 | `--state-dir` | `/var/lib/ectobase-ch` | `node.json`, and `vm/<id>/` per machine; at most 27 bytes (see *Short paths*) |
-| `--scratch-dir` | `<state-dir>/scratch` | the machines' `EmptyDisk`s, allocated in full; best on a filesystem of its own (see *Scratch disks*) |
-| `--scratch-reserve` | `0` (the larger of 64 MiB and 1 % of the filesystem) | bytes the `EmptyDisk`s leave free when `--scratch-dir` is on `--state-dir`'s filesystem; negative: none (see *Scratch disks*) |
 | `--firmware` | (required) | OVMF-cloud-hypervisor's `CLOUDHV.fd`; resolved through symlinks at startup, and each VM's `firmware.fd` links to the result |
 | `--cloud-hypervisor` | `cloud-hypervisor` on `PATH` | the v55 binary; resolved through symlinks at startup, and the VM units run the result |
 | `--graceful-stop-timeout` | `60s` | POWER_OFF presses the ACPI power button, then stops the VM hard after this (`vm.shutdown`, then a kill). |
 | `--memory-overhead` | `67108864` (64 MiB) | bytes added to a machine's memory for its unit's `MemoryMax` |
-| `--vm-writable-paths` | (none) | comma-separated paths the VMMs may write besides the state and scratch directories: where file-backed `block_path` volumes live (see *Unit sandboxing*) |
+| `--vm-writable-paths` | (none) | comma-separated paths the VMMs may write besides the state directory: where file-backed `block_path` volumes live (see *Unit sandboxing*) |
 | `--no-sandbox` | false | run the VM and relay units without systemd's sandboxing |
 | `--systemd-user` | false | use the calling user's manager (development and tests only) |
 | `--systemd-private` | false | reach the system manager over systemd's private socket, `/run/systemd/private` (root only), instead of the D-Bus system bus: for hosts without a D-Bus broker, such as kind nodes; the relays use the same socket |
@@ -91,9 +89,7 @@ container (`ectobase-ch-install-host`) copies it to the host:
   installed once and never changed: a new version lands beside the old
   one, which running VMs keep using. The image's entrypoint passes
   `--cloud-hypervisor`, `--firmware` and `--relay` at these paths.
-- `--state-dir`, created 0700, mounted at its own path. `--scratch-dir`, a
-  hostPath the kubelet creates 0755, is made 0700 by the daemon at
-  startup.
+- `--state-dir`, created 0700, mounted at its own path.
 
 The init container also removes what earlier versions left in
 `/opt/ectobase`:
@@ -170,13 +166,13 @@ VM unit. Install the relay next to the daemon, or name it with `--relay`.
   it as it is, so `--systemd-user` is for development and tests. In a
   privileged pod, mount the host's `/run/dbus/system_bus_socket`
   (or, with `--systemd-private`, `/run/systemd/private`),
-  `/dev/kvm`, `/dev/net/tun`, the state directory and the scratch
-  directory, and use the host's network namespace. **The paths must be the
-  host's.** The units run on the host, under the host's systemd, in the
-  host's mount namespace, not the container's: the cloud-hypervisor binary
+  `/dev/kvm`, `/dev/net/tun` and the state directory, and use the host's
+  network namespace. **The paths must be the host's.** The units run on the
+  host, under the host's systemd, in the host's mount namespace, not the
+  container's: the cloud-hypervisor binary
   (`--cloud-hypervisor`, as resolved), the relay (`--relay`), the firmware
-  (`--firmware`, as resolved), `--state-dir` and `--scratch-dir` must exist at the same paths on the host as in the container (for
-  example a hostPath mount of `/nix/store` or `/opt/ectobase` at the same
+  (`--firmware`, as resolved) and `--state-dir` must exist at the same paths on
+  the host as in the container (for example a hostPath mount of `/nix/store` or `/opt/ectobase` at the same
   path). A path that exists only in the container makes every VM unit
   fail to start.
 - **`/dev/kvm`**, readable and writable by root.
@@ -209,17 +205,17 @@ The VM and relay units run under systemd's sandboxing:
   `ProtectKernelModules=yes`, `ProtectControlGroups=yes`,
   `RestrictSUIDSGID=yes`, `LockPersonality=yes`, `RestrictRealtime=yes`;
 - `ProtectSystem=strict`: the file system is read-only, but for
-  `ReadWritePaths=`: for a VMM, `--state-dir`, `--scratch-dir` and
-  `--vm-writable-paths`; for a relay, `--state-dir` (its markers). `/dev`,
-  `/proc` and `/sys` keep their own rules. A VMM still connects to the
-  vhost-user sockets wherever they are, and reads the firmware and its
-  binary.
+  `ReadWritePaths=`: for a VMM, `--state-dir` and `--vm-writable-paths`; for a
+  relay, `--state-dir` (its markers). `/dev`, `/proc` and `/sys` keep
+  their own rules. A VMM still connects to the vhost-user sockets wherever
+  they are, and reads the firmware and its binary.
 - `DevicePolicy=closed`: a VMM opens `/dev/kvm`, `/dev/net/tun` and the
   block devices (`DeviceAllow=block-* rw`: a krbd mapping, a disk), besides
   the standard pseudo devices; a relay none.
 
 A **file-backed `block_path`** must be under one of the writable paths,
 or the guest cannot write it: name its directory in `--vm-writable-paths`.
+The disks of the provider for local ephemeral disks are such files.
 Block devices need nothing, as long as their driver was loaded first.
 
 **Load `rbd` at boot on a host with krbd volumes.** systemd resolves
@@ -284,6 +280,11 @@ would kill every VM on the host:
   get past the refusal, as it holds the epochs (tombstones included) that
   keep stale callers stale.
 
+The directory needs a few MiB per machine, and the daemon has to be able to
+write there: nothing else should fill its filesystem. A scratch directory that
+an earlier version left (`<state-dir>/scratch`, or its `--scratch-dir`) can be
+deleted once no VM started by that version runs.
+
 ### What stays, and who removes it
 
 This is the machine runtime's part of core's guide *Who cleans up what*
@@ -291,7 +292,7 @@ This is the machine runtime's part of core's guide *Who cleans up what*
 
 | State | Removed when, and by whom | If it stays |
 |---|---|---|
-| VM unit, relay unit, the directory `vm/<id>` and the scratch disks of a machine | by the daemon, at `DeleteMachine`. A delete that was cut off is finished when core repeats it, or when the daemon starts | a machine that the cell does not know is named in the Host's `foreignMachines`, and an operator ends it: core's guide *Operating a cell* |
+| VM unit, relay unit and the directory `vm/<id>` of a machine | by the daemon, at `DeleteMachine`. A delete that was cut off is finished when core repeats it, or when the daemon starts | a machine that the cell does not know is named in the Host's `foreignMachines`, and an operator ends it: core's guide *Operating a cell* |
 | Unit with this daemon's stamp and without a record | by the daemon, at its start | – |
 | Unit without a stamp, or with another directory's | **stays until an operator stops it.** The daemon only logs it | stop it when nothing needs it |
 | **Epochs of a machine in `node.json`**, with the ids of all that were deleted | never, also not after a reboot. The file grows with every machine that the host ever had, and is written anew at each change | nothing to do. Never delete the file while a unit runs |
@@ -363,7 +364,6 @@ VM config names relatively:
 | vhost-user interface | `if-<name>.sock`, a link to the NetworkPlugin's socket | vhost-user-net |
 | `block_path` volume | `vol-<name>.blk`, a link to the block device or file | virtio-blk, `O_DIRECT` for a block device, or a path the runtime cannot see |
 | `vhost_user_blk_socket` volume | `vol-<name>.sock`, a link to the VolumePlugin's socket | vhost-user-blk |
-| `empty_disk` volume | `vol-<name>.img`, a link to `<scratch-dir>/<id>/vol-<name>.img` | virtio-blk |
 
 - **Taps are passed by descriptor.** A tap interface's device names a tap
   the NetworkPlugin created (multi-queue when `queues` > 1). The daemon opens
@@ -389,7 +389,7 @@ VM config names relatively:
   `O_DIRECT`, on the pinned cloud-hypervisor. It is recorded when the VMM
   opens a disk (boot, hot-plug, a target's Promote), not derived from the
   spec later, and still reported once the VMM is gone. It is false for a
-  file-backed volume, an `EmptyDisk`, vhost-user-blk, a path the daemon can
+  file-backed volume, vhost-user-blk, a path the daemon can
   find neither in `/dev` nor in the host's sysfs (it knows `/dev/<kernel
   name>` and `/dev/mapper/<name>` there), any other cloud-hypervisor
   version, a target before its Promote, and a VM that an earlier version of
@@ -407,73 +407,12 @@ VM config names relatively:
   requests, so a request in flight at the switchover is lost and the
   guest's I/O hangs (`make spike`). Core's `Auto` mode reaches Offline for
   such a machine after its prepare timeout (5 min).
-- **`EmptyDisk` is ephemeral and offline-only.** It is created on first use
-  in `--scratch-dir`, allocated in full, and deleted with the machine (or
-  its detach). See *Scratch disks*. Offline migration and
-  recovery give a fresh one. Core never live-migrates a machine with one
-  (`lifecycle.LiveRefusal`), and the daemon refuses it too (`UNSUPPORTED`,
-  "machine has an EmptyDisk").
 - **Refused** with `UNSUPPORTED`: VF, vDPA and macvtap interfaces, native
   volume connections (`connection`) and encryption at rest. Only a new
   machine's devices are checked: a repeated CreateMachine, which the
   computelet sends every resync, ignores its interfaces and volumes (ERI
   §7.6). After a live migration SUCCEEDED the source's computelet no longer
   stages its volumes and sends their native connections; they pass.
-
-### Scratch disks
-
-An `EmptyDisk` is a file in `<scratch-dir>/<id>/`, linked from the VM's
-directory. The daemon allocates all of its blocks when it creates it
-(`fallocate`), so a guest never finds the host's disk full halfway
-through a write:
-- A disk that does not fit is refused with `RESOURCE_EXHAUSTED` and the
-  ERI reason `INSUFFICIENT_CAPACITY`, and no disk or link is left behind:
-  - **CreateMachine** checks a new machine's `EmptyDisk`s, all together,
-    against the scratch filesystem's free space before it acquires or
-    writes anything: no record, no directory, no unit, no holder. The
-    computelet, finding no machine, rejects the copy, and the host scheduler
-    places it on another host.
-  - **AttachVolume** leaves no disk and no link, and the machine keeps
-    its volumes. Retrying is the caller's to decide. Core's computelet never
-    calls AttachVolume: it sends a machine's volumes with CreateMachine
-    only, so this answer reaches only other ERI clients.
-  - A **repeated CreateMachine** of a machine the host has answers
-    `INSUFFICIENT_CAPACITY` too when its disk does not fit (a Create that
-    a crash interrupted before the allocation, or one of two Creates that
-    both passed the check). The record and the holder stay. The computelet
-    asks GetMachine before it rejects a copy; finding the machine, it
-    reports `Ready=False/InsufficientCapacity` on the instance and
-    retries after its resync interval.
-- Memory is not checked: the guest's memory is a shared mapping the
-  kernel fills as the guest touches it, and the unit's `MemoryMax` is a
-  limit, not a reservation.
-- A scratch filesystem without `fallocate` (`EOPNOTSUPP`) is
-  `FAILED_PRECONDITION`.
-
-**Capacity.** The scratch filesystem needs the sum of the `EmptyDisk`
-sizes of every machine on the host, plus those of the machines being
-created. Scratch disks are not thin: a disk of 100 GiB takes 100 GiB at
-once. Give `--scratch-dir` a filesystem of its own, so scratch disks
-cannot fill the filesystem of `--state-dir` (`node.json`, the records, the
-config disks, the event monitors), which the daemon needs to write. The
-state directory itself needs a few MiB per machine.
-
-The default `--scratch-dir`, `<state-dir>/scratch`, does share it. When
-the two directories have the same device id (`stat`), the daemon logs a
-warning at startup ("the scratch directory shares a filesystem with the
-state directory"), and `EmptyDisk`s leave `--scratch-reserve` bytes free:
-by default the larger of 64 MiB and 1 % of the filesystem; a negative
-value keeps none. A disk that would reach into the reserve is
-`INSUFFICIENT_CAPACITY`, in CreateMachine's check as well as at
-allocation (a Create resumed, AttachVolume, PrepareMigration). It
-bounds what scratch disks take, not what other writers put on that
-filesystem. A scratch directory on a filesystem of its own keeps no
-reserve: its disks may fill it. There too a disk larger than the free space is
-refused before anything is allocated: ext4 would first give it all the space
-that is left, and the other machines' disks would fail meanwhile.
-
-A machine created by an earlier version keeps its `EmptyDisk` as a sparse
-file in its own directory.
 
 ## Hot-plug and detach
 

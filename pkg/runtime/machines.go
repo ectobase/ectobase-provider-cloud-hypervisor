@@ -28,13 +28,7 @@ import (
 // ref, mode, resources and ignition: a repeated Create returns the current
 // machine, and resumes a Create that a crash interrupted. Its power,
 // interfaces and volumes are not compared and their devices not checked
-// (ERI spec §7.6). A new machine whose EmptyDisks do not fit the scratch
-// directory is INSUFFICIENT_CAPACITY, before anything is acquired or
-// written (scratchFits), so the computelet, finding no machine, rejects the
-// copy. A machine the host has answers it too when its disk does not fit
-// (a Create that a crash interrupted, two Creates that both passed
-// scratchFits): GetMachine finds that machine, and the computelet reports
-// Ready=False/InsufficientCapacity and retries rather than rejecting.
+// (ERI spec §7.6).
 func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateMachineRequest) (*machinev1alpha1.CreateMachineResponse, error) {
 	ref := req.GetRef()
 	if err := checkRef(ref); err != nil {
@@ -66,11 +60,6 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 		// Only a new machine's devices are checked; a repeated Create's are
 		// ignored (validateIdentity).
 		if err := validateDevices(spec); err != nil {
-			return nil, err
-		}
-		// Before anything is acquired or written: GetMachine then finds
-		// no machine, and the computelet rejects the copy.
-		if err := s.scratchFits(spec); err != nil {
 			return nil, err
 		}
 	}
@@ -161,11 +150,6 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 		if err := s.cfg.Launcher.Kill(ctx, unit); err != nil {
 			return nil, unavailable("killing machine %s: %v", ref.GetId(), err)
 		}
-	}
-	// Its scratch first: a Delete that fails midway is repeated while the
-	// directory, which lists the machine, is there.
-	if err := vmstate.RemoveAll(s.scratchDir(ref.GetId())); err != nil {
-		return nil, unavailable("removing machine %s's scratch: %v", ref.GetId(), err)
 	}
 	if err := s.store.Remove(ref.GetId()); err != nil {
 		return nil, unavailable("removing machine %s: %v", ref.GetId(), err)

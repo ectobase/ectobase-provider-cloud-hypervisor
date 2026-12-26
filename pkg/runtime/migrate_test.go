@@ -191,10 +191,12 @@ func TestMigrateRefusals(t *testing.T) {
 	h := newHost(t, certtest.NewCA(t))
 	ctx := t.Context()
 	r := ref(unique("m"), unique("machine"), 1)
-	h.create(t, r, active, spec("", emptyDisk("scratch", 1<<20)))
+	stopped := spec("", vhostVolume("root", "/nonexistent/vhost.sock", 0))
+	stopped.Power = machinev1alpha1.Power_POWER_OFF
+	h.create(t, r, active, stopped)
 	_, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: r, TargetEndpoint: "ch-migrate://127.0.0.1:1/x", AttemptId: unique("attempt")})
-	if eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "EmptyDisk") {
-		t.Errorf("Migrate of a machine with an EmptyDisk: %v, want UNSUPPORTED", err)
+	if eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "vhost-user-blk") {
+		t.Errorf("Migrate of a machine with a vhost-user-blk volume: %v, want UNSUPPORTED", err)
 	}
 	plain := ref(unique("m"), unique("machine"), 1)
 	h.create(t, plain, active, spec(""))

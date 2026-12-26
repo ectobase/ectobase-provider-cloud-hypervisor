@@ -11,11 +11,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"golang.org/x/sys/unix"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
-	"github.com/ectobase/ectobase/eri/eristatus"
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 
@@ -39,172 +34,9 @@ func link(dir, name, target string) error {
 }
 
 // prepareVolume gives machine id's volume its file in the machine's
-// directory: a link to its socket or block device, or to its empty disk in
-// the scratch directory (prepareEmptyDisk).
+// directory: a link to its socket, block device or file.
 func (s *Server) prepareVolume(id string, v *machinev1alpha1.Volume) error {
-	dir := s.store.Dir(id)
-	d := v.GetDevice()
-	switch {
-	case d.GetVhostUserBlkSocket() != "":
-		return link(dir, volumeFile(v), d.GetVhostUserBlkSocket())
-	case d.GetBlockPath() != "":
-		return link(dir, volumeFile(v), d.GetBlockPath())
-	default:
-		return s.prepareEmptyDisk(id, v)
-	}
-}
-
-// scratchDir is machine id's directory of empty disks.
-func (s *Server) scratchDir(id string) string { return filepath.Join(s.cfg.ScratchDir, id) }
-
-// prepareEmptyDisk makes machine id's empty disk v: a file in its scratch
-// directory with all its blocks allocated (fallocate), so a guest never
-// finds the host's disk full halfway through, and a link to it in the
-// machine's directory. It is allocated under a temporary name and renamed
-// into place, so a crash leaves no short disk behind. A disk of another
-// size is CONFLICT before it gets here. A disk that does not fit, or
-// would reach into the reserve (allocateScratch), is
-// INSUFFICIENT_CAPACITY, and a scratch filesystem without fallocate
-// FAILED_PRECONDITION; both leave nothing behind, not even an empty
-// scratch directory of the machine.
-//
-// An earlier version kept the disk as a sparse file in the machine's
-// directory: such a disk is kept where it is.
-func (s *Server) prepareEmptyDisk(id string, v *machinev1alpha1.Volume) error {
-	dir, name, size := s.store.Dir(id), volumeFile(v), v.GetDevice().GetEmptyDisk().GetSizeBytes()
-	if fi, err := os.Lstat(filepath.Join(dir, name)); err == nil && fi.Mode().IsRegular() {
-		return nil
-	}
-	sdir := s.scratchDir(id)
-	if err := os.MkdirAll(sdir, 0o700); err != nil {
-		return err
-	}
-	path := filepath.Join(sdir, name)
-	if fi, err := os.Stat(path); err != nil || fi.Size() != size {
-		if err := s.allocateScratch(path, size); err != nil {
-			_ = os.Remove(sdir) // only when empty
-			return err
-		}
-	}
-	return link(dir, name, path)
-}
-
-// scratchFits is INSUFFICIENT_CAPACITY when the scratch filesystem has
-// less room than spec's EmptyDisks take together (scratchRoom: less the
-// reserve when it is the state directory's). CreateMachine asks it of a
-// new machine before it acquires or writes anything, so the computelet,
-// finding no machine, rejects the copy to another host. It reads the
-// room now: Creates of two machines may both pass it, and the later
-// allocation of one then fail (prepareEmptyDisk: INSUFFICIENT_CAPACITY
-// for a machine that exists, which the computelet reports and retries).
-func (s *Server) scratchFits(spec *machinev1alpha1.MachineSpec) error {
-	var need int64
-	for _, v := range spec.GetVolumes() {
-		need += v.GetDevice().GetEmptyDisk().GetSizeBytes()
-	}
-	if need == 0 {
-		return nil
-	}
-	free, reserve, err := s.scratchRoom()
-	if err != nil {
-		return err
-	}
-	if need > free-reserve {
-		return eristatus.InsufficientCapacity("the machine's empty disks, %d bytes, do not fit in the scratch directory %s, which has %d bytes free%s", need, s.cfg.ScratchDir, free, reserved(reserve))
-	}
-	return nil
-}
-
-// scratchRoom is the scratch filesystem's free bytes, and the reserve
-// that EmptyDisks leave free of them: none unless the filesystem is the
-// state directory's (scratchShared, scratchReserve).
-func (s *Server) scratchRoom() (free, reserve int64, err error) {
-	var st unix.Statfs_t
-	if err := unix.Statfs(s.cfg.ScratchDir, &st); err != nil {
-		return 0, 0, unavailable("the scratch directory %s: %v", s.cfg.ScratchDir, err)
-	}
-	free = int64(st.Bavail) * st.Bsize
-	if s.scratchShared {
-		reserve = scratchReserve(s.cfg.ScratchReserve, &st)
-	}
-	return free, reserve, nil
-}
-
-// scratchReserve is the reserve configured, of the filesystem st: none
-// when negative, and when 0 the larger of DefaultScratchReserve and 1 %
-// of the filesystem.
-func scratchReserve(configured int64, st *unix.Statfs_t) int64 {
-	switch {
-	case configured < 0:
-		return 0
-	case configured > 0:
-		return configured
-	}
-	return max(int64(DefaultScratchReserve), int64(st.Blocks)*st.Bsize/100)
-}
-
-// reserved says, for an error message, how much of the free space is
-// reserved.
-func reserved(reserve int64) string {
-	if reserve == 0 {
-		return ""
-	}
-	return fmt.Sprintf(", %d of them reserved for the state directory on the same filesystem", reserve)
-}
-
-// sameFilesystem reports whether a and b are on one filesystem: the same
-// device id.
-func sameFilesystem(a, b string) (bool, error) {
-	var sa, sb unix.Stat_t
-	if err := unix.Stat(a, &sa); err != nil {
-		return false, fmt.Errorf("%s: %w", a, err)
-	}
-	if err := unix.Stat(b, &sb); err != nil {
-		return false, fmt.Errorf("%s: %w", b, err)
-	}
-	return sa.Dev == sb.Dev, nil
-}
-
-// allocateScratch allocates the empty disk path of size bytes in the scratch
-// directory, if it fits in the room there is now (scratchRoom). A disk that does
-// not is refused before anything is allocated, also on a filesystem of the
-// scratch directory's own: ext4 gives a fallocate all it has left before it
-// answers ENOSPC, and until that is undone every other write there fails. ENOSPC
-// remains the answer when the room went meanwhile, or the disk needs a little
-// more than its size.
-func (s *Server) allocateScratch(path string, size int64) error {
-	free, reserve, err := s.scratchRoom()
-	if err != nil {
-		return err
-	}
-	if size > free-reserve {
-		return eristatus.InsufficientCapacity("an empty disk of %d bytes does not fit in the scratch directory %s, which has %d bytes free%s", size, s.cfg.ScratchDir, free, reserved(reserve))
-	}
-	return allocate(path, size)
-}
-
-// allocate makes path a file of size bytes, all of them allocated.
-func allocate(path string, size int64) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	err = unix.Fallocate(int(f.Fd()), 0, 0, size)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		_ = os.Remove(tmp)
-		switch {
-		case errors.Is(err, unix.ENOSPC), errors.Is(err, unix.EDQUOT), errors.Is(err, unix.EFBIG):
-			return eristatus.InsufficientCapacity("an empty disk of %d bytes does not fit in the scratch directory %s: %v", size, filepath.Dir(filepath.Dir(path)), err)
-		case errors.Is(err, unix.EOPNOTSUPP):
-			return status.Errorf(codes.FailedPrecondition, "the scratch directory %s is on a filesystem without fallocate: %v", filepath.Dir(filepath.Dir(path)), err)
-		}
-		return err
-	}
-	return os.Rename(tmp, path)
+	return link(s.store.Dir(id), volumeFile(v), volumePath(v))
 }
 
 // prepareDir makes the machine's directory: its firmware link, its config
@@ -331,7 +163,7 @@ func (s *Server) realize(ctx context.Context, rec *vmstate.Record) error {
 		return unavailable("%v", err)
 	}
 	if err := s.prepareDir(ctx, rec, spec); err != nil {
-		return statusOr(err, "preparing machine %s: %v", id, err)
+		return unavailable("preparing machine %s: %v", id, err)
 	}
 	st, err := s.cfg.Launcher.Status(ctx, id)
 	if err != nil {

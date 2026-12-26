@@ -24,10 +24,6 @@ import (
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 )
 
-func emptyDisk(name string, size int64) *machinev1alpha1.Volume {
-	return &machinev1alpha1.Volume{Name: name, Bus: "virtio", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_EmptyDisk{EmptyDisk: &corev1alpha1.EmptyDisk{SizeBytes: size}}}}
-}
-
 func TestHotPlug(t *testing.T) {
 	h := newHost(t, nil)
 	ctx := t.Context()
@@ -38,7 +34,7 @@ func TestHotPlug(t *testing.T) {
 	con.WaitFor(t, "ECTOBASE-PWRBTN", 60*time.Second)
 
 	// A disk and a NIC, twice: Attach is idempotent.
-	data, nic := emptyDisk("data", 16<<20), tapInterface("eth0")
+	data, nic := fileDisk(t, "data", 16<<20), tapInterface("eth0")
 	data.AttachmentId, nic.AttachmentId = "va-data", "nic-eth0"
 	for range 2 {
 		if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data}); err != nil {
@@ -60,7 +56,7 @@ func TestHotPlug(t *testing.T) {
 	guestHas(t, con, "ls /sys/class/net", "eth0")
 
 	other := proto.CloneOf(data)
-	other.Device = emptyDisk("data", 32<<20).GetDevice()
+	other.Device = fileDisk(t, "data", 32<<20).GetDevice()
 	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: other}); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("another volume of the same name: %v, want CONFLICT", err)
 	}
@@ -137,7 +133,7 @@ func TestHotPlug(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.wait(t, r.Id, "STOPPED", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
-	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: emptyDisk("cold", 8<<20)}); err != nil {
+	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: fileDisk(t, "cold", 8<<20)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_ON}); err != nil {
@@ -150,7 +146,7 @@ func TestHotPlug(t *testing.T) {
 
 	// A superseded machine's hot-plug is STALE_EPOCH.
 	h.create(t, ref(unique("m"), r.MachineId, 2), active, spec(""))
-	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: emptyDisk("late", 1<<20)}); eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
+	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: fileDisk(t, "late", 1<<20)}); eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
 		t.Fatalf("hot-plug of a superseded machine: %v, want STALE_EPOCH", err)
 	}
 }
@@ -189,7 +185,7 @@ func TestDetachWaitsForTheGuest(t *testing.T) {
 	r := ref(unique("m"), unique("machine"), 1)
 	h.create(t, r, active, spec(""))
 	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-	data := emptyDisk("data", 16<<20)
+	data := fileDisk(t, "data", 16<<20)
 	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data}); err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +236,7 @@ func TestAttachAfterACrashBeforeTheRecord(t *testing.T) {
 	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	c := h.srv.client(r.Id)
 
-	data, nic := emptyDisk("data", 16<<20), tapInterface("eth0")
+	data, nic := fileDisk(t, "data", 16<<20), tapInterface("eth0")
 	data.AttachmentId, nic.AttachmentId = "va-data", "nic-eth0"
 	if err := h.srv.prepareVolume(r.Id, data); err != nil {
 		t.Fatal(err)
@@ -280,7 +276,7 @@ func TestAttachAfterACrashBeforeTheRecord(t *testing.T) {
 		t.Fatalf("the record after the attach: %+v, %v", rec, err)
 	}
 
-	ro := emptyDisk("ro", 8<<20)
+	ro := fileDisk(t, "ro", 8<<20)
 	if err := h.srv.prepareVolume(r.Id, ro); err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +298,7 @@ func TestHotPlugOfATargetIsModeConflict(t *testing.T) {
 	h.create(t, r, corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET, spec(""))
 	calls := map[string]func() error{
 		"AttachVolume": func() error {
-			_, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: emptyDisk("data", 1<<20)})
+			_, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: fileDisk(t, "data", 1<<20)})
 			return err
 		},
 		"DetachVolume": func() error {

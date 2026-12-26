@@ -96,9 +96,6 @@ func (s *Server) detach(ctx context.Context, rec *vmstate.Record, spec *machinev
 			return false
 		}
 		files = append(files, filepath.Join(dir, volumeFile(v)))
-		if v.GetDevice().GetEmptyDisk() != nil {
-			files = append(files, filepath.Join(s.scratchDir(rec.Ref.ID), volumeFile(v)))
-		}
 		return true
 	})
 	spec.Interfaces = slices.DeleteFunc(spec.Interfaces, func(i *machinev1alpha1.Interface) bool {
@@ -158,26 +155,10 @@ func linked(dir, name, target string) bool {
 	return err == nil && cur == target
 }
 
-// volumeFileIs reports whether v's file in machine id's directory is v's:
-// a link to its device, or to an empty disk of its size (or such a disk
-// itself, from an earlier version).
+// volumeFileIs reports whether v's file in machine id's directory is v's: a
+// link to its device.
 func (s *Server) volumeFileIs(id string, v *machinev1alpha1.Volume) bool {
-	dir := s.store.Dir(id)
-	d := v.GetDevice()
-	switch {
-	case d.GetVhostUserBlkSocket() != "":
-		return linked(dir, volumeFile(v), d.GetVhostUserBlkSocket())
-	case d.GetBlockPath() != "":
-		return linked(dir, volumeFile(v), d.GetBlockPath())
-	default:
-		path := filepath.Join(dir, volumeFile(v))
-		if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
-			return fi.Size() == d.GetEmptyDisk().GetSizeBytes()
-		}
-		scratch := filepath.Join(s.scratchDir(id), volumeFile(v))
-		fi, err := os.Stat(path)
-		return linked(dir, volumeFile(v), scratch) && err == nil && fi.Size() == d.GetEmptyDisk().GetSizeBytes()
-	}
+	return linked(s.store.Dir(id), volumeFile(v), volumePath(v))
 }
 
 // AttachVolume plugs a volume (vm.add-disk). It is idempotent; another
@@ -232,7 +213,7 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 			return nil, unavailable("volume %s is still being removed; retry", vol.GetName())
 		default:
 			if err := s.prepareVolume(rec.Ref.ID, vol); err != nil {
-				return nil, statusOr(err, "volume %s: %v", vol.GetName(), err)
+				return nil, unavailable("volume %s: %v", vol.GetName(), err)
 			}
 			if err := staleRequests(vol); err != nil {
 				return nil, unavailable("machine %s: volume %s is not plugged yet: %v", rec.Ref.ID, vol.GetName(), err)
@@ -259,7 +240,7 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 			}
 		}
 	} else if err := s.prepareVolume(rec.Ref.ID, vol); err != nil {
-		return nil, statusOr(err, "volume %s: %v", vol.GetName(), err)
+		return nil, unavailable("volume %s: %v", vol.GetName(), err)
 	}
 	if i < 0 {
 		spec.Volumes = append(spec.Volumes, proto.CloneOf(vol))

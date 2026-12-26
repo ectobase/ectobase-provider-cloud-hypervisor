@@ -48,8 +48,6 @@ const (
 	// daemon (--live-migration-min-uptime), from the measurements in
 	// docs/operations.md.
 	DefaultMinUptime = 10 * time.Second
-	// DefaultScratchReserve is the least ScratchReserve keeps by default.
-	DefaultScratchReserve = 64 << 20
 )
 
 // Config configures a Server.
@@ -58,24 +56,12 @@ type Config struct {
 	// absolute, and short enough for the sockets in a machine's directory
 	// (at most 107 bytes for StateDir/vm/<63-byte id>/migrate.sock).
 	StateDir string
-	// WritablePaths are paths the VMMs may write besides StateDir and
-	// ScratchDir: where file-backed block_paths live. Block devices need
-	// none.
+	// WritablePaths are paths the VMMs may write besides StateDir: where
+	// file-backed block_paths live. Block devices need none.
 	WritablePaths []string
 	// NoSandbox runs the VMM and relay units without systemd's sandboxing
 	// (vmmSandbox, relaySandbox).
 	NoSandbox bool
-	// ScratchDir holds the machines' EmptyDisks, allocated in full, in
-	// <ScratchDir>/<id>/. Absolute; default <StateDir>/scratch. Best on a
-	// filesystem of its own, so scratch disks cannot fill the records'
-	// filesystem.
-	ScratchDir string
-	// ScratchReserve is how many bytes EmptyDisks leave free on the
-	// scratch filesystem when it is also StateDir's, so that the records
-	// can still be written: 0 is the larger of DefaultScratchReserve and
-	// 1 % of the filesystem, a negative value none. A ScratchDir on a
-	// filesystem of its own keeps none.
-	ScratchReserve int64
 	// CloudHypervisor is the VMM binary, an absolute path. Required.
 	CloudHypervisor string
 	// Firmware is the VMs' firmware (OVMF-cloud-hypervisor's CLOUDHV.fd).
@@ -123,9 +109,6 @@ type MigrationConfig struct {
 }
 
 func (c Config) withDefaults() Config {
-	if c.ScratchDir == "" && c.StateDir != "" {
-		c.ScratchDir = filepath.Join(c.StateDir, "scratch")
-	}
 	if c.GracefulStopTimeout == 0 {
 		c.GracefulStopTimeout = DefaultGracefulStopTimeout
 	}
@@ -215,9 +198,6 @@ type Server struct {
 	relayUnsandboxed bool
 	// lock holds the state directory (lockStateDir) until Close.
 	stateLock *os.File
-	// scratchShared: the scratch directory is on the state directory's
-	// filesystem, and EmptyDisks keep the reserve free (scratchRoom).
-	scratchShared bool
 }
 
 // New opens the state directory, restores the epoch tracker, and
@@ -238,16 +218,6 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	if err := checkStateDir(cfg.StateDir); err != nil {
 		return nil, fmt.Errorf("runtime: Config.StateDir: %w", err)
-	}
-	if !filepath.IsAbs(cfg.ScratchDir) {
-		return nil, fmt.Errorf("runtime: Config.ScratchDir %q must be an absolute path", cfg.ScratchDir)
-	}
-	// 0700 also when it exists: the chart's hostPath creates it 0755.
-	if err := os.MkdirAll(cfg.ScratchDir, 0o700); err != nil {
-		return nil, fmt.Errorf("runtime: Config.ScratchDir: %w", err)
-	}
-	if err := os.Chmod(cfg.ScratchDir, 0o700); err != nil {
-		return nil, fmt.Errorf("runtime: Config.ScratchDir: %w", err)
 	}
 	// What the VMs run, resolved now: the migration group describes it, and
 	// a link that moves on later (a profile, a current-system path) changes
@@ -289,10 +259,6 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err := checkStateOwned(ctx, store, cfg.Launcher); err != nil {
 		return nil, fmt.Errorf("runtime: %w", err)
 	}
-	shared, err := sameFilesystem(cfg.StateDir, cfg.ScratchDir)
-	if err != nil {
-		return nil, fmt.Errorf("runtime: Config.ScratchDir: %w", err)
-	}
 	subjects, err := store.LoadSubjects()
 	if err != nil {
 		return nil, err
@@ -307,23 +273,14 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	s := &Server{
 		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
 		tracker: tracker, locks: map[string]*machineLock{}, bg: map[string]*task{}, exited: map[string]bool{}, attempts: map[string]string{}, clocks: map[string]time.Time{},
-		execs:         map[string]context.CancelCauseFunc{},
-		stateLock:     lock,
-		group:         group,
-		vmmVersion:    strings.TrimSpace(string(out)),
-		scratchShared: shared,
+		execs:      map[string]context.CancelCauseFunc{},
+		stateLock:  lock,
+		group:      group,
+		vmmVersion: strings.TrimSpace(string(out)),
 	}
 	ok = true // s.Close lets go of the lock from here on
 	if cfg.Migration != nil && s.vmmVersion != PinnedVMM {
 		s.log.Warn("live migration is unavailable: the paused receive is implemented for the pinned VMM only (live-migration is advertised \"false\"; PrepareMigration and Migrate are UNSUPPORTED)", "vmm", s.vmmVersion, "pinned", PinnedVMM)
-	}
-	if shared {
-		_, reserve, err := s.scratchRoom()
-		if err != nil {
-			s.Close()
-			return nil, err
-		}
-		s.log.Warn("the scratch directory shares a filesystem with the state directory: scratch disks could fill the filesystem the records are written to, and keep a reserve free; give the scratch directory a filesystem of its own", "scratch-dir", cfg.ScratchDir, "state-dir", cfg.StateDir, "reserve-bytes", reserve)
 	}
 	warnUnloadedRbd(s.log, cfg, rbdModule)
 	if err := s.adopt(ctx); err != nil {
@@ -558,7 +515,6 @@ func (s *Server) adopt(ctx context.Context) error {
 			// A directory without a record: a Create that crashed before
 			// its first save, or a Delete that crashed midway.
 			_ = s.cfg.Launcher.Kill(ctx, id)
-			_ = os.RemoveAll(s.scratchDir(id))
 			_ = s.store.Remove(id)
 			continue
 		}
@@ -654,13 +610,4 @@ func (s *Server) checkFirmware(ctx context.Context, id string) {
 // failedPrecondition refuses a call the machine's state does not allow.
 func failedPrecondition(format string, args ...any) error {
 	return status.Errorf(codes.FailedPrecondition, format, args...)
-}
-
-// statusOr is err when it carries a gRPC status (a RESOURCE_EXHAUSTED
-// scratch disk, say), and UNAVAILABLE otherwise.
-func statusOr(err error, format string, args ...any) error {
-	if _, ok := status.FromError(err); ok {
-		return err
-	}
-	return unavailable(format, args...)
 }

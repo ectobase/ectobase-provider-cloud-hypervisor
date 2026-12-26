@@ -10,8 +10,7 @@
 //	<root>/vm/<id>/state.json     a machine's record
 //	<root>/vm/<id>/...            its VMM's working directory: sockets,
 //	                              config disk, the firmware link, device
-//	                              links (an empty disk's to the scratch
-//	                              directory)
+//	                              links
 //
 // Every file is written atomically (a temporary file, fsync, rename, fsync
 // of the directory) with mode 0600; directories are 0700.
@@ -307,17 +306,13 @@ func (s *Store) mkdir(id string) error {
 	return syncDir(filepath.Join(s.root, "vm"))
 }
 
-// Remove deletes machine id's directory and everything in it, durably.
+// Remove deletes machine id's directory and everything in it, and fsyncs its
+// parent: a power loss does not bring it back.
 func (s *Store) Remove(id string) error {
 	if err := checkID(id); err != nil {
 		return err
 	}
-	return RemoveAll(s.Dir(id))
-}
-
-// RemoveAll deletes the directory dir and everything in it, and fsyncs its
-// parent: a power loss does not bring it back.
-func RemoveAll(dir string) error {
+	dir := s.Dir(id)
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}

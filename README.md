@@ -37,9 +37,9 @@ Operating it: [docs/operations.md](docs/operations.md).
   - `MemoryMax`: memory plus `--memory-overhead`;
   - `CPUQuota` and `CPUWeight` from `cpu_millis`;
   - `KillMode=mixed`, `RemainAfterExit=yes` and no restart;
-  - systemd's sandboxing: `ProtectSystem=strict` but for the state and
-    scratch directories, `NoNewPrivileges`, `DevicePolicy=closed` with
-    `/dev/kvm`, `/dev/net/tun` and block devices
+  - systemd's sandboxing: `ProtectSystem=strict` but for the state
+    directory and `--vm-writable-paths`, `NoNewPrivileges`,
+    `DevicePolicy=closed` with `/dev/kvm`, `/dev/net/tun` and block devices
     ([operations](docs/operations.md#unit-sandboxing)).
 
   VMs outlive the daemon, and a restarted daemon re-adopts them by unit
@@ -49,21 +49,15 @@ Operating it: [docs/operations.md](docs/operations.md).
   Core recovers a `TERMINATED` machine by itself, at a new
   epoch, once its host let go of the old one; the computelet no longer asks to
   power it on.
-- **Capacity.** A new machine whose `EmptyDisk`s do not fit the scratch
-  directory, or an `EmptyDisk` attached that does not, is
-  `RESOURCE_EXHAUSTED`/`INSUFFICIENT_CAPACITY`, and leaves nothing
-  behind. For a new machine the computelet places it elsewhere. A machine the host
-  already has (a Create that a crash interrupted) answers the same; the
-  computelet, finding it with GetMachine, reports
-  `Ready=False/InsufficientCapacity` and retries
-  ([operations](docs/operations.md#scratch-disks)).
+- **Memory is not reserved.** The guest's memory is a shared mapping that the
+  kernel fills as the guest touches it, and the unit's `MemoryMax` is a limit.
 - **A directory per VM.** `<state-dir>/vm/<id>/` is the VMM's working
   directory. It holds:
   - `state.json`, the record;
   - `api.sock`, `serial.sock` and `events.json` (the VMM's event monitor);
   - `config.img`;
   - `firmware.fd`, a link to `--firmware`;
-  - one file per device (an `EmptyDisk`'s is a link into `--scratch-dir`).
+  - one link per volume and vhost-user interface.
 
   The VM config names every file relatively. A migration target's VMM
   receives the source's config unchanged and finds its own devices in its
@@ -102,8 +96,6 @@ positive evidence only: the markers and the VMM's events, never an exit
 status.
 
 Not live-migratable, refused with `UNSUPPORTED`:
-- a machine with an `EmptyDisk`. Core does not even try: `LiveRefusal`
-  sends it Offline.
 - a machine with a vhost-user-blk volume. qemu-storage-daemon loses a
   request in flight at the switchover (`make spike`, recorded).
 
@@ -174,8 +166,6 @@ both, the flags, the host requirements and the operator procedures.
   `eri/subject` tracker has no prune for the node tier yet. The daemon
   writes the file only when a subject changed, but each write rewrites it
   whole.
-- **Scratch disks are ephemeral.** `EmptyDisk` contents are lost on offline
-  migration and on recovery, and such machines never live-migrate.
 - **vhost-user-blk volumes do not live-migrate**, until qemu-storage-daemon
   completes in-flight requests on `GET_VRING_BASE`. Core's `Auto` mode
   reaches Offline for them only after its prepare timeout (5 min).

@@ -40,7 +40,7 @@ func stillRuns(t *testing.T, h *host, id string) {
 func elsewhere(t *testing.T, h *host) Config {
 	t.Helper()
 	cfg := h.cfg
-	cfg.StateDir, cfg.ScratchDir = chtest.ShortDir(t, "ch-"), ""
+	cfg.StateDir = chtest.ShortDir(t, "ch-")
 	return cfg
 }
 
@@ -143,7 +143,7 @@ func TestNodeJSONIsSavedOnlyOnAChange(t *testing.T) {
 }
 
 // A VMM's unit is sandboxed: the file system read-only but for the state
-// and scratch directories (and the tests' /tmp), no new privileges.
+// directory (and the tests' /tmp), no new privileges.
 func TestVMMsAreSandboxed(t *testing.T) {
 	h := newHost(t, nil)
 	r := running(t, h)
@@ -152,7 +152,7 @@ func TestVMMsAreSandboxed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("systemctl show: %v: %s", err, out)
 	}
-	for _, want := range []string{"ProtectSystem=strict", "ProtectHome=yes", "NoNewPrivileges=yes", "DevicePolicy=closed", h.cfg.StateDir, filepath.Join(h.cfg.StateDir, "scratch")} {
+	for _, want := range []string{"ProtectSystem=strict", "ProtectHome=yes", "NoNewPrivileges=yes", "DevicePolicy=closed", h.cfg.StateDir} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("the VMM's unit lacks %s:\n%s", want, out)
 		}

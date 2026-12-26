@@ -561,7 +561,7 @@ func TestStartSandboxes(t *testing.T) {
 	f := newFakeConn()
 	s := newSystemd(f, SystemdOptions{})
 	err := s.Start(t.Context(), "m", Spec{Argv: []string{"/bin/true"}, Sandbox: &Sandbox{
-		WritablePaths: []string{"/var/lib/ectobase-ch", "/srv/scratch"},
+		WritablePaths: []string{"/var/lib/ectobase-ch", "/srv/disks"},
 		Devices:       []string{"/dev/kvm", "/dev/net/tun", "block-*"},
 	}})
 	if err != nil {
@@ -584,7 +584,7 @@ func TestStartSandboxes(t *testing.T) {
 			t.Errorf("%s = %#v, want %#v", name, got, want)
 		}
 	}
-	if got, _ := prop(props, "ReadWritePaths").([]string); !slices.Equal(got, []string{"/var/lib/ectobase-ch", "/srv/scratch"}) {
+	if got, _ := prop(props, "ReadWritePaths").([]string); !slices.Equal(got, []string{"/var/lib/ectobase-ch", "/srv/disks"}) {
 		t.Errorf("ReadWritePaths = %#v", prop(props, "ReadWritePaths"))
 	}
 	got, _ := prop(props, "DeviceAllow").([]deviceAllow)

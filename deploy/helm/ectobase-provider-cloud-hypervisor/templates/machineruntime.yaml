@@ -33,7 +33,6 @@
 {{- fail "machineruntime.systemdBus must be \"system\" or \"private\"" }}
 {{- end }}
 {{- $state := get $flags "state-dir" }}
-{{- $scratch := get $flags "scratch-dir" }}
 {{- $seen := dict }}
 {{- range $h := $v.hosts }}
 {{- $name := required "machineruntime.hosts[].name is required" $h.name }}
@@ -170,10 +169,6 @@ spec:
               readOnly: true
             - name: state
               mountPath: {{ $state }}
-            {{- if $scratch }}
-            - name: scratch
-              mountPath: {{ $scratch }}
-            {{- end }}
             {{- if $live }}
             - name: migration-tls
               mountPath: {{ $tlsDir }}
@@ -204,12 +199,6 @@ spec:
           hostPath:
             path: /run/systemd/transient
             type: DirectoryOrCreate
-        {{- if $scratch }}
-        - name: scratch
-          hostPath:
-            path: {{ $scratch }}
-            type: DirectoryOrCreate
-        {{- end }}
         {{- if $live }}
         # Both are optional: without them the daemon still serves the VMs
         # that the host has, and the host says that it has no CAs yet.

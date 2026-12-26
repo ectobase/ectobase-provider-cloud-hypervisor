@@ -56,17 +56,18 @@ func volumeID(name string) string    { return "vol-" + name }
 func interfaceID(name string) string { return "if-" + name }
 
 // volumeFile is the file a volume's device has in the machine's
-// directory: a link to the vhost-user-blk socket or the block device, or
-// the empty disk itself.
+// directory: a link to volumePath.
 func volumeFile(v *machinev1alpha1.Volume) string {
-	switch {
-	case v.GetDevice().GetVhostUserBlkSocket() != "":
+	if v.GetDevice().GetVhostUserBlkSocket() != "" {
 		return volumeID(v.GetName()) + ".sock"
-	case v.GetDevice().GetBlockPath() != "":
-		return volumeID(v.GetName()) + ".blk"
-	default:
-		return volumeID(v.GetName()) + ".img"
 	}
+	return volumeID(v.GetName()) + ".blk"
+}
+
+// volumePath is the volume's vhost-user-blk socket, or its block device or
+// file: the devices that validateVolume lets through.
+func volumePath(v *machinev1alpha1.Volume) string {
+	return cmp.Or(v.GetDevice().GetVhostUserBlkSocket(), v.GetDevice().GetBlockPath())
 }
 
 // interfaceFile is a vhost-user interface's socket link.
@@ -87,15 +88,10 @@ func validateVolume(v *machinev1alpha1.Volume) error {
 	switch {
 	case d.GetVhostUserBlkSocket() != "", d.GetBlockPath() != "":
 		return nil
-	case d.GetEmptyDisk() != nil:
-		if d.GetEmptyDisk().GetSizeBytes() <= 0 {
-			return status.Errorf(codes.InvalidArgument, "volume %s: an empty disk needs a size", v.GetName())
-		}
-		return nil
 	case d.GetConnection() != nil:
 		return eristatus.Unsupported("volume %s: native connections (%s) are not supported; stage the volume", v.GetName(), d.GetConnection().GetDriver())
 	default:
-		return status.Errorf(codes.InvalidArgument, "volume %s has no device", v.GetName())
+		return status.Errorf(codes.InvalidArgument, "volume %s has no device of a kind that this runtime knows", v.GetName())
 	}
 }
 
@@ -268,10 +264,7 @@ func limits(spec *machinev1alpha1.MachineSpec, overhead int64) launcher.Limits {
 // liveRefusal says why the machine of spec cannot live-migrate, or "".
 func liveRefusal(spec *machinev1alpha1.MachineSpec) string {
 	for _, v := range spec.GetVolumes() {
-		switch d := v.GetDevice(); {
-		case d.GetEmptyDisk() != nil:
-			return "machine has an EmptyDisk"
-		case d.GetVhostUserBlkSocket() != "" && !vhostUserBlkLiveMigration:
+		if v.GetDevice().GetVhostUserBlkSocket() != "" && !vhostUserBlkLiveMigration {
 			return "vhost-user-blk live migration unsupported"
 		}
 	}

@@ -205,7 +205,7 @@ func (s *Server) PrepareMigration(ctx context.Context, req *machinev1alpha1.Prep
 		return nil, unavailable("machine %s: %v", id, err)
 	}
 	if err := s.prepareDir(ctx, rec, spec); err != nil {
-		return nil, statusOr(err, "preparing machine %s: %v", id, err)
+		return nil, unavailable("preparing machine %s: %v", id, err)
 	}
 	if err := migration.BindAttempt(dir, attempt); err != nil {
 		return nil, unavailable("machine %s: %v", id, err)

@@ -94,6 +94,9 @@ func TestConformance(t *testing.T) {
 		NewInterface: func(t *testing.T, name string) *machinev1alpha1.Interface {
 			return tapInterface(name)
 		},
+		NewVolume: func(t *testing.T, name string) *machinev1alpha1.Volume {
+			return fileDisk(t, name, 1<<20)
+		},
 		Eventually:       60 * time.Second,
 		MigrationTimeout: 2 * time.Minute,
 	})

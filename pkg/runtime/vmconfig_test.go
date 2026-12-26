@@ -14,12 +14,16 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
 
 func vhostVolume(name, sock string, order uint32) *machinev1alpha1.Volume {
@@ -27,13 +31,17 @@ func vhostVolume(name, sock string, order uint32) *machinev1alpha1.Volume {
 }
 
 func TestVMConfig(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "disk")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	s := &machinev1alpha1.MachineSpec{
 		Resources: &machinev1alpha1.Resources{CpuMillis: 1500, MemoryBytes: 512 << 20},
 		Power:     machinev1alpha1.Power_POWER_ON,
 		Volumes: []*machinev1alpha1.Volume{
 			{Name: "data", ReadOnly: true, Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_BlockPath{BlockPath: "/dev/sdb"}}},
 			vhostVolume("root", "/run/ectobase/ceph-volumeplugin/att/a1/vhost.sock", 1),
-			{Name: "scratch", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_EmptyDisk{EmptyDisk: &corev1alpha1.EmptyDisk{SizeBytes: 1 << 30}}}},
+			blockVolume("file", file),
 		},
 	}
 	got, err := json.Marshal(vmConfig(s))
@@ -43,7 +51,7 @@ func TestVMConfig(t *testing.T) {
 	want := `{"cpus":{"boot_vcpus":2,"max_vcpus":2},"memory":{"size":536870912,"shared":true},"payload":{"firmware":"firmware.fd"},` +
 		`"disks":[{"id":"vol-root","vhost_user":true,"vhost_socket":"vol-root.sock"},` +
 		`{"id":"vol-data","path":"vol-data.blk","readonly":true,"direct":true,"image_type":"Raw"},` +
-		`{"id":"vol-scratch","path":"vol-scratch.img","image_type":"Raw"},` +
+		`{"id":"vol-file","path":"vol-file.blk","image_type":"Raw"},` +
 		`{"id":"config","path":"config.img","readonly":true,"image_type":"Raw"}],` +
 		`"serial":{"mode":"Socket","socket":"serial.sock"},"console":{"mode":"Off"}}`
 	if string(got) != want {
@@ -91,9 +99,6 @@ func TestValidateSpec(t *testing.T) {
 		{"a volume without a device", ok(func(s *machinev1alpha1.MachineSpec) {
 			s.Volumes = append(s.Volumes, &machinev1alpha1.Volume{Name: "a"})
 		}), codes.InvalidArgument, ""},
-		{"an empty disk of no size", ok(func(s *machinev1alpha1.MachineSpec) {
-			s.Volumes = append(s.Volumes, &machinev1alpha1.Volume{Name: "a", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_EmptyDisk{EmptyDisk: &corev1alpha1.EmptyDisk{}}}})
-		}), codes.InvalidArgument, ""},
 		{"a connection", ok(func(s *machinev1alpha1.MachineSpec) {
 			s.Volumes = append(s.Volumes, &machinev1alpha1.Volume{Name: "a", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_Connection{Connection: &corev1alpha1.VolumeConnection{Driver: "ceph-rbd"}}}})
 		}), codes.FailedPrecondition, eristatus.ReasonUnsupported},
@@ -116,6 +121,40 @@ func TestValidateSpec(t *testing.T) {
 	}
 }
 
+// A volume whose device is of a kind that this runtime does not know is
+// INVALID_ARGUMENT, in CreateMachine before anything is written. Field 4 was the
+// empty disk of earlier versions, and core may add a kind that is unknown here.
+func TestAnUnknownDeviceKindIsRefused(t *testing.T) {
+	store, err := vmstate.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{store: store, tracker: subject.NewTracker(subject.NodeTier), locks: map[string]*machineLock{}}
+	for name, kind := range map[string]protowire.Number{"none": 0, "the former empty disk": 4, "a later kind": 1000} {
+		dev := &corev1alpha1.VolumeDevice{}
+		if kind != 0 {
+			// The message {1: 1048576}, as the empty disk's size was.
+			msg := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 1<<20)
+			if err := proto.Unmarshal(protowire.AppendBytes(protowire.AppendTag(nil, kind, protowire.BytesType), msg), dev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		vol, r := &machinev1alpha1.Volume{Name: "data", Device: dev}, ref("m", "machine", 1)
+		if _, err := s.CreateMachine(t.Context(), &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: spec("", vol)}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("%s: CreateMachine: %v, want InvalidArgument", name, err)
+		}
+		if _, err := s.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: vol}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("%s: AttachVolume: %v, want InvalidArgument", name, err)
+		}
+	}
+	if ids, err := store.IDs(); err != nil || len(ids) != 0 {
+		t.Errorf("the refused machines left %v, %v", ids, err)
+	}
+	if subjects := s.tracker.SubjectIDs(); len(subjects) != 0 {
+		t.Errorf("the refused machines left the subjects %v", subjects)
+	}
+}
+
 func TestOrderedVolumes(t *testing.T) {
 	vols := []*machinev1alpha1.Volume{vhostVolume("a", "/a", 0), vhostVolume("b", "/b", 2), vhostVolume("c", "/c", 0), vhostVolume("d", "/d", 1)}
 	if got := names(orderedVolumes(vols)); !slices.Equal(got, []string{"d", "b", "a", "c"}) {
@@ -131,7 +170,6 @@ func TestLimits(t *testing.T) {
 }
 
 func TestLiveRefusal(t *testing.T) {
-	empty := &machinev1alpha1.Volume{Name: "s", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_EmptyDisk{EmptyDisk: &corev1alpha1.EmptyDisk{SizeBytes: 1}}}}
 	block := &machinev1alpha1.Volume{Name: "b", Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_BlockPath{BlockPath: "/dev/sdb"}}}
 	for _, tt := range []struct {
 		vols []*machinev1alpha1.Volume
@@ -139,8 +177,7 @@ func TestLiveRefusal(t *testing.T) {
 	}{
 		{nil, ""},
 		{[]*machinev1alpha1.Volume{block}, ""},
-		{[]*machinev1alpha1.Volume{block, empty}, "machine has an EmptyDisk"},
-		{[]*machinev1alpha1.Volume{vhostVolume("r", "/s", 0)}, "vhost-user-blk live migration unsupported"},
+		{[]*machinev1alpha1.Volume{block, vhostVolume("r", "/s", 0)}, "vhost-user-blk live migration unsupported"},
 	} {
 		if got := liveRefusal(&machinev1alpha1.MachineSpec{Volumes: tt.vols}); got != tt.want {
 			t.Errorf("liveRefusal(%v) = %q, want %q", names(tt.vols), got, tt.want)

@@ -68,13 +68,11 @@ func newFlagSet() (*flag.FlagSet, *config) {
 	c := &config{}
 	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "The ERI socket (MachineRuntime and Identity), unix:///abs/path, mode 0600: the computelet's --machine-runtime-endpoint. A socket another daemon still serves is never replaced.")
 	fs.StringVar(&c.runtime.StateDir, "state-dir", defaultStateDir, "node.json, the records and the VM directories (vm/<id>/), locked while the daemon runs. At most 27 bytes: socket paths are limited to 107.")
-	fs.StringVar(&c.runtime.ScratchDir, "scratch-dir", "", "The machines' EmptyDisks, allocated in full. Default: <state-dir>/scratch. Best on a filesystem of its own.")
-	fs.Int64Var(&c.runtime.ScratchReserve, "scratch-reserve", 0, "Bytes the EmptyDisks leave free when --scratch-dir is on --state-dir's filesystem (the same device id), so the records can still be written. 0: the larger of 64 MiB and 1 % of the filesystem; negative: none. A scratch directory on a filesystem of its own keeps none.")
 	fs.StringVar(&c.runtime.Firmware, "firmware", "", "The VMs' firmware: OVMF-cloud-hypervisor's CLOUDHV.fd, resolved through symlinks at startup. Required.")
 	fs.StringVar(&c.runtime.CloudHypervisor, "cloud-hypervisor", "cloud-hypervisor", "The cloud-hypervisor binary (v55), looked up on PATH unless absolute, and resolved through symlinks at startup.")
 	fs.DurationVar(&c.runtime.GracefulStopTimeout, "graceful-stop-timeout", runtime.DefaultGracefulStopTimeout, "How long POWER_OFF waits for the guest after the ACPI power button before it stops the VM. Keep it below core's offline-migration stop timeout (2m).")
 	fs.Int64Var(&c.runtime.MemoryOverhead, "memory-overhead", runtime.DefaultMemoryOverhead, "Bytes added to a machine's memory for its unit's MemoryMax.")
-	fs.Func("vm-writable-paths", "Comma-separated absolute paths the VMs may write besides --state-dir and --scratch-dir: where file-backed block_path volumes live. Block devices (krbd) need none.", func(v string) error {
+	fs.Func("vm-writable-paths", "Comma-separated absolute paths the VMs may write besides --state-dir: where file-backed block_path volumes live. Block devices (krbd) need none.", func(v string) error {
 		for _, p := range strings.Split(v, ",") {
 			if !filepath.IsAbs(p) {
 				return fmt.Errorf("%q is not an absolute path", p)
@@ -119,9 +117,6 @@ func parseFlags(args []string) (*config, error) {
 	}
 	if !filepath.IsAbs(c.runtime.StateDir) {
 		return nil, fmt.Errorf("--state-dir %q must be absolute", c.runtime.StateDir)
-	}
-	if c.runtime.ScratchDir != "" && !filepath.IsAbs(c.runtime.ScratchDir) {
-		return nil, fmt.Errorf("--scratch-dir %q must be absolute", c.runtime.ScratchDir)
 	}
 	bin, err := exec.LookPath(c.runtime.CloudHypervisor)
 	if err != nil {

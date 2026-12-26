@@ -15,14 +15,14 @@ import (
 // as descriptors.
 var vmmDevices = []string{"/dev/kvm", "/dev/net/tun", "block-*"}
 
-// vmmSandbox confines a VMM unit: it writes only the state and scratch
-// directories and Config.WritablePaths (file-backed block_paths), and
-// opens only vmmDevices.
+// vmmSandbox confines a VMM unit: it writes only the state directory and
+// Config.WritablePaths (file-backed block_paths), and opens only
+// vmmDevices.
 func (s *Server) vmmSandbox() *launcher.Sandbox {
 	if s.cfg.NoSandbox {
 		return nil
 	}
-	paths := []string{s.cfg.StateDir, s.cfg.ScratchDir}
+	paths := []string{s.cfg.StateDir}
 	for _, p := range s.cfg.WritablePaths {
 		// "-": a path that does not exist (yet) is no error.
 		paths = append(paths, "-"+p)

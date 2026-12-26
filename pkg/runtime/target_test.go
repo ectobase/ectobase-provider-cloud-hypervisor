@@ -113,7 +113,6 @@ func TestPrepareMigrationRefusals(t *testing.T) {
 		vol  *machinev1alpha1.Volume
 		want string
 	}{
-		{emptyDisk("scratch", 1<<20), "machine has an EmptyDisk"},
 		{vhost, "vhost-user-blk live migration unsupported"},
 	} {
 		r := ref(unique("m"), unique("machine"), 2)

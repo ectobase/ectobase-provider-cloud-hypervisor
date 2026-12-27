@@ -116,6 +116,11 @@ in
       # mkfs.vfat, mmd and mcopy build the config disks; the init
       # container runs ectobase-ch-install-host by name, the probes
       # ectobase-ch-machineruntime.
+      # The registry shows them, and links the image to its repository.
+      Labels = {
+        "org.opencontainers.image.source" = "https://github.com/ectobase/ectobase-provider-cloud-hypervisor";
+        "org.opencontainers.image.revision" = rev;
+      };
       Env = [ "PATH=${lib.makeBinPath [ machineruntime installHost pkgs.dosfstools pkgs.mtools pkgs.coreutils ]}" ];
     };
   };

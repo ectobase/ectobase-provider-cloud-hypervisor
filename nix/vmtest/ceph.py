@@ -18,3 +18,17 @@ def ceph_ready(hosts):
         put(h, "/etc/ceph/ceph.conf", conf)
         put(h, "/etc/ceph/ceph.client.admin.keyring", keyring)
         h.succeed("ceph -s >/dev/null")
+
+
+def rbd_map(h, image, options=""):
+    """Map image on h and return its device. rbd waits for the events of the
+    kernel (noudev). Those of udev come from a udevd in rbd's own network
+    namespace, and a container has none: it would wait for ever.
+    Containers share the kernel, and rbd knows its device by the image's name
+    only: never map one image on two hosts at the same time."""
+    return h.succeed(f"timeout -v -s KILL 60 rbd device map -o noudev,noshare,ms_mode=crc {options} {image}").strip()
+
+
+def rbd_unmap(h, device):
+    """Unmap device on h. udev may have it open for a moment after a write."""
+    h.succeed(f"timeout -v -s KILL 60 sh -c 'until rbd device unmap -o noudev {device}; do sleep 1; done'")

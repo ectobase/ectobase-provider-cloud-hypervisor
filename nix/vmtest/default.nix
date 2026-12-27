@@ -68,8 +68,15 @@ let
         mount --rbind dev /dev
       '';
     };
-    # The devices belong to the udevd of the machine.
+    # The devices belong to the udevd of the machine. A container would start systemd's own udevd
+    # when /sys is writable in time, and one that starts now and then hides what depends on it.
     config.services.udev.enable = false;
+    config.systemd.suppressedSystemUnits = [
+      "systemd-udevd.service"
+      "systemd-udevd-control.socket"
+      "systemd-udevd-kernel.socket"
+      "systemd-udevd-varlink.socket"
+    ];
   };
   cephNode = { config, ... }: common // {
     environment.systemPackages = [ pkgs.ceph ];

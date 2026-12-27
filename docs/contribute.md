@@ -31,7 +31,8 @@ without root. They need no root: their VMs are units of your user, each test hos
 taps are in a network namespace of their own.
 
 **The `test-vm` targets** need `/dev/kvm` with nested virtualization, and no root either. Each host of the test is a NixOS
-VM, in which the runtime runs as root on the system's own systemd.
+VM, in which the runtime runs as root on the system's own systemd. `nix/vmtest` has the machines and the scripts, and
+[Tests with several machines](https://ectobase.dev/contribute/vm-tests/) says how to write one.
 
 | You changed | Run |
 |---|---|
@@ -53,20 +54,15 @@ all but these, which run once a week and [by hand](https://ectobase.dev/contribu
 | `vm-durable` | `make test-vm-durable-writes` | 35 minutes, 8 GB |
 | `vm-krbd` | `make spike-krbd`: Cloud Hypervisor without this runtime moves a guest with a Ceph disk | 4 minutes, up to 7 GB |
 
-On your machine the hosts of these tests are NixOS VMs. On GitHub they are containers with a systemd of their own, and the
-scripts are the same. A runner of GitHub is a VM itself: with VMs as hosts the guests would be three levels deep, and with
-an AMD processor they then need more than 5 minutes to boot.
+These are [tests with several machines](https://ectobase.dev/contribute/vm-tests/). On your machine the hosts are NixOS
+VMs, and on GitHub they are containers. `VMTEST_MACHINES=containers make ci GROUP=vm-e2e` runs one as GitHub does, in a VM.
 
-Containers share the kernel of the runner. So CI does not test
+[Containers share one kernel](https://ectobase.dev/contribute/vm-tests/#containers). So CI does not test a move between two
+kernels, each with its own KVM and clock. Every check of the tests runs in both. Each mapped disk has a Ceph client of its
+own, also on one kernel, so which host holds the lock, and that an old host is cut off, is tested in CI too.
 
-- a move between two kernels, each with its own KVM and clock. Both hosts have the one of the runner, which is Ubuntu's;
-- a host's own udev, and the modules that it loads when it boots.
-
-Every check of the tests runs in both. Each mapped disk has a Ceph client of its own, also on one kernel, so which host
-holds the lock, and that an old host is cut off, is tested in CI too.
-
-**Run them on your own machine before a release, and before you change how VMs move:** `make ci GROUP=vm-e2e`, and the
-other three. It works with both kinds of processor.
+**Run all four with VMs before a release, and before you change how VMs move:** `make ci GROUP=vm-e2e`, and the others. It
+works with both kinds of processor.
 
 **One test never runs in CI:** `make spike` moves a VM with a vhost-user-blk disk between two Cloud Hypervisors. It is
 expected to fail. It shows that a request that is open at the switch is lost, which is why such VMs move offline only.

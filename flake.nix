@@ -22,7 +22,7 @@
         lib = pkgs.lib;
         ceph = pkgs.ceph;
         testGuest = pkgs.callPackage ./nix/test-guest.nix { };
-        vmtest = import ./nix/vmtest { inherit pkgs testGuest; };
+        vmtest = import ./nix/vmtest { inherit pkgs testGuest; inherit (ectobase.lib) vmtest; };
         k8sSchemas = pkgs.callPackage ./nix/k8s-schemas.nix { };
         # The binaries, the host bundle and the image (nix/packages.nix),
         # tagged with the revision; a dirty tree's ends in -dirty.
@@ -60,8 +60,8 @@
           program = lib.getExe (ectobase.lib.docs.serve { inherit pkgs; });
         };
 
-        # The NixOS VM tests (nix/vmtest): `nix build .#checks.x86_64-linux.<name>`
-        # runs one in the sandbox; make test-vm runs their drivers.
+        # The tests with several machines (nix/vmtest). The targets test-vm* and spike-krbd of the
+        # Makefile build what they need and run them with vmtest.
         checks.vm-spike-krbd = vmtest.mkTest {
           name = "spike-krbd";
           testScript = builtins.readFile ./nix/vmtest/spike-krbd.py;
@@ -75,7 +75,7 @@
         checks.vm-paused-receive = vmtest.mkTest {
           name = "paused-receive";
           withCeph = false;
-          vmModule = { virtualisation.cores = lib.mkForce 4; };
+          hostModule = { virtualisation.cores = 4; };
           testScript = builtins.readFile ./nix/vmtest/paused-receive.py;
         };
         # The durable writes and the drain at the pause (test/durablewrites).
@@ -117,7 +117,7 @@
             kubeconform
             # ectoctl of the core above, built when it is first called.
             (writeShellScriptBin "ectoctl" ''exec nix run "path:${ectobase}#ectoctl" -- "$@"'')
-          ];
+          ] ++ lib.optional stdenv.hostPlatform.isLinux (ectobase.lib.vmtest.program { inherit pkgs; }); # make test-vm
           # The integration tests find the VMM, its firmware and the guest
           # here (internal/chtest).
           ECTOBASE_CH_BINARY = "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor";

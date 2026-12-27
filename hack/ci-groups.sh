@@ -42,9 +42,32 @@ prepare_runner() {
 }
 
 run_vm_e2e() { can_nest; make test-vm; }
-run_vm_paused() { can_nest; make test-vm-paused-receive; }
+run_vm_paused() { hosts_in_containers; make test-vm-paused-receive; }
 run_vm_durable() { can_nest; make test-vm-durable-writes; }
 run_vm_krbd() { can_nest; make spike-krbd; }
+
+# hosts_in_containers makes the hosts of a VM test containers on a hosted runner, and only there. The
+# runner is a VM itself: with VMs as hosts their guests are VMs in VMs in a VM, which is too slow with an
+# AMD processor. The hosts share the kernel of the runner then.
+hosts_in_containers() {
+  local modules=(rbd dm_mod sch_netem sch_prio sch_ingress cls_u32 act_police bridge veth tun) m missing=()
+  if [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then return; fi
+  say "$(sed -n 's/^model name.*: //p;T;q' /proc/cpuinfo), Linux $(uname -r), the hosts are containers"
+  for m in "${modules[@]}"; do sudo modprobe --dry-run --quiet "$m" || missing+=("$m"); done
+  if [ ${#missing[@]} != 0 ]; then
+    say "not in the kernel's basic package: ${missing[*]}"
+    sudo apt-get update --quiet=2
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install --yes --quiet=2 "linux-modules-extra-$(uname -r)"
+  fi
+  sudo modprobe --all "${modules[@]}"
+  # Each host has a systemd, and the default is 128.
+  sudo sysctl --quiet fs.inotify.max_user_instances=8192
+  # Docker drops what the machine forwards, on bridges too if this module is loaded.
+  if [ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]; then
+    sudo sysctl --quiet net.bridge.bridge-nf-call-iptables=0 net.bridge.bridge-nf-call-ip6tables=0
+  fi
+  export VMTEST_HOSTS=containers
+}
 
 # can_nest ends the group on a hosted runner with an AMD processor. A guest needs more than 5 minutes to
 # boot there, and 12 seconds with an Intel processor, with the firmware or without. With AMD, KVM asks

@@ -75,7 +75,7 @@
         checks.vm-paused-receive = vmtest.mkTest {
           name = "paused-receive";
           withCeph = false;
-          hostModule = { virtualisation.cores = lib.mkForce 4; };
+          vmModule = { virtualisation.cores = lib.mkForce 4; };
           testScript = builtins.readFile ./nix/vmtest/paused-receive.py;
         };
         # The durable writes and the drain at the pause (test/durablewrites).

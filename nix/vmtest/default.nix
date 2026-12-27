@@ -29,12 +29,48 @@ let
   };
   common = {
     networking.firewall.enable = false;
-    virtualisation.cores = 2;
     documentation.enable = false;
   };
+  vm = memory: disk: { virtualisation = { cores = 2; memorySize = memory; diskSize = disk; }; };
+  # A host that is a container: root on the kernel of the machine that runs the test, with its devices.
+  container = {
+    # A scope for each container. With --keep-unit they share the cgroups of the driver: the systemd of
+    # one host then finds the processes of the other in its units.
+    options.virtualisation.systemd-nspawn.options = lib.mkOption { apply = lib.remove "--keep-unit"; };
+    config.virtualisation.systemd-nspawn.options = [
+      "--capability=all"
+      # What the default filter denies: krbd's keys.
+      "--system-call-filter=@keyring"
+      # The scope allows a few devices only.
+      "--property=DeviceAllow="
+      "--property=DevicePolicy=auto"
+    ];
+    # systemd-nspawn shows a part of /sys, read-only, and a /dev of its own. krbd maps an image by
+    # writing to /sys, the runtime looks for a module there, and the devices come and go.
+    config.systemd.services.kernel-filesystems = {
+      wantedBy = [ "sysinit.target" ];
+      before = [ "sysinit.target" ];
+      unitConfig.DefaultDependencies = false;
+      path = [ pkgs.util-linux ];
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+      script = ''
+        mkdir -p /run/kernel/sys /run/kernel/dev
+        cd /run/kernel
+        mount -t sysfs sysfs sys
+        mount -t debugfs debugfs sys/kernel/debug
+        mount -t tracefs tracefs sys/kernel/tracing
+        mount --bind /sys/fs/cgroup sys/fs/cgroup
+        mount -t devtmpfs devtmpfs dev
+        for d in pts shm mqueue; do mkdir -p dev/$d; mount --bind /dev/$d dev/$d; done
+        mount --bind /dev/console dev/console
+        mount --rbind sys /sys
+        mount --rbind dev /dev
+      '';
+    };
+    # The devices belong to the udevd of the machine.
+    config.services.udev.enable = false;
+  };
   cephNode = { config, ... }: common // {
-    virtualisation.memorySize = 3072;
-    virtualisation.diskSize = 8192;
     environment.systemPackages = [ pkgs.ceph ];
     systemd.services.ceph-test = {
       wantedBy = [ "multi-user.target" ];
@@ -51,8 +87,6 @@ let
   };
   hostNode = extra: { ... }: common // {
     imports = [ extra ];
-    virtualisation.memorySize = 2048;
-    virtualisation.diskSize = 2048;
     # Nested KVM for cloud-hypervisor; rbd for krbd; device-mapper for
     # provider-ceph's staging of a migration target; netem to slow a link.
     boot.kernelModules = [ "kvm-amd" "kvm-intel" "rbd" "dm_mod" "sch_netem" ];
@@ -63,14 +97,23 @@ let
       ECTOBASE_CH_FIRMWARE = pkgs.OVMF-cloud-hypervisor.firmware;
     } // lib.optionalAttrs (testGuest != null) { ECTOBASE_CH_TEST_GUEST = "${testGuest}"; };
   };
+  mkHosts = { name, hosts, hostModule, withCeph, testScript, inContainers }:
+    let
+      machine = memory: disk: module: { imports = [ module (if inContainers then container else vm memory disk) ]; };
+      machines = lib.optionalAttrs withCeph { ceph = machine 3072 8192 cephNode; }
+        // lib.genAttrs hosts (_: machine 2048 2048 (hostNode hostModule));
+    in
+    pkgs.testers.runNixOSTest ({
+      inherit name;
+      testScript = builtins.readFile ./prelude.py + "\n" + lib.optionalString withCeph (builtins.readFile ./ceph.py + "\n")
+        + builtins.readFile ./ch.py + "\n" + testScript;
+    } // (if inContainers then { containers = machines; } else { nodes = machines; }));
 in
 {
   inherit cephBootstrap;
-  mkTest = { name, hosts ? [ "hostA" "hostB" ], hostModule ? { }, withCeph ? true, testScript }:
-    pkgs.testers.runNixOSTest {
-      inherit name;
-      nodes = lib.optionalAttrs withCeph { ceph = cephNode; } // lib.genAttrs hosts (_: hostNode hostModule);
-      testScript = builtins.readFile ./prelude.py + "\n" + lib.optionalString withCeph (builtins.readFile ./ceph.py + "\n")
-        + builtins.readFile ./ch.py + "\n" + testScript;
+  mkTest = { name, hosts ? [ "hostA" "hostB" ], hostModule ? { }, vmModule ? { }, withCeph ? true, testScript }:
+    let args = { inherit name hosts withCeph testScript; };
+    in mkHosts (args // { hostModule.imports = [ hostModule vmModule ]; inContainers = false; }) // {
+      inContainers = mkHosts (args // { inherit hostModule; inContainers = true; });
     };
 }

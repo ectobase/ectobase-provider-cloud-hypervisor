@@ -68,6 +68,16 @@ test-integration: ## Run every test; fail where KVM or the user systemd manager 
 VMTEST_BIN ?= $(CURDIR)/bin/vmtest
 # Recursive: evaluated only by the recipes that use it.
 SYSTEM = $(shell nix eval --raw --impure --expr builtins.currentSystem 2>/dev/null)
+# What the hosts of these tests are: vms, or containers. A container is root on the kernel of this
+# machine and leaves modules, devices and files there: only a runner that GitHub throws away may have
+# them (hosts_in_containers in hack/ci-groups.sh).
+VMTEST_HOSTS ?= vms
+vmtest_refuse = $(error VMTEST_HOSTS=containers is for the runners of GitHub only)
+vmtest_containers = $(if $(filter github-hosted,$(RUNNER_ENVIRONMENT)),.inContainers,$(vmtest_refuse))
+vmtest_kind = $(if $(filter containers,$(VMTEST_HOSTS)),$(vmtest_containers))
+vmtest_as = $(if $(vmtest_kind),sudo env)
+# What containers leave belongs to root, and goes with the runner.
+vmtest_state = $(if $(vmtest_kind),$$(mktemp -d /tmp/vmt.XXXX),$$rt)
 
 .PHONY: test-vm
 test-vm: ## Run the two-host end-to-end test with provider-ceph's krbd VolumePlugin in NixOS VMs (needs /dev/kvm, no root)
@@ -79,8 +89,8 @@ test-vm: ## Run the two-host end-to-end test with provider-ceph's krbd VolumePlu
 	# (vde1.ctl) there, and concurrent runs sharing one hang at "start all
 	# VLans".
 	rt="$$(mktemp -d /tmp/vmt.XXXX)" && trap 'rm -rf "$$rt"' EXIT && \
-		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-e2e.driver)" && \
-		cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" \
+		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-e2e$(vmtest_kind).driver)" && \
+		cd $(VMTEST_BIN) && $(vmtest_as) XDG_RUNTIME_DIR="$(vmtest_state)" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" \
 		"$$driver/bin/nixos-test-driver"
 
 .PHONY: test-vm-paused-receive
@@ -89,8 +99,8 @@ test-vm-paused-receive: ## Run the paused receive across two hosts (test/pausedr
 	$(GO) test -c -tags e2e -o $(VMTEST_BIN)/pausedreceive.test ./test/pausedreceive
 	$(GO) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime ./cmd/ectobase-ch-relay
 	rt="$$(mktemp -d /tmp/vmt.XXXX)" && trap 'rm -rf "$$rt"' EXIT && \
-		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-paused-receive.driver)" && \
-		cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" \
+		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-paused-receive$(vmtest_kind).driver)" && \
+		cd $(VMTEST_BIN) && $(vmtest_as) XDG_RUNTIME_DIR="$(vmtest_state)" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" \
 		"$$driver/bin/nixos-test-driver"
 
 .PHONY: spike
@@ -103,8 +113,8 @@ test-vm-durable-writes: ## Run the durable writes and the drain at the pause (te
 	$(GO) test -c -tags e2e -o $(VMTEST_BIN)/durablewrites.test ./test/durablewrites
 	$(GO) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime ./cmd/ectobase-ch-relay
 	rt="$$(mktemp -d /tmp/vmt.XXXX)" && trap 'rm -rf "$$rt"' EXIT && \
-		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-durable-writes.driver)" && \
-		cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_RUN="$(RUN)" \
+		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-durable-writes$(vmtest_kind).driver)" && \
+		cd $(VMTEST_BIN) && $(vmtest_as) XDG_RUNTIME_DIR="$(vmtest_state)" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_RUN="$(RUN)" \
 		"$$driver/bin/nixos-test-driver"
 
 .PHONY: spike-krbd

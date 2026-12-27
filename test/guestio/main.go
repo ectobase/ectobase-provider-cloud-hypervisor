@@ -127,6 +127,11 @@ func check(b []byte, id uint64, n int) bool {
 	return true
 }
 
+// rest is a worker's pause between two requests, pause on average. With the same
+// pause for all they would go in step, and the disk of a slow link would have
+// nothing outstanding for that long after each round.
+func rest(pause time.Duration) { time.Sleep(rand.N(2*pause + 1)) }
+
 // do runs one request, counted as outstanding while the disk has it.
 func (d *disk) do(kind string, f func() error) error {
 	d.mu.Lock()
@@ -170,13 +175,13 @@ func (d *disk) write(pause time.Duration) {
 			d.last = max(d.last, n)
 			d.mu.Unlock()
 		}
-		time.Sleep(pause)
+		rest(pause)
 	}
 }
 
 func (d *disk) read(pause time.Duration) {
 	b := buffer(block)
-	for ; ; time.Sleep(pause) {
+	for ; ; rest(pause) {
 		d.mu.Lock()
 		n := -1
 		if d.last >= 0 {
@@ -201,7 +206,7 @@ func (d *disk) read(pause time.Duration) {
 }
 
 func (d *disk) flush(pause time.Duration) {
-	for ; ; time.Sleep(pause) {
+	for ; ; rest(pause) {
 		_ = d.do("flush", func() error { return syscall.Fdatasync(int(d.file.Fd())) })
 	}
 }
@@ -215,7 +220,7 @@ func (d *disk) discard(pause time.Duration) {
 			}
 			return nil
 		})
-		time.Sleep(pause)
+		rest(pause)
 	}
 }
 
@@ -273,7 +278,7 @@ func (d *disk) verify() Verified {
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	writers := fs.Int("writers", 16, "writers of numbered blocks per disk")
-	pause := fs.Duration("pause", 5*time.Millisecond, "each worker's pause between two requests")
+	pause := fs.Duration("pause", 5*time.Millisecond, "each worker's pause between two requests, on average")
 	mixed := fs.Bool("mixed", false, "read, flush and discard too")
 	_ = fs.Parse(args)
 	var disks []*disk

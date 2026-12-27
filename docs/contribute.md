@@ -101,6 +101,12 @@ To build against checkouts of core and of
 [provider-ceph](https://github.com/ectobase/ectobase-provider-ceph) beside this one, run `make dev-workspace`
 ([Work across the repositories](https://ectobase.dev/contribute/repositories/)). `GOWORK=off` builds without them.
 
+## Images of main { #images }
+
+The workflow `images` publishes the images of the newest commit of `main`, with its short hash as the tag. The
+[end-to-end tests](https://e2e.ectobase.dev) pull them. They are not releases, and are deleted after 30 days:
+[Images of main](https://ectobase.dev/contribute/ci/#images).
+
 ## Known gaps
 
 - There is no launcher for hosts without systemd, such as Talos.

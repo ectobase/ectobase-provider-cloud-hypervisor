@@ -228,7 +228,7 @@ func (m *machine) unmapRefused(t *testing.T) {
 		if inflight(m.devs[i]) == 0 {
 			continue
 		}
-		out, err := exec.Command("timeout", "-s", "KILL", "10", "rbd", "device", "unmap", m.e.HostA[img]).CombinedOutput()
+		out, err := exec.Command("timeout", "-s", "KILL", "10", "rbd", "device", "unmap", "-o", "noudev", m.e.HostA[img]).CombinedOutput()
 		if err == nil || !strings.Contains(string(out), "(16)") {
 			t.Errorf("rbd unmap of %s with requests outstanding: %v: %s, want EBUSY", img, err, out)
 		}

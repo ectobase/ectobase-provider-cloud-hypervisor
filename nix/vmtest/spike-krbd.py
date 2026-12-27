@@ -18,13 +18,14 @@ admin.succeed("rbd create --size 256M rbd/vol1/disk")
 features = json.loads(admin.succeed("rbd info --format json rbd/vol1/disk"))["features"]
 admin.log(f"features: {features}")
 assert "exclusive-lock" in features, features
-admin.succeed("rbd map -o noshare,ms_mode=crc rbd/vol1/disk >/tmp/admin-dev && "
-              "dd if=$ECTOBASE_CH_TEST_GUEST/disk.raw of=$(cat /tmp/admin-dev) bs=1M oflag=direct status=none && rbd unmap $(cat /tmp/admin-dev)")
+admin_dev = rbd_map(admin, "rbd/vol1/disk")
+admin.succeed(f"dd if=$ECTOBASE_CH_TEST_GUEST/disk.raw of={admin_dev} bs=1M oflag=direct status=none")
+rbd_unmap(admin, admin_dev)
 dev = {}
 for h, user in [(hostA, "ecto-att-a"), (hostB, "ecto-att-b")]:
     key = new_user(admin, user, "rbd", "vol1", "disk")
     put(h, f"/etc/ceph/ceph.client.{user}.keyring", f"[client.{user}]\n\tkey = {key}\n", "0600")
-    dev[h.name] = h.succeed(f"rbd device map -o noshare,ms_mode=crc --id {user} --keyring /etc/ceph/ceph.client.{user}.keyring rbd/vol1/disk").strip()
+    dev[h.name] = rbd_map(h, "rbd/vol1/disk", f"--id {user} --keyring /etc/ceph/ceph.client.{user}.keyring")
     h.succeed(f"mkdir -p {VM} && ln -sf {dev[h.name]} {VM}/vol-root.blk")
     config_disk(h, "#cloud-config\n# ectobase-counter\n")
     h.log(f"{h.name}: mapped {dev[h.name]} as client.{user}")

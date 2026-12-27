@@ -27,7 +27,7 @@ for case in CASES:
         image = f"{case}-{disk}"
         hostA.succeed(f"rbd create --size 768M --image-feature layering,exclusive-lock rbd/{image}")
         for h in hosts:
-            device[h.name][image] = h.succeed(f"rbd device map -o noshare,ms_mode=crc rbd/{image}").strip()
+            device[h.name][image] = rbd_map(h, f"rbd/{image}")
     hostA.succeed(f"dd if=$ECTOBASE_CH_TEST_GUEST/disk.raw of={device['hostA'][case + '-boot']} bs=1M oflag=direct status=none")
 hostA.succeed("sync; blockdev --flushbufs /dev/rbd*[0-9]")
 

@@ -15,10 +15,10 @@
 // The target host's provider runs the router (Listener) on the host's one
 // migration port. The endpoint PrepareMigration returns is
 // ch-migrate://<host:port>/<token>. The source relay connects and sends,
-// in the clear, "ECTOBASE-CH-MIGRATE/2 <sha256 of the token, hex>\n"; the
+// in the clear, "ECTOBASE-CH-MIGRATE/3 <sha256 of the token, hex>\n"; the
 // router hands the connection, by descriptor, to the target relay that
 // hash names (or answers "ERR <reason>\n" and closes). The target relay
-// answers "OK\n", serves TLS, and reads "TOKEN <token> <machine id>\n"
+// answers "OK\n", serves TLS, and reads "TOKEN <token> <machine id> <attempt>\n"
 // inside it; it answers "OK\n" and splices, or "ERR <reason>\n" and
 // closes. A token is for one machine: presented with another machine id it
 // is refused, and burned.

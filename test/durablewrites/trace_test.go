@@ -47,7 +47,9 @@ func (r request) String() string {
 	return fmt.Sprintf("%s %s of %s (%d) %s-%s:\n%s", r.dev, r.kind, r.comm, r.tgid, r.start, r.done, strings.Join(r.lines, ""))
 }
 
-// trace records every request from now on, until requests reads them.
+// trace records every request from now on, until requests reads them. It
+// returns once those that began before are done, as the trace does not have
+// them: the storage must answer.
 func trace(t *testing.T) {
 	t.Helper()
 	if _, err := os.Stat(tracing + "trace"); err != nil {
@@ -70,6 +72,7 @@ func trace(t *testing.T) {
 		_ = os.WriteFile(tracing+"tracing_on", []byte("0"), 0)
 		_ = os.WriteFile(tracing+"events/enable", []byte("0"), 0)
 	})
+	time.Sleep(3 * time.Second) // a request takes some 100 ms (boot's link)
 }
 
 // comm-TID (TGID) [CPU] flags secs.usecs: event: MAJ,MIN KIND [BYTES ()] SECTOR + N ...

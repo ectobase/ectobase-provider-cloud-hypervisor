@@ -197,20 +197,17 @@ func (m *machine) migrate(t *testing.T) {
 	}
 }
 
-// watch samples the source's devices about every millisecond: what they had
-// outstanding when the pause began, and when it sent the handover on.
+// watch looks about every millisecond whether the source began the pause, and
+// whether it sent the handover on.
 type watch struct {
 	stop chan struct{}
 	wg   sync.WaitGroup
 
 	pausing, forwarded time.Time
-	// atPause is each device's requests at the first sample after the pause
-	// began.
-	atPause []int
 }
 
 func (m *machine) watch() *watch {
-	w := &watch{stop: make(chan struct{}), atPause: make([]int, len(m.devs))}
+	w := &watch{stop: make(chan struct{})}
 	from := len(events(m.src.Id))
 	w.wg.Go(func() {
 		for {
@@ -221,9 +218,6 @@ func (m *machine) watch() *watch {
 			}
 			if w.pausing.IsZero() && chapi.LastOf(events(m.src.Id), from, "pausing") != "" {
 				w.pausing = time.Now()
-				for i, d := range m.devs {
-					w.atPause[i] = inflight(d)
-				}
 			}
 			if w.forwarded.IsZero() {
 				// The file's own time: no later than it stood.
@@ -408,11 +402,11 @@ func nothingOutstanding(t *testing.T, image string) {
 	if w.forwarded.IsZero() {
 		t.Fatal("the source left no complete-forwarded")
 	}
-	m.nothingOutstanding(t, vmm, monotonic(t, w.forwarded))
-	t.Logf("outstanding on %v when the pause began: %v; pause to handover %s", m.devs, w.atPause, w.forwarded.Sub(w.pausing).Round(time.Millisecond))
-	for i, d := range m.devs {
-		if w.atPause[i] <= 0 {
-			t.Errorf("%s had nothing outstanding when the pause began: the drain had nothing to do", d)
+	drained := m.nothingOutstanding(t, vmm, monotonic(t, w.pausing), monotonic(t, w.forwarded))
+	t.Logf("requests of the VMM that ended between the pause and the handover: %v; pause to handover %s", drained, w.forwarded.Sub(w.pausing).Round(time.Millisecond))
+	for _, d := range m.devs {
+		if drained[d] == 0 {
+			t.Errorf("no request on %s ended between the pause and the handover: the drain had nothing to do", d)
 		}
 	}
 	con := m.promote(t)
@@ -429,7 +423,9 @@ func nothingOutstanding(t *testing.T, image string) {
 // no request on m's devices was outstanding then, whoever's, and the VMM
 // issued none after (others may: udev probes a disk its writer closed). The
 // third is the kernel's log: no write failed as the client was cut off.
-func (m *machine) nothingOutstanding(t *testing.T, vmm int, forwarded time.Duration) {
+// It returns by device how many of the VMM's requests ended after pausing: what
+// the drain waited for.
+func (m *machine) nothingOutstanding(t *testing.T, vmm int, pausing, forwarded time.Duration) map[string]int {
 	t.Helper()
 	lines := endTrace(t)
 	count, late := map[string]map[string]int{}, map[string]int{}
@@ -463,12 +459,15 @@ func (m *machine) nothingOutstanding(t *testing.T, vmm int, forwarded time.Durat
 	if disks != len(m.devs) {
 		t.Errorf("the trace has %d disks, want %d", disks, len(m.devs))
 	}
-	ours, others := 0, map[string]int{}
+	ours, others, drained := 0, map[string]int{}, map[string]int{}
 	var last time.Duration
 	for _, r := range requests(t, lines, m.devs) {
 		if r.tgid == vmm {
 			ours++
 			last = max(last, r.done)
+			if r.done > pausing {
+				drained[r.dev]++
+			}
 		}
 		switch {
 		case r.start < forwarded && (r.done == 0 || r.done >= forwarded):
@@ -482,10 +481,11 @@ func (m *machine) nothingOutstanding(t *testing.T, vmm int, forwarded time.Durat
 	if w := failedWrites(t, m.devs, forwarded); len(w) > 0 {
 		t.Errorf("writes failed as the source was cut off after the handover:\n%s", strings.Join(w, ""))
 	}
-	if ours < 20 {
+	if ours < 20 { // the guest makes some 20 a second: is the trace whole?
 		t.Errorf("the trace has only %d requests of the VMM %d", ours, vmm)
 	}
 	t.Logf("%d requests of the VMM, the last done %s before the handover was sent; others' after it: %v", ours, forwarded-last, others)
+	return drained
 }
 
 // standstill cuts hostA's link, migrates, and waits until the source's

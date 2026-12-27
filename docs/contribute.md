@@ -53,17 +53,25 @@ all but these, which run once a week and [by hand](https://ectobase.dev/contribu
 | `vm-durable` | `make test-vm-durable-writes` | 35 minutes, 8 GB |
 | `vm-krbd` | `make spike-krbd`: Cloud Hypervisor without this runtime moves a guest with a Ceph disk | 4 minutes, up to 7 GB |
 
-A runner of GitHub is a VM itself. The hosts of these tests are VMs in it, and their guests are VMs in those. On a runner
-with an AMD processor that third level is too slow: a guest needs more than 5 minutes to boot, and 12 seconds on one with
-an Intel processor. GitHub does not let us choose the processor. On an AMD runner these groups therefore end at once and
-report that they **did not run**, in a warning and in the summary of the run. The job is green all the same, so look for
-the warning.
+On your machine the hosts of these tests are NixOS VMs. On GitHub those of `vm-e2e`, `vm-paused` and `vm-krbd` are
+containers with a systemd of their own, and the scripts are the same. A runner of GitHub is a VM itself: with VMs as hosts
+the guests are three levels deep, and with an AMD processor they then need more than 5 minutes to boot.
 
-On `main` the workflow then starts those groups again by itself, as they may get another runner. After five runs it
-gives up and says so in an issue with the label `did-not-run`. Then start them by hand (**Actions → ci → Run workflow**,
-with the names of the groups), or run them on your own machine, which works with both kinds of processor:
-`make ci GROUP=vm-e2e`. Do that before a release if a group has not run since the last one, and before you change how VMs
-move.
+Containers share the kernel of the runner. So these three do not test there
+
+- a move between two kernels, each with its own KVM and clock. Both hosts have the one of the runner, which is Ubuntu's;
+- a host's own udev, and the modules that it loads when it boots.
+
+Every check of the tests runs in both. Each mapped disk has a Ceph client of its own, also on one kernel, so which host
+holds the lock is tested in CI too.
+
+`vm-durable` has VMs as hosts on GitHub too. On a runner with an AMD processor it therefore ends at once and reports that it
+**did not run**, in a warning and in the summary of the run. The job is green all the same. On `main` the workflow then
+starts it again by itself, as it may get another runner. After five runs it gives up and says so in an issue with the label
+`did-not-run`. Then start it by hand (**Actions → ci → Run workflow**, with `vm-durable`).
+
+**Run all four on your own machine before a release, and before you change how VMs move:** `make ci GROUP=vm-e2e`, and the
+others. It works with both kinds of processor.
 
 **One test never runs in CI:** `make spike` moves a VM with a vhost-user-blk disk between two Cloud Hypervisors. It is
 expected to fail. It shows that a request that is open at the switch is lost, which is why such VMs move offline only.

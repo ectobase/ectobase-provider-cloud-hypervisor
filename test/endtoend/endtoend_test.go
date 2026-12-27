@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -553,6 +554,11 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	// Epoch 2 on hostA; the guest counts.
 	m1 := ref(2)
 	root1, att1, release1 := stage(a, 2, active)
+	// hostA's device. Later hostB's is listed too if the hosts share a kernel.
+	source := mappingsOf(t, vol)
+	if len(source) != 1 {
+		t.Fatalf("mappings of the volume, staged on hostA: %v, want one", source)
+	}
 	create(a, m1, active, spec(root1))
 	a.wait(t, m1.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	conA := a.exec(t, m1)
@@ -622,7 +628,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		t.Fatalf("the source's release: %v, want FLUSHED", got)
 	}
 	sourceRelease := time.Since(t0)
-	if mapped := mappingsOf(t, vol); len(mapped) != 0 {
+	if mapped := mappingsOf(t, vol); slices.Contains(mapped, source[0]) {
 		t.Fatalf("hostA still maps the volume after the source's Unstage: %v", mapped)
 	}
 
@@ -785,7 +791,7 @@ func notFenced(t *testing.T, rt *rbdruntime.Runtime, vol string) {
 	}
 }
 
-// mappingsOf lists this host's krbd mappings of volume vol (its RBD
+// mappingsOf lists this kernel's krbd mappings of volume vol (its RBD
 // namespace), as rbd showmapped reports them.
 func mappingsOf(t *testing.T, vol string) []string {
 	t.Helper()

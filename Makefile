@@ -119,7 +119,10 @@ test-vm-durable-writes: ## Run the durable writes and the drain at the pause (te
 
 .PHONY: spike-krbd
 spike-krbd: ## Migrate a VM with a krbd disk between two NixOS VM hosts, with cloud-hypervisor alone
-	nix build --no-link -L .#checks.$(SYSTEM).vm-spike-krbd
+	mkdir -p $(VMTEST_BIN)
+	rt="$$(mktemp -d /tmp/vmt.XXXX)" && trap 'rm -rf "$$rt"' EXIT && \
+		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-spike-krbd$(vmtest_kind).driver)" && \
+		cd $(VMTEST_BIN) && $(vmtest_as) XDG_RUNTIME_DIR="$(vmtest_state)" "$$driver/bin/nixos-test-driver"
 
 # The package whose vendor directory nix/vendor-hash pins.
 VENDOR_PACKAGE := ectobase-ch-relay

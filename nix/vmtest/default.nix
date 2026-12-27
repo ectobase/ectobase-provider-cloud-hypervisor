@@ -57,6 +57,7 @@ let
         mkdir -p /run/kernel/sys /run/kernel/dev
         cd /run/kernel
         mount -t sysfs sysfs sys
+        mount -o remount,rw sys
         mount -t debugfs debugfs sys/kernel/debug
         mount -t tracefs tracefs sys/kernel/tracing
         mount --bind /sys/fs/cgroup sys/fs/cgroup

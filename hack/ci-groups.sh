@@ -68,13 +68,3 @@ hosts_in_containers() {
   fi
   export VMTEST_HOSTS=containers
 }
-
-# can_nest ends the group on a hosted runner with an AMD processor. A guest needs more than 5 minutes to
-# boot there, and 12 seconds with an Intel processor, with the firmware or without. With AMD, KVM asks
-# Hyper-V to flush the TLB at each entry into a nested guest and at each exit. GitHub does not let us
-# choose the processor.
-can_nest() {
-  [ -n "${GITHUB_ACTIONS:-}" ] && [ -d /sys/module/kvm_amd ] || return 0
-  # shellcheck disable=SC2154 # hack/ci.sh sets group
-  did_not_run "This runner has an AMD processor ($(sed -n 's/^model name.*: //p;T;q' /proc/cpuinfo)), on which guests three levels deep are too slow for these tests. On main it starts again by itself, five times at most, to get another runner. Or run it on your own machine: make ci GROUP=$group"
-}

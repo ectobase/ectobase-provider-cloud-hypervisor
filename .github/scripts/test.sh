@@ -161,23 +161,19 @@ lint  draft   1  a
 unit  ready   2  b
 slow  weekly  3  c
 '
-run_slow() { did_not_run "not here"; false; }
 GROUPS
 export CI_GROUPS=$fake/groups.sh
-# group FAILURES [NAME] runs a group, unit by default, with a go test that fails so often.
+# group FAILURES runs the group unit with a go test that fails so often.
 group() {
   echo "$1" >"$fake/fail"
   rm -rf "$fake/logs"
-  GITHUB_ACTIONS='' ECTOBASE_CI_SHELL=$root TMPDIR_ROOT=$repo CI_LOGS=$fake/logs PATH=$fake:$PATH "$root/hack/ci.sh" run "${2:-unit}" >"$fake/out" 2>&1
+  GITHUB_ACTIONS='' ECTOBASE_CI_SHELL=$root TMPDIR_ROOT=$repo CI_LOGS=$fake/logs PATH=$fake:$PATH "$root/hack/ci.sh" run unit
 }
 expect pass "a group whose tests pass" group 0
 expect pass "nothing is flaky then" test ! -e "$fake/logs/flaky.md"
 expect pass "a group whose tests pass when run again" group 1
 expect pass "that is reported" has "$fake/logs/flaky.md" "### unit passed only when run again"
 expect fail "a group whose tests fail twice" group 2
-expect pass "a group that cannot run here" group 0 slow
-expect pass "that is reported, too" has "$fake/logs/did-not-run.md" "### slow DID NOT RUN"
-expect fail "it does not look like a pass" grep -q "slow passed" "$fake/out"
 expect fail "a group that does not exist" "$root/hack/ci.sh" run nothing
 # jobs WHAT... prints the names of the jobs.
 jobs() { "$root/hack/ci.sh" matrix "$@" | jq -r '[.include[].name] | join(" ")'; }

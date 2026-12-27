@@ -136,26 +136,37 @@ func inflight(dev string) int {
 	return r + w
 }
 
-// client is the address of hostA's Ceph client that has image open. An
-// earlier case's dead link ended its watch: krbd takes a while to renew it.
+// client is the address of hostA's Ceph client that has image mapped, once it reaches Ceph.
+// An earlier case's dead link ended its connection: TCP tries again after a pause that
+// grows to two minutes. The address is the kernel's own: the image's watch names it too,
+// but krbd renews that at its leisure.
 func (e *environment) client(t *testing.T, image string) string {
 	t.Helper()
-	var st struct {
-		Watchers []struct{ Address string }
-	}
-	for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(time.Second) {
-		st.Watchers = nil
-		if err := json.Unmarshal([]byte(sh(t, "rbd status --format json rbd/"+image)), &st); err != nil {
-			t.Fatal(err)
+	read := make(chan error, 1)
+	go func() {
+		out, err := exec.Command("dd", "if="+e.HostA[image], "of=/dev/null", "bs=4096", "count=1", "iflag=direct").CombinedOutput()
+		if err != nil {
+			err = fmt.Errorf("%w: %s", err, out)
 		}
-		for _, w := range st.Watchers {
-			if strings.Contains(w.Address, e.HostAIP+":") {
-				return w.Address
-			}
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatalf("hostA reads %s: %v", image, err)
 		}
+	case <-time.After(3 * time.Minute):
+		t.Fatalf("hostA does not reach Ceph: a read of %s has no answer after 3 minutes", image)
 	}
-	t.Fatalf("no client of hostA (%s) watches %s: %+v", e.HostAIP, image, st)
-	return ""
+	dev := name(t, e.HostA[image])
+	if below, _ := filepath.Glob("/sys/block/" + dev + "/slaves/rbd*"); len(below) == 1 {
+		dev = filepath.Base(below[0]) // the "dm-linear" cases
+	}
+	addr := strings.TrimSpace(sh(t, "cat /sys/bus/rbd/devices/"+strings.TrimPrefix(dev, "rbd")+"/client_addr"))
+	if !strings.HasPrefix(addr, e.HostAIP+":") {
+		t.Fatalf("the client of %s on hostA is %q, want one of %s", image, addr, e.HostAIP)
+	}
+	return addr
 }
 
 // cutOff blocklists Ceph clients, through hostB.

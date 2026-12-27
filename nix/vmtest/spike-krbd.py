@@ -40,6 +40,10 @@ api(hostA, "PUT", "vm.create", cfg)
 serial_attach(hostA)
 api(hostA, "PUT", "vm.boot")
 wait_serial(hostA, "ECTOBASE-COUNTER-VERIFIED 0")
+# The counter starts two programs for each write, and the disk rests meanwhile: too long with a slow
+# processor. Three more writers, behind the counter's blocks, keep it busy. They move with the guest.
+for block in [400001, 400002, 400003]:
+    send(hostA, f"while [ ! -e /stop ]; do dd if=/dev/zero of=/dev/vda bs=512 seek={block} count=1 oflag=direct conv=notrunc 2>/dev/null; done &")
 hostA.sleep(5)
 
 ip = {h.name: h.succeed("ip -4 -o addr show eth1 | awk '{print $4}' | cut -d/ -f1").strip() for h in hosts}

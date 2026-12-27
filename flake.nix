@@ -8,7 +8,7 @@
     flake-utils.url = "github:numtide/flake-utils";
     # Core, for the theme and the build of the documentation. make bump-core moves it with go.mod.
     ectobase = {
-      url = "github:ectobase/ectobase/b01020969d9eaf7f12b470a1c67f40188440ab85";
+      url = "github:ectobase/ectobase/90ea9f3415baad1c86c3d52997718e7b6d92a3b7";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.flake-utils.follows = "flake-utils";
     };
@@ -115,6 +115,8 @@
             ceph # rbd, ceph: the VM tests' cluster tools
             kubernetes-helm
             kubeconform
+            # ectoctl of the core above, built when it is first called.
+            (writeShellScriptBin "ectoctl" ''exec nix run "path:${ectobase}#ectoctl" -- "$@"'')
           ];
           # The integration tests find the VMM, its firmware and the guest
           # here (internal/chtest).

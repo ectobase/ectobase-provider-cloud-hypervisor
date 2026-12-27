@@ -56,14 +56,14 @@ all but these, which run once a week and [by hand](https://ectobase.dev/contribu
 A runner of GitHub is a VM itself. The hosts of these tests are VMs in it, and their guests are VMs in those. On a runner
 with an AMD processor that third level is too slow: a guest needs more than 5 minutes to boot, and 12 seconds on one with
 an Intel processor. GitHub does not let us choose the processor. On an AMD runner these groups therefore end at once and
-report that they **did not run**: in a warning, in the summary of the run and, on `main`, in an issue with the label
-`did-not-run`. The job is green all the same, so look for the warning.
+report that they **did not run**, in a warning and in the summary of the run. The job is green all the same, so look for
+the warning.
 
-To run a group that did not run:
-
-- Start it again: **Actions → ci → Run workflow**, with the name of the group. It may get another runner.
-- Or run it on your own machine, which works with both kinds of processor: `make ci GROUP=vm-e2e`. Do that before a
-  release if the issue shows no run of the group since the last one, and before you change how VMs move.
+On `main` the workflow then starts those groups again by itself, as they may get another runner. After five runs it
+gives up and says so in an issue with the label `did-not-run`. Then start them by hand (**Actions → ci → Run workflow**,
+with the names of the groups), or run them on your own machine, which works with both kinds of processor:
+`make ci GROUP=vm-e2e`. Do that before a release if a group has not run since the last one, and before you change how VMs
+move.
 
 **One test never runs in CI:** `make spike` moves a VM with a vhost-user-blk disk between two Cloud Hypervisors. It is
 expected to fail. It shows that a request that is open at the switch is lost, which is why such VMs move offline only.

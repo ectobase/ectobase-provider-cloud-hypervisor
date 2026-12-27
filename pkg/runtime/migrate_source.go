@@ -640,6 +640,11 @@ func (s *Server) applySend(id string, o outcome) bool {
 		s.log.Error("saving a migration's outcome", "id", id, "error", err)
 		return false
 	}
+	if m.Phase == phaseSucceeded {
+		s.mu.Lock()
+		s.endConsole(id, migratedAway(id))
+		s.mu.Unlock()
+	}
 	if rec.Standstill != nil {
 		s.log.Error("a failed send left a guest standing still", "id", id, "message", m.Message)
 		s.stopBackground("stop/" + id)

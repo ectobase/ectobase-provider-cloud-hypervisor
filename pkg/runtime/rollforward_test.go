@@ -21,7 +21,7 @@ import (
 func TestRollForward(t *testing.T) {
 	p := newPair(t, counterSpec(t, 256<<20))
 	p.src.srv.relayTest.DropAfterComplete = true
-	p.src.exec(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
+	p.src.console(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
 	p.neverTwo(t)
 	endpoint := p.prepare(t)
 

@@ -136,22 +136,22 @@ func (h *host) restartDaemon(t *testing.T) {
 	}
 }
 
-// console is a session on a machine's serial console (Exec).
+// console is a session on a machine's serial console.
 type console struct {
-	stream machinev1alpha1.MachineRuntime_ExecClient
+	stream machinev1alpha1.MachineRuntime_ConsoleClient
 	mu     sync.Mutex
 	out    strings.Builder
 }
 
-func (h *host) exec(t *testing.T, ref *machinev1alpha1.MachineRef) *console {
+func (h *host) console(t *testing.T, ref *machinev1alpha1.MachineRef) *console {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	stream, err := h.mr.Exec(ctx)
+	stream, err := h.mr.Console(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := stream.Send(&machinev1alpha1.ExecRequest{Input: &machinev1alpha1.ExecRequest_Start{Start: &machinev1alpha1.ExecStart{Ref: ref}}}); err != nil {
+	if err := stream.Send(&machinev1alpha1.ConsoleRequest{Input: &machinev1alpha1.ConsoleRequest_Start{Start: &machinev1alpha1.ConsoleStart{Ref: ref}}}); err != nil {
 		t.Fatal(err)
 	}
 	c := &console{stream: stream}
@@ -177,7 +177,7 @@ func (c *console) output() string {
 
 func (c *console) send(t *testing.T, line string) {
 	t.Helper()
-	if err := c.stream.Send(&machinev1alpha1.ExecRequest{Input: &machinev1alpha1.ExecRequest_Stdin{Stdin: []byte(line + "\n")}}); err != nil {
+	if err := c.stream.Send(&machinev1alpha1.ConsoleRequest{Input: &machinev1alpha1.ConsoleRequest_Stdin{Stdin: []byte(line + "\n")}}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -247,6 +247,21 @@ func (h *host) wait(t *testing.T, id, what string, cond func(*machinev1alpha1.Ma
 	}
 }
 
+// noConsole checks that ref, a target before its Promote, has no console.
+func (h *host) noConsole(t *testing.T, ref *machinev1alpha1.MachineRef) {
+	t.Helper()
+	stream, err := h.mr.Console(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&machinev1alpha1.ConsoleRequest{Input: &machinev1alpha1.ConsoleRequest_Start{Start: &machinev1alpha1.ConsoleStart{Ref: ref}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("the console of a target before its Promote: %v, want FAILED_PRECONDITION", err)
+	}
+}
+
 // instanceID is the instance_id of h's daemon process.
 func (h *host) instanceID(t *testing.T) string {
 	t.Helper()
@@ -274,9 +289,8 @@ func receivedPaused(attempt string) func(*machinev1alpha1.Machine) bool {
 }
 
 // still checks that machine ref on h executes nothing: its state is
-// received-paused, no vCPU thread ran since base, and c (a console on it,
-// may be nil) printed no counter from offset from.
-func (h *host) still(t *testing.T, ref *machinev1alpha1.MachineRef, attempt string, base map[string]int, c *console, from int, when string) {
+// received-paused, and no vCPU thread ran since base.
+func (h *host) still(t *testing.T, ref *machinev1alpha1.MachineRef, attempt string, base map[string]int, when string) {
 	t.Helper()
 	resp, err := h.mr.GetMachine(t.Context(), &machinev1alpha1.GetMachineRequest{Id: ref.GetId()})
 	if err != nil {
@@ -290,12 +304,6 @@ func (h *host) still(t *testing.T, ref *machinev1alpha1.MachineRef, attempt stri
 		// A paused vCPU thread sleeps; a running one spins its counter.
 		if n-base[name] > 1 {
 			t.Fatalf("%s: vCPU %s of the paused target ran %d ticks (%v -> %v)", when, name, n-base[name], base, now)
-		}
-	}
-	if c != nil {
-		// Not beats: an unfinished line counts, too.
-		if got := c.output()[from:]; strings.Contains(got, "HB-") {
-			t.Fatalf("%s: the paused target's guest printed its counters: %q", when, tail(got))
 		}
 	}
 	t.Logf("%s: PAUSED, RECEIVED_PAUSED; vCPU ticks %v (from %v); no counter printed", when, now, base)
@@ -344,7 +352,7 @@ func TestPausedReceiveAcrossHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.wait(t, src.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-	conA := a.exec(t, src)
+	conA := a.console(t, src)
 	if m := conA.run(t, "echo CPUS-$(grep -c ^processor /proc/cpuinfo)", regexp.MustCompile(`CPUS-(\d+)\r?\n`)); m[1] != strconv.Itoa(vcpus) {
 		t.Fatalf("the guest has %s CPUs, want %d", m[1], vcpus)
 	}
@@ -398,9 +406,9 @@ func TestPausedReceiveAcrossHosts(t *testing.T) {
 		t.Fatalf("hostB right after SUCCEEDED: %v (receive %v), want PAUSED, RECEIVED_PAUSED", resp.GetMachine().GetState(), resp.GetMachine().GetReceive())
 	}
 	base := b.vcpuTicks(t, dst.Id)
-	conB := b.exec(t, dst)
+	b.noConsole(t, dst)
 	time.Sleep(stillFor)
-	b.still(t, dst, attempt, base, conB, 0, "paused")
+	b.still(t, dst, attempt, base, "paused")
 
 	// UpdatePower never resumes it.
 	for _, p := range []machinev1alpha1.Power{machinev1alpha1.Power_POWER_ON, machinev1alpha1.Power_POWER_OFF} {
@@ -409,22 +417,21 @@ func TestPausedReceiveAcrossHosts(t *testing.T) {
 			t.Fatalf("UpdatePower %v of the received target: %v, want PROMOTION_REQUIRED", p, err)
 		}
 	}
-	b.still(t, dst, attempt, base, conB, 0, "after UpdatePower")
+	b.still(t, dst, attempt, base, "after UpdatePower")
 
-	// A restart of hostB's daemon observes only. The console went with the
-	// old daemon; the vCPU threads' time covers the gap.
+	// A restart of hostB's daemon observes only. The vCPU threads' time covers
+	// the gap.
 	before := b.instanceID(t)
 	b.restartDaemon(t)
 	if again := b.instanceID(t); again == before {
 		t.Fatalf("hostB's daemon has the instance_id %q before and after its restart", again)
 	}
 	b.wait(t, dst.Id, "the target after the restart", receivedPaused(attempt))
-	conB = b.exec(t, dst)
+	b.noConsole(t, dst)
 	time.Sleep(stillFor)
-	b.still(t, dst, attempt, base, conB, 0, "after the daemon's restart")
+	b.still(t, dst, attempt, base, "after the daemon's restart")
 
 	// Promote resumes it, once: every vCPU's counter goes on.
-	from := len(conB.output())
 	for i := range 2 {
 		p, err := b.mr.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: dst, AttemptId: attempt})
 		if err != nil {
@@ -438,7 +445,8 @@ func TestPausedReceiveAcrossHosts(t *testing.T) {
 		return m.GetState() == machinev1alpha1.MachineState_MACHINE_STATE_RUNNING &&
 			m.GetReceive().GetState() == machinev1alpha1.MigrationReceiveState_MIGRATION_RECEIVE_STATE_PROMOTED
 	})
-	onB := conB.allBeat(t, from, nil)
+	// The console starts with all that the guest printed on hostB.
+	onB := b.console(t, dst).allBeat(t, 0, nil)
 	t.Logf("hostB after Promote: %v; every vCPU counts on (last seen on hostA %v)", got.GetState(), lastOnA)
 	for cpu, n := range onB {
 		if n < lastOnA[cpu] {

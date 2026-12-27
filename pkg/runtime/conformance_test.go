@@ -91,6 +91,9 @@ func TestConformance(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		ConsoleSpec: func(t *testing.T) *machinev1alpha1.MachineSpec {
+			return spec("#cloud-config\n# ectobase-echo\n", guestVolume(t))
+		},
 		NewInterface: func(t *testing.T, name string) *machinev1alpha1.Interface {
 			return tapInterface(name)
 		},

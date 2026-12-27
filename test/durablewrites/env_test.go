@@ -186,9 +186,9 @@ func (e *environment) cutOff(t *testing.T, addrs ...string) {
 	}
 }
 
-// console is an Exec session on a machine's guest.
+// console is a Console session on a machine's guest.
 type console struct {
-	stream machinev1alpha1.MachineRuntime_ExecClient
+	stream machinev1alpha1.MachineRuntime_ConsoleClient
 	mu     sync.Mutex
 	out    strings.Builder
 }
@@ -197,11 +197,11 @@ func attach(t *testing.T, mr machinev1alpha1.MachineRuntimeClient, ref *machinev
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	stream, err := mr.Exec(ctx)
+	stream, err := mr.Console(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := stream.Send(&machinev1alpha1.ExecRequest{Input: &machinev1alpha1.ExecRequest_Start{Start: &machinev1alpha1.ExecStart{Ref: ref}}}); err != nil {
+	if err := stream.Send(&machinev1alpha1.ConsoleRequest{Input: &machinev1alpha1.ConsoleRequest_Start{Start: &machinev1alpha1.ConsoleStart{Ref: ref}}}); err != nil {
 		t.Fatal(err)
 	}
 	c := &console{stream: stream}
@@ -226,7 +226,7 @@ func (c *console) text() string {
 }
 
 func (c *console) send(line string) error {
-	return c.stream.Send(&machinev1alpha1.ExecRequest{Input: &machinev1alpha1.ExecRequest_Stdin{Stdin: []byte(line + "\n")}})
+	return c.stream.Send(&machinev1alpha1.ConsoleRequest{Input: &machinev1alpha1.ConsoleRequest_Stdin{Stdin: []byte(line + "\n")}})
 }
 
 // ask sends line until re matches the output that follows, and returns the

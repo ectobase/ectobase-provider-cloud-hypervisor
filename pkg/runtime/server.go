@@ -141,9 +141,12 @@ type Server struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	// mu guards the tracker and node.json.
-	mu      sync.Mutex
-	tracker *subject.Tracker
+	// mu guards the tracker, node.json, and the console sessions and the pace of
+	// their input, by machine id.
+	mu       sync.Mutex
+	tracker  *subject.Tracker
+	consoles map[string]*consoleSession
+	paces    map[string]*console.Pace
 
 	// locks serialize the calls on one machine, by valid id only. Lock
 	// order: a machine's lock, then mu.
@@ -152,11 +155,6 @@ type Server struct {
 
 	bgMu sync.Mutex
 	bg   map[string]*task
-
-	sessions console.Sessions
-	// execs end the machines' console sessions.
-	execMu sync.Mutex
-	execs  map[string]context.CancelCauseFunc
 
 	// exited are the machines whose VMM's end was logged.
 	exitedMu sync.Mutex
@@ -273,7 +271,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	s := &Server{
 		cfg: cfg, store: store, log: cfg.Log, ctx: sctx, cancel: cancel,
 		tracker: tracker, locks: map[string]*machineLock{}, bg: map[string]*task{}, exited: map[string]bool{}, attempts: map[string]string{}, clocks: map[string]time.Time{},
-		execs:      map[string]context.CancelCauseFunc{},
+		consoles:   map[string]*consoleSession{},
+		paces:      map[string]*console.Pace{},
 		stateLock:  lock,
 		group:      group,
 		vmmVersion: strings.TrimSpace(string(out)),
@@ -419,7 +418,8 @@ func (s *Server) saveSubjects() error {
 
 // withSubject runs fn on the tracker and persists subj's new state, when
 // it changed; if that fails, subj's state is rolled back and the call is
-// Unavailable. A call that changed nothing (a repeated Create, which the
+// Unavailable. The console sessions that the new state ends are over when it
+// returns. A call that changed nothing (a repeated Create, which the
 // computelet sends every resync) writes nothing.
 func (s *Server) withSubject(subj string, fn func(*subject.Tracker) error) error {
 	s.mu.Lock()
@@ -439,6 +439,7 @@ func (s *Server) withSubject(subj string, fn func(*subject.Tracker) error) error
 		}
 		return status.Errorf(codes.Unavailable, "persisting the epochs: %v", err)
 	}
+	s.endStaleConsoles(subj)
 	return nil
 }
 

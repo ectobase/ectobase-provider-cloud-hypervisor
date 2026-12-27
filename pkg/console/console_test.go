@@ -7,33 +7,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
-
-func TestSessions(t *testing.T) {
-	var s Sessions
-	release, ok := s.Acquire("m")
-	if !ok {
-		t.Fatal("first session refused")
-	}
-	if _, ok := s.Acquire("m"); ok {
-		t.Fatal("second session admitted")
-	}
-	if _, ok := s.Acquire("n"); !ok {
-		t.Fatal("another machine's session refused")
-	}
-	release()
-	if _, ok := s.Acquire("m"); !ok {
-		t.Fatal("session after release refused")
-	}
-}
 
 // guest serves a serial socket at path: it greets each connection with
 // "boot <n>", upper-cases what it reads, and hangs up after "off".
@@ -84,7 +66,7 @@ func TestPumpReconnects(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Pump(ctx, path, in, func(b []byte) error { mu.Lock(); defer mu.Unlock(); out.Write(b); return nil })
+		done <- Pump(ctx, path, &Pace{}, in, func(b []byte) { mu.Lock(); defer mu.Unlock(); out.Write(b) })
 	}()
 	// The socket appears late, as a VM that is booting.
 	time.Sleep(300 * time.Millisecond)
@@ -114,19 +96,6 @@ func TestPumpReconnects(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Pump did not end when its input closed")
-	}
-}
-
-func TestReleaseIsIdempotent(t *testing.T) {
-	var s Sessions
-	release, _ := s.Acquire("m")
-	release()
-	if _, ok := s.Acquire("m"); !ok {
-		t.Fatal("session after release refused")
-	}
-	release() // a second call must not end the new session
-	if _, ok := s.Acquire("m"); ok {
-		t.Fatal("a repeated release freed another session")
 	}
 }
 
@@ -171,7 +140,7 @@ func TestPumpCancelUnblocksAWrite(t *testing.T) {
 	in := make(chan []byte, 1)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- Pump(ctx, path, in, func([]byte) error { return nil }) }()
+	go func() { done <- Pump(ctx, path, &Pace{}, in, func([]byte) {}) }()
 	big := make([]byte, 8<<20)
 	in <- big
 	in <- big
@@ -202,7 +171,7 @@ func TestPumpNoOutAfterReturn(t *testing.T) {
 	var inOut, returned, violated bool
 	first := make(chan struct{})
 	var once sync.Once
-	out := func([]byte) error {
+	out := func([]byte) {
 		mu.Lock()
 		if returned {
 			violated = true
@@ -210,15 +179,14 @@ func TestPumpNoOutAfterReturn(t *testing.T) {
 		inOut = true
 		mu.Unlock()
 		once.Do(func() { close(first) })
-		<-ctx.Done() // a Send that ends with the stream
+		<-ctx.Done()
 		time.Sleep(100 * time.Millisecond)
 		mu.Lock()
 		inOut = false
 		mu.Unlock()
-		return nil
 	}
 	done := make(chan error, 1)
-	go func() { done <- Pump(ctx, path, make(chan []byte), out) }()
+	go func() { done <- Pump(ctx, path, &Pace{}, make(chan []byte), out) }()
 	<-first
 	cancel()
 	select {
@@ -243,34 +211,13 @@ func TestPumpNoOutAfterReturn(t *testing.T) {
 	}
 }
 
-func TestPumpOutErrorEnds(t *testing.T) {
-	path := filepath.Join(socketDir(t), "serial.sock")
-	serve(t, path, func(c net.Conn) {
-		_, _ = c.Write([]byte("hello\n"))
-		_, _ = io.Copy(io.Discard, c)
-	})
-	boom := errors.New("send failed")
-	done := make(chan error, 1)
-	go func() {
-		done <- Pump(t.Context(), path, make(chan []byte), func([]byte) error { return boom })
-	}()
-	select {
-	case err := <-done:
-		if !errors.Is(err, boom) {
-			t.Fatalf("Pump = %v, want %v", err, boom)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Pump did not end when out failed")
-	}
-}
-
 // A client that closes its input while the VM is off (no socket) ends the
 // session at once.
 func TestPumpEndsWhenInputClosesWhileOff(t *testing.T) {
 	path := filepath.Join(socketDir(t), "serial.sock")
 	in := make(chan []byte)
 	done := make(chan error, 1)
-	go func() { done <- Pump(t.Context(), path, in, func([]byte) error { return nil }) }()
+	go func() { done <- Pump(t.Context(), path, &Pace{}, in, func([]byte) {}) }()
 	time.Sleep(3 * retry)
 	close(in)
 	select {
@@ -293,7 +240,7 @@ func TestPumpKeepsInputWhileOff(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Pump(ctx, path, in, func(b []byte) error { mu.Lock(); defer mu.Unlock(); out.Write(b); return nil })
+		done <- Pump(ctx, path, &Pace{}, in, func(b []byte) { mu.Lock(); defer mu.Unlock(); out.Write(b) })
 	}()
 	sent := make(chan struct{})
 	go func() { in <- []byte("early\n"); close(sent) }()
@@ -316,5 +263,110 @@ func TestPumpKeepsInputWhileOff(t *testing.T) {
 	close(in)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The VMM has read what Pump wrote before Pump returns, so none of it
+// comes after the input of the next session.
+func TestPumpEndsOnceTheVMMHasTheInput(t *testing.T) {
+	path := filepath.Join(socketDir(t), "serial.sock")
+	var got atomic.Int64
+	serve(t, path, func(c net.Conn) {
+		time.Sleep(200 * time.Millisecond) // a VMM that is slow to read
+		buf := make([]byte, 64)
+		for {
+			n, err := c.Read(buf)
+			got.Add(int64(n))
+			if err != nil {
+				return
+			}
+		}
+	})
+	in := make(chan []byte)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Pump(ctx, path, &Pace{}, in, func([]byte) {}) }()
+	in <- []byte("one")
+	in <- []byte("two")
+	time.Sleep(50 * time.Millisecond) // written, not read
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Pump = %v, want Canceled", err)
+	}
+	if n := got.Load(); n != 6 {
+		t.Fatalf("Pump returned when the VMM had %d bytes of 6", n)
+	}
+}
+
+// Nobody takes the output: Add does not wait, and the newest 1 MiB stays.
+func TestOutputDropsTheOldest(t *testing.T) {
+	o := NewOutput()
+	o.Add([]byte("oldest"))
+	o.Add(bytes.Repeat([]byte("x"), maxOutput-3))
+	o.Add([]byte("new"))
+	b := o.Next(t.Context())
+	if len(b) != maxOutput || b[0] != 'x' || !bytes.HasSuffix(b, []byte("xnew")) {
+		t.Fatalf("got %d bytes, %q ... %q", len(b), b[:3], b[len(b)-4:])
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if b := o.Next(ctx); b != nil {
+		t.Fatalf("Next = %q after its context ended", b)
+	}
+}
+
+// Output that comes while Next takes what was there leaves a signal behind. The
+// Next after it waits for output and does not end.
+func TestOutputLosesNothing(t *testing.T) {
+	o := NewOutput()
+	const n = 100_000
+	go func() {
+		for range n {
+			o.Add([]byte("x"))
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	for got := 0; got < n; {
+		b := o.Next(ctx)
+		if b == nil {
+			t.Fatalf("Next ended after %d bytes of %d", got, n)
+		}
+		got += len(b)
+	}
+}
+
+// The VM gets its input at the pace, whatever the caller sends at once, and all
+// of it. The pace is the VM's: the next session has no new burst.
+func TestPumpKeepsThePaceOfTheVM(t *testing.T) {
+	path := filepath.Join(socketDir(t), "serial.sock")
+	var got atomic.Int64
+	serve(t, path, func(c net.Conn) {
+		buf := make([]byte, 4096)
+		for {
+			n, err := c.Read(buf)
+			got.Add(int64(n))
+			if err != nil {
+				return
+			}
+		}
+	})
+	pace := &Pace{}
+	start := time.Now()
+	for i, size := range []int64{inputBurst + inputRate, inputRate / 2} { // 1 s, then half of one
+		in := make(chan []byte, 1)
+		in <- make([]byte, size)
+		close(in)
+		before := got.Load()
+		if err := Pump(t.Context(), path, pace, in, func([]byte) {}); err != nil {
+			t.Fatal(err)
+		}
+		if n := got.Load() - before; n != size {
+			t.Fatalf("session %d: the VM got %d bytes of %d", i, n, size)
+		}
+		want := time.Duration(i+2) * time.Second / 2
+		if took := time.Since(start); took < want-50*time.Millisecond || took > want+2*time.Second {
+			t.Fatalf("session %d was over after %v, want about %v from the start", i, took, want)
+		}
 	}
 }

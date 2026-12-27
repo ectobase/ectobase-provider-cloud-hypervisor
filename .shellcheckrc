@@ -1,2 +1,0 @@
-# hack/ci-groups.sh may replace a function of hack/ci.sh, which then looks unused.
-disable=SC2329

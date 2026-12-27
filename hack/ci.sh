@@ -60,6 +60,7 @@ run_nix() {
 
 run_govulncheck() { tool govulncheck govulncheck ./...; }
 
+# shellcheck disable=SC2329 # hack/ci-groups.sh may replace it
 run_unit() { suite -timeout 30m -- ./...; }
 
 # tool PACKAGES COMMAND... runs a command with packages of the flake's nixpkgs.

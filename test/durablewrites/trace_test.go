@@ -267,20 +267,54 @@ func monotonic(t *testing.T, at time.Time) time.Duration {
 	return time.Duration(ts.Nano()) - time.Since(at.Round(0))
 }
 
-// vmmPID is the process id of machine id's VMM on hostA.
+// machineProc is the /proc of the machine that runs the test, where hostA is a
+// container (nix/vmtest). The kernel names processes by its ids.
+const machineProc = "/run/host/proc"
+
+// vmmPID is the process id of machine id's VMM on hostA, as the kernel's trace
+// has it.
 func vmmPID(t *testing.T, id string) int {
 	t.Helper()
 	pid, err := strconv.Atoi(strings.TrimSpace(sh(t, "systemctl show -P MainPID ectobase-vm-"+id+".service")))
 	if err != nil || pid == 0 {
 		t.Fatalf("the VMM of %s has no pid: %v", id, err)
 	}
-	return pid
+	if _, err := os.Stat(machineProc); err != nil {
+		return pid
+	}
+	ours, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, _ := filepath.Glob(machineProc + "/[0-9]*")
+	for _, dir := range all {
+		if ns, err := os.Readlink(dir + "/ns/pid"); err != nil || ns != ours {
+			continue
+		}
+		status, _ := os.ReadFile(dir + "/status")
+		_, ids, _ := strings.Cut(string(status), "\nNSpid:")
+		ids, _, _ = strings.Cut(ids, "\n")
+		if f := strings.Fields(ids); len(f) > 0 && f[len(f)-1] == strconv.Itoa(pid) {
+			pid, _ = strconv.Atoi(f[0])
+			return pid
+		}
+	}
+	t.Fatalf("the VMM of %s, %d here, is not in %s", id, pid, machineProc)
+	return 0
+}
+
+// vmmProc is the directory of a VMM below /proc.
+func vmmProc(pid int) string {
+	if _, err := os.Stat(machineProc); err == nil {
+		return filepath.Join(machineProc, strconv.Itoa(pid))
+	}
+	return filepath.Join("/proc", strconv.Itoa(pid))
 }
 
 // vcpuTime is the CPU time, in ticks, the vCPUs of the VMM pid have used.
 func vcpuTime(t *testing.T, pid int) int {
 	t.Helper()
-	tasks, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", pid))
+	tasks, _ := filepath.Glob(vmmProc(pid) + "/task/*/stat")
 	sum, n := 0, 0
 	for _, f := range tasks {
 		data, err := os.ReadFile(f)

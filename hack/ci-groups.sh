@@ -6,10 +6,9 @@
 # runs those with draft. A ready one and main run those with ready too. Once a week main runs all,
 # those with weekly too. After the minutes the job is stopped.
 #
-# The groups vm-* are weekly, as they are slow. Their hosts are VMs, and on a hosted runner containers
-# (hosts_in_containers), but for vm-durable: a runner is a VM itself, so its guests are VMs in VMs in a
-# VM there, which works with an Intel processor only (can_nest). On a laptop with 4 CPUs they take 3, 1,
-# 35 and 4 minutes, and at most 8 GB of memory.
+# The groups vm-* are weekly, as they are slow. Their hosts are VMs, and containers on a hosted runner
+# (hosts_in_containers). On a laptop with 4 CPUs they take 3, 1, 35 and 4 minutes, and at most 8 GB of
+# memory.
 # shellcheck disable=SC2034 # hack/ci.sh reads it
 groups='
 lint         draft   30  linters, workflows, scripts
@@ -44,7 +43,7 @@ prepare_runner() {
 
 run_vm_e2e() { hosts_in_containers; make test-vm; }
 run_vm_paused() { hosts_in_containers; make test-vm-paused-receive; }
-run_vm_durable() { can_nest; make test-vm-durable-writes; }
+run_vm_durable() { hosts_in_containers; make test-vm-durable-writes; }
 run_vm_krbd() { hosts_in_containers; make spike-krbd; }
 
 # hosts_in_containers makes the hosts of a VM test containers on a hosted runner, and only there. The

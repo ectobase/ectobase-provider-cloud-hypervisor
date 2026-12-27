@@ -21,7 +21,7 @@ ip = {h.name: h.succeed("ip -4 -o addr show eth1 | awk '{print $4}' | cut -d/ -f
 CASES = ["told", "cached", *(f"mixed{i}" for i in range(1, 6)), "dead", "poweroff", "clean", "delete", "fenced", "off", "gone", "stuck", "again", "mapped", "uncounted", "uncounted-dm", "first"]
 device = {h.name: {} for h in hosts}
 for h in hosts:
-    h.succeed("modprobe rbd")
+    h.succeed("test -d /sys/module/rbd")
 for case in CASES:
     for disk in ["boot", "data"]:
         image = f"{case}-{disk}"
@@ -32,11 +32,12 @@ for case in CASES:
 hostA.succeed("sync; blockdev --flushbufs /dev/rbd*[0-9]")
 
 # These cases' devices are what the Ceph volume plugin stages: a
-# device-mapper device with a linear table over the mapping.
+# device-mapper device with a linear table over the mapping. Its node is the
+# kernel's: those below /dev/mapper are udev's, which a container has not.
 for image in [f"{case}-{disk}" for case in ["mapped", "uncounted-dm"] for disk in ["boot", "data"]]:
     under = device["hostA"][image]
-    hostA.succeed(f"echo 0 $(blockdev --getsz {under}) linear {under} 0 | dmsetup create ectobase-{image}")
-    device["hostA"][image] = f"/dev/mapper/ectobase-{image}"
+    hostA.succeed(f"echo 0 $(blockdev --getsz {under}) linear {under} 0 | dmsetup create --noudevsync ectobase-{image}")
+    device["hostA"][image] = "/dev/dm-" + hostA.succeed(f"dmsetup info -c --noheadings -o minor ectobase-{image}").strip()
 
 # The counter-check's boot disk: /dev/ectobase-cached is that krbd device
 # for the host, and so for the VMMs, and a plain file for hostA's runtime,

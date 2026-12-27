@@ -23,10 +23,6 @@ on:
         description: Groups of hack/ci.sh, or draft, ready or weekly
         type: string
         default: ready
-      attempt:
-        description: Leave it at 1. The workflow counts here how often it started groups that did not run
-        type: string
-        default: "1"
 
 # A newer run of a pull request cancels the older one. On main every commit's run finishes.
 concurrency:
@@ -99,12 +95,9 @@ jobs:
           GROUP: ${{ matrix.name }}
           CI_LOGS: ${{ runner.temp }}/logs
         run: hack/ci.sh run "$GROUP"
-      - name: Say what passed only when run again, and what did not run
+      - name: Say what passed only when run again
         if: always()
-        run: |
-          for file in flaky did-not-run; do
-            if [ -e "$RUNNER_TEMP/logs/$file.md" ]; then cat "$RUNNER_TEMP/logs/$file.md" >>"$GITHUB_STEP_SUMMARY"; fi
-          done
+        run: if [ -e "$RUNNER_TEMP/logs/flaky.md" ]; then cat "$RUNNER_TEMP/logs/flaky.md" >>"$GITHUB_STEP_SUMMARY"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -117,13 +110,6 @@ jobs:
         with:
           name: flaky-${{ matrix.name }}
           path: ${{ runner.temp }}/logs/flaky.md
-          retention-days: 7
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        with:
-          name: did-not-run-${{ matrix.name }}
-          path: ${{ runner.temp }}/logs/did-not-run.md
           retention-days: 7
           if-no-files-found: ignore
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -155,9 +141,8 @@ jobs:
           fi
           if [ "$PLAN" != success ] || [ "$GROUP" != success ]; then exit 1; fi
 
-  # One open issue for failures (label ci-failure), one for what passed only when run again
-  # (label flaky), and one for groups that did not run (label did-not-run); a further run adds a comment.
-  # Groups that did not run start again first, as the next runner may have another processor: five runs at most.
+  # One open issue for failures (label ci-failure) and one for what passed only when run again
+  # (label flaky); a further run adds a comment.
   report:
     needs: [plan, group]
     if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -165,7 +150,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       issues: write
-      actions: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -175,12 +159,11 @@ jobs:
         # Most runs have no such artifact.
         continue-on-error: true
         with:
-          pattern: "{flaky,did-not-run}-*"
-          path: reports
+          pattern: flaky-*
+          path: flaky
       - name: Open or update the issues
         env:
           FAILED: ${{ contains(needs.*.result, 'failure') }}
-          ATTEMPT: ${{ inputs.attempt || '1' }}
         run: |
           issue() {
             number=$(gh issue list --label "$1" --state open --json number --jq '.[0].number // empty')
@@ -194,16 +177,7 @@ jobs:
             echo "The run $RUN of $GITHUB_SHA ($GITHUB_EVENT_NAME) failed." >body.md
             issue ci-failure "CI fails on main"
           fi
-          if compgen -G 'reports/*/flaky.md' >/dev/null; then
-            { printf 'The run %s of %s passed these only when run again.\n\n' "$RUN" "$GITHUB_SHA"; cat reports/*/flaky.md; } >body.md
+          if compgen -G 'flaky/*/flaky.md' >/dev/null; then
+            { printf 'The run %s of %s passed these only when run again.\n\n' "$RUN" "$GITHUB_SHA"; cat flaky/*/flaky.md; } >body.md
             issue flaky "Flaky tests"
-          fi
-          if compgen -G 'reports/*/did-not-run.md' >/dev/null; then
-            groups=$(basename -a reports/did-not-run-* | sed 's/^did-not-run-//' | paste -sd ' ')
-            if [ "$ATTEMPT" -lt 5 ] && gh workflow run ci.yml --ref main -f groups="$groups" -f attempt=$((ATTEMPT + 1)); then
-              echo "Started again, attempt $((ATTEMPT + 1)) of 5: $groups" >>"$GITHUB_STEP_SUMMARY"
-            else
-              { printf 'These groups did not run in %s of %s, attempt %s of 5.\n\n' "$RUN" "$GITHUB_SHA" "$ATTEMPT"; cat reports/*/did-not-run.md; } >body.md
-              issue did-not-run "Test groups that did not run"
-            fi
           fi

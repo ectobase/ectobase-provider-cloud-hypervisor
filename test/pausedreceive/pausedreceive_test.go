@@ -457,11 +457,22 @@ func TestPausedReceiveAcrossHosts(t *testing.T) {
 			t.Fatalf("vCPU %s's counter is %d on hostB, below %d on hostA: the guest did not go on from where it was", cpu, n, lastOnA[cpu])
 		}
 	}
+	// On a fast host every counter has counted before each vCPU ran for 100 ms.
 	after := b.vcpuTicks(t, dst.Id)
-	for name, n := range after {
-		if n-base[name] < 10 {
-			t.Fatalf("vCPU %s barely ran after Promote: %v -> %v", name, base, after)
+	for deadline := time.Now().Add(30 * time.Second); ; after = b.vcpuTicks(t, dst.Id) {
+		slow := ""
+		for name, n := range after {
+			if n-base[name] < 10 {
+				slow = name
+			}
 		}
+		if slow == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("vCPU %s barely ran after Promote: %v -> %v", slow, base, after)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 	t.Logf("vCPU ticks after Promote: %v (paused at %v)", after, base)
 }

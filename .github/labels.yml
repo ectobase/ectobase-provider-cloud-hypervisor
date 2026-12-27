@@ -5,6 +5,9 @@
 - name: flaky
   color: "fbca04"
   description: A test failed on main and passed when run again
+- name: did-not-run
+  color: "fbca04"
+  description: A test group could not run on the runner it got
 - name: dependencies
   color: "0366d6"
   description: Updates a dependency

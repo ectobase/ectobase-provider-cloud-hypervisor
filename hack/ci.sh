@@ -98,6 +98,14 @@ gotest() {
   return "$rc"
 }
 
+# did_not_run WHY ends a group that this machine cannot run. That is no failure, and never looks like a
+# pass: the last line says it, and in CI a warning, the summary of the run and an issue on main.
+did_not_run() {
+  { echo "### $group DID NOT RUN"; echo; echo "$1"; } >"$logs/did-not-run.md"
+  warn "$group DID NOT RUN" "$1"
+  exit 0
+}
+
 groups=
 # shellcheck source=hack/ci-groups.sh
 . "${CI_GROUPS:-hack/ci-groups.sh}"
@@ -125,13 +133,15 @@ run() {
   tmp=$(mktemp -d -p "${TMPDIR_ROOT:-/dev/shm}" ci.XXXX)
   trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
   logs=${CI_LOGS:-$(mktemp -d -t ectobase-ci.XXXX)}; mkdir -p "$logs"; logs=$(cd "$logs" && pwd)
+  rm -f "$logs/did-not-run.md"
   local rc=0
   # The function runs outside of a condition, so that set -e holds in it.
   set +e
   (set -e; export TMPDIR=$tmp; "run_${group//-/_}")
   rc=$?
   set -e
-  if [ $rc = 0 ]; then say "$group passed"; else say "$group FAILED, logs in $logs"; fi
+  if [ $rc = 0 ] && [ -e "$logs/did-not-run.md" ]; then say "$group DID NOT RUN"
+  elif [ $rc = 0 ]; then say "$group passed"; else say "$group FAILED, logs in $logs"; fi
   exit $rc
 }
 

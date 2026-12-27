@@ -95,9 +95,12 @@ jobs:
           GROUP: ${{ matrix.name }}
           CI_LOGS: ${{ runner.temp }}/logs
         run: hack/ci.sh run "$GROUP"
-      - name: Say what passed only when run again
+      - name: Say what passed only when run again, and what did not run
         if: always()
-        run: if [ -e "$RUNNER_TEMP/logs/flaky.md" ]; then cat "$RUNNER_TEMP/logs/flaky.md" >>"$GITHUB_STEP_SUMMARY"; fi
+        run: |
+          for file in flaky did-not-run; do
+            if [ -e "$RUNNER_TEMP/logs/$file.md" ]; then cat "$RUNNER_TEMP/logs/$file.md" >>"$GITHUB_STEP_SUMMARY"; fi
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -110,6 +113,13 @@ jobs:
         with:
           name: flaky-${{ matrix.name }}
           path: ${{ runner.temp }}/logs/flaky.md
+          retention-days: 7
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        with:
+          name: did-not-run-${{ matrix.name }}
+          path: ${{ runner.temp }}/logs/did-not-run.md
           retention-days: 7
           if-no-files-found: ignore
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -141,8 +151,8 @@ jobs:
           fi
           if [ "$PLAN" != success ] || [ "$GROUP" != success ]; then exit 1; fi
 
-  # One open issue for failures (label ci-failure) and one for what passed only when run again
-  # (label flaky); a further run adds a comment.
+  # One open issue for failures (label ci-failure), one for what passed only when run again
+  # (label flaky), and one for groups that did not run (label did-not-run); a further run adds a comment.
   report:
     needs: [plan, group]
     if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -159,8 +169,8 @@ jobs:
         # Most runs have no such artifact.
         continue-on-error: true
         with:
-          pattern: flaky-*
-          path: flaky
+          pattern: "{flaky,did-not-run}-*"
+          path: reports
       - name: Open or update the issues
         env:
           FAILED: ${{ contains(needs.*.result, 'failure') }}
@@ -177,7 +187,11 @@ jobs:
             echo "The run $RUN of $GITHUB_SHA ($GITHUB_EVENT_NAME) failed." >body.md
             issue ci-failure "CI fails on main"
           fi
-          if compgen -G 'flaky/*/flaky.md' >/dev/null; then
-            { printf 'The run %s of %s passed these only when run again.\n\n' "$RUN" "$GITHUB_SHA"; cat flaky/*/flaky.md; } >body.md
+          if compgen -G 'reports/*/flaky.md' >/dev/null; then
+            { printf 'The run %s of %s passed these only when run again.\n\n' "$RUN" "$GITHUB_SHA"; cat reports/*/flaky.md; } >body.md
             issue flaky "Flaky tests"
+          fi
+          if compgen -G 'reports/*/did-not-run.md' >/dev/null; then
+            { printf 'These groups did not run in %s of %s.\n\n' "$RUN" "$GITHUB_SHA"; cat reports/*/did-not-run.md; } >body.md
+            issue did-not-run "Test groups that did not run"
           fi

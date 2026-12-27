@@ -7,8 +7,8 @@
 # those with weekly too. After the minutes the job is stopped.
 #
 # The groups vm-* are weekly: a runner is a VM itself, so the guests of these tests are VMs in VMs
-# in a VM. That was not tried there yet. On a laptop with 4 CPUs they take 3, 1, 35 and 4 minutes, and at most
-# 8 GB of memory.
+# in a VM. That works on a runner with an Intel processor only (can_nest). On a laptop with 4 CPUs they
+# take 3, 1, 35 and 4 minutes, and at most 8 GB of memory.
 # shellcheck disable=SC2034 # hack/ci.sh reads it
 groups='
 lint         draft   30  linters, workflows, scripts
@@ -41,7 +41,17 @@ prepare_runner() {
   fi
 }
 
-run_vm_e2e() { make test-vm; }
-run_vm_paused() { make test-vm-paused-receive; }
-run_vm_durable() { make test-vm-durable-writes; }
-run_vm_krbd() { make spike-krbd; }
+run_vm_e2e() { can_nest; make test-vm; }
+run_vm_paused() { can_nest; make test-vm-paused-receive; }
+run_vm_durable() { can_nest; make test-vm-durable-writes; }
+run_vm_krbd() { can_nest; make spike-krbd; }
+
+# can_nest ends the group on a hosted runner with an AMD processor. A guest needs more than 5 minutes to
+# boot there, and 12 seconds with an Intel processor, with the firmware or without. With AMD, KVM asks
+# Hyper-V to flush the TLB at each entry into a nested guest and at each exit. GitHub does not let us
+# choose the processor.
+can_nest() {
+  [ -n "${GITHUB_ACTIONS:-}" ] && [ -d /sys/module/kvm_amd ] || return 0
+  # shellcheck disable=SC2154 # hack/ci.sh sets group
+  did_not_run "This runner has an AMD processor ($(sed -n 's/^model name.*: //p;T;q' /proc/cpuinfo)), on which guests three levels deep are too slow for these tests. Start the group again to get another runner, or run it on your own machine: make ci GROUP=$group"
+}

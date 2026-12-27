@@ -378,7 +378,9 @@ func noGuestBefore(t *testing.T, image string) {
 	}
 	for _, d := range m.lower() {
 		t.Logf("%s: the old VMM's last request ended at %s, the new one's first began at %s", d, last[d], first[d])
-		if last[d] == 0 || first[d] <= last[d] {
+		if last[d] == 0 {
+			t.Errorf("%s: the trace has no request of the old VMM that ended: the case shows nothing", d)
+		} else if first[d] <= last[d] {
 			t.Errorf("PRODUCT BUG: %s: the new guest's first request (%s) came before the old guest's last was done (%s)", d, first[d], last[d])
 		}
 	}

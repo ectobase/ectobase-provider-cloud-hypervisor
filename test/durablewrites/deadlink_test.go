@@ -57,7 +57,7 @@ func (m *machine) remains(vmm int) remains {
 	var r remains
 	out, _ := exec.Command("systemctl", "show", "-p", "LoadState,ActiveState,SubState,Result,TasksCurrent,ControlGroup", "--value", "ectobase-vm-"+m.src.Id+".service").Output()
 	r.unit = strings.Join(strings.Fields(string(out)), " ")
-	tasks, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", vmm))
+	tasks, _ := filepath.Glob(vmmProc(vmm) + "/task/*/stat")
 	count := map[string]int{}
 	for _, f := range tasks {
 		data, err := os.ReadFile(f)

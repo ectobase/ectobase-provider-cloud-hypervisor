@@ -47,7 +47,7 @@ const msgUnanswered = "Complete was forwarded to the target and its answer never
 	"resolve it: " + resolveForwarded
 
 // resolveForwarded says how an operator resolves a migration whose Complete
-// was forwarded (docs/operations.md).
+// was forwarded (https://cloud-hypervisor.ectobase.dev/operate/stuck-migration/).
 const resolveForwarded = "if the target has migration-receive-finished and its VMM still runs, roll it forward (ectobase-ch-machineruntime roll-forward); " +
 	"otherwise (also when the target VMM died after the receive) kill the target VMM, then resolve it with compute.ectobase.dev/recover"
 

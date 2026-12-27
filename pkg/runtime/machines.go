@@ -27,8 +27,7 @@ import (
 // VM up; a MIGRATION_TARGET waits for PrepareMigration. The identity is
 // ref, mode, resources and ignition: a repeated Create returns the current
 // machine, and resumes a Create that a crash interrupted. Its power,
-// interfaces and volumes are not compared and their devices not checked
-// (ERI spec §7.6).
+// interfaces and volumes are not compared and their devices not checked.
 func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateMachineRequest) (*machinev1alpha1.CreateMachineResponse, error) {
 	ref := req.GetRef()
 	if err := checkRef(ref); err != nil {

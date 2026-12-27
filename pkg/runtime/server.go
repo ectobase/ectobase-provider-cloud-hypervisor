@@ -46,7 +46,7 @@ const (
 	DefaultTokenTTL            = 10 * time.Minute
 	// DefaultMinUptime is MigrationConfig.MinUptime's default for the
 	// daemon (--live-migration-min-uptime), from the measurements in
-	// docs/operations.md.
+	// https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock.
 	DefaultMinUptime = 10 * time.Second
 )
 

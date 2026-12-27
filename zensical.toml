@@ -1,0 +1,76 @@
+# The documentation site of this provider, built with Zensical and core's theme. nix build .#docs builds
+# it, and nix run .#docs-serve serves it while you edit.
+[project]
+site_name = "ectobase-provider-cloud-hypervisor"
+site_description = "Runs ectobase's VMs on each host, with Cloud Hypervisor, KVM and systemd."
+site_url = "https://cloud-hypervisor.ectobase.dev/"
+repo_url = "https://github.com/ectobase/ectobase-provider-cloud-hypervisor"
+repo_name = "provider-cloud-hypervisor"
+docs_dir = "docs"
+site_dir = "site"
+nav = [
+  { "Home" = "index.md" },
+  { "Install" = [
+    { "With the Helm chart" = "install/index.md" },
+    { "As a service of the host" = "install/service.md" },
+  ] },
+  { "Use" = "use.md" },
+  { "How it works" = [
+    { "Units, files and devices" = "how-it-works/index.md" },
+    { "Surviving a restart" = "how-it-works/restart.md" },
+    { "Live migration inside" = "how-it-works/live-migration.md" },
+  ] },
+  { "Operate" = [
+    { "Units and files on a host" = "operate/index.md" },
+    { "Updates and restarts" = "operate/update.md" },
+    { "Live migration" = "operate/live-migration.md" },
+    { "A move that is stuck" = "operate/stuck-migration.md" },
+    { "Storage that does not answer" = "operate/storage.md" },
+    { "Clean-up and removal" = "operate/cleanup.md" },
+    { "When something is wrong" = "operate/troubleshoot.md" },
+  ] },
+  { "Reference" = [
+    { "Chart values" = "reference/chart.md" },
+    { "Commands" = "reference/commands.md" },
+  ] },
+  { "Contribute" = "contribute.md" },
+]
+
+# The theme of every ectobase site, from the flake input ectobase. site_name marks this site in the
+# switcher of its header.
+[project.theme]
+custom_dir = "ectobase-theme"
+
+# Zensical's default Markdown extensions must be listed here, because setting any extension replaces
+# them.
+[project.markdown_extensions]
+abbr = {}
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+md_in_html = {}
+toc.permalink = true
+pymdownx.arithmatex.generic = true
+pymdownx.betterem = {}
+pymdownx.caret = {}
+pymdownx.details = {}
+pymdownx.emoji.emoji_generator = "zensical.extensions.emoji.to_svg"
+pymdownx.emoji.emoji_index = "zensical.extensions.emoji.twemoji"
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.keys = {}
+pymdownx.magiclink = {}
+pymdownx.mark = {}
+pymdownx.smartsymbols = {}
+# docs/reference shows files with it.
+pymdownx.snippets.check_paths = true
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true
+pymdownx.tasklist.custom_checkbox = true
+pymdownx.tilde = {}

@@ -1,0 +1,1 @@
+usage: ectobase-ch-relay <relay.json>

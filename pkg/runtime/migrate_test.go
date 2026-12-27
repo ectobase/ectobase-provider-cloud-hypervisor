@@ -416,7 +416,7 @@ func TestSendOutcome(t *testing.T) {
 		// I1: a VM handed over (Created) or gone (404) is never FAILED.
 		{name: "probe, 409, Created", events: []string{starting}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409, state: "Created"}, want: phRunning, wantCancel: true, wantMessage: "by itself"},
 		{name: "probe, 409, no VM", events: []string{starting}, relay: exited(1, 0), unit: running, vmm: fakeVMM{cancel: 409}, want: phRunning, wantCancel: true, wantMessage: "by itself"},
-		// The freeze (spec §9.17): a VMM whose Complete went out stays frozen
+		// The freeze: a VMM whose Complete went out stays frozen
 		// until the OK is in its connection.
 		{name: "acked and delivered, the relay gone before it thawed", events: []string{starting}, markers: markers{true, true, true}, relay: gone, unit: frozen, want: phSucceeded, wantThaw: true},
 		{name: "acked, not delivered, the relay gone", events: []string{starting}, markers: markers{true, true, false}, relay: gone, unit: frozen, want: phSucceeded},

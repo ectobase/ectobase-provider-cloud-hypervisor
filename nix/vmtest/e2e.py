@@ -1,7 +1,7 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# The end-to-end test (plan Task 18): both hosts run provider-ceph's krbd
+# The end-to-end test: both hosts run provider-ceph's krbd
 # VolumePlugin and this MachineRuntime as root daemons under the system's
 # systemd (cgroup v2: the relays freeze their VMMs, and the daemon's
 # freezer check must pass for live migration to be advertised); the Go

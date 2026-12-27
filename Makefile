@@ -32,8 +32,24 @@ lint: ## Run golangci-lint (the build tags come from .golangci.yml)
 	golangci-lint run ./...
 
 .PHONY: tidy
-tidy: ## Tidy go.mod
-	GOWORK=off $(GO) mod tidy
+tidy: ## Tidy go.mod (never prompts for git credentials)
+	GOWORK=off GIT_TERMINAL_PROMPT=0 $(GO) mod tidy
+
+.PHONY: docs-reference
+docs-reference: ## Write the help of each command to docs/reference, for the site
+	hack/docs-reference.sh
+
+.PHONY: generated
+generated: docs-reference tidy vendor-hash ## Bring every generated file up to date (CI checks it)
+
+.PHONY: ci
+ci: ## Run a group of CI, GROUP=NAME, or list the groups
+	hack/ci.sh $(if $(GROUP),run $(GROUP),list)
+
+# No test here needs envtest's API server. hack/ci.sh asks each repository for its directory.
+.PHONY: envtest-assets
+envtest-assets:
+	@:
 
 .PHONY: image
 image: ## Build the integration tests' guest image (nix/test-guest.nix)
@@ -78,7 +94,7 @@ test-vm-paused-receive: ## Run the paused receive across two hosts (test/pausedr
 		"$$driver/bin/nixos-test-driver"
 
 .PHONY: spike
-spike: ## The vhost-user-blk live-migration spike (plan Task 2, recorded: it fails)
+spike: ## Show that a vhost-user-blk disk loses a request in a live migration (expected to fail)
 	hack/spike/vhost-user-blk-migration.sh
 
 .PHONY: test-vm-durable-writes
@@ -92,7 +108,7 @@ test-vm-durable-writes: ## Run the durable writes and the drain at the pause (te
 		"$$driver/bin/nixos-test-driver"
 
 .PHONY: spike-krbd
-spike-krbd: ## The gating spike: live migration of a krbd-backed VM between two NixOS VM hosts (plan Task 2)
+spike-krbd: ## Migrate a VM with a krbd disk between two NixOS VM hosts, with cloud-hypervisor alone
 	nix build --no-link -L .#checks.$(SYSTEM).vm-spike-krbd
 
 # The package whose vendor directory nix/vendor-hash pins.
@@ -109,11 +125,14 @@ images: ## Build every image with Nix and load it into Docker
 	@set -e; for i in $(IMAGES); do docker load -i "$$(nix build --no-link --print-out-paths .#image-$$i)"; done
 
 .PHONY: test-images
-test-images: images ## Run each image's binary with --help
+test-images: images ## Run each image's binary with --help, and by name (the probes), and the init container as the chart does
 	@set -e; for i in $(IMAGES); do \
 		ref="ghcr.io/ectobase/$$i:$$(nix eval --raw .#image-$$i.imageTag)"; \
 		out="$$(docker run --rm "$$ref" --help 2>&1)" || { echo "$$ref --help failed: $$out"; exit 1; }; \
 		test -n "$$out" || { echo "$$ref --help printed nothing"; exit 1; }; \
+		docker run --rm --entrypoint "$$i" "$$ref" probe --help >/dev/null 2>&1; \
+		docker run --rm --read-only --cap-drop ALL --tmpfs /opt/ectobase --tmpfs /var/lib/ectobase-ch \
+			--entrypoint ectobase-ch-install-host "$$ref" --state-dir=/var/lib/ectobase-ch; \
 		echo "ok $$ref"; \
 	done
 
@@ -123,7 +142,7 @@ push-images: images ## Push every image to ghcr.io (for CI; needs a login)
 
 CHART := deploy/helm/ectobase-provider-cloud-hypervisor
 
-# The defaults need machineruntime.migrationTLSSecret: render the ci values only.
+# The defaults lack machineruntime.hosts, which the chart needs: render the ci values only.
 .PHONY: test-chart
 test-chart: ## Lint, render and validate the chart (kubeconform, Kubernetes 1.33) and compare its golden file
 	SKIP_DEFAULTS=1 hack/test-chart.sh $(CHART) ectobase-system e2e
@@ -141,6 +160,6 @@ dev-workspace: ## Write ../go.work using the sibling checkouts, for local multi-
 	hack/dev-workspace.sh $(WORKSPACE_MODULES)
 
 .PHONY: bump-core
-bump-core: ## Require core and its ERI module at REV, a pushed core commit: go.mod, go.sum and nix/vendor-hash
+bump-core: ## Require core and its ERI module at REV, a pushed core commit: go.mod, go.sum, flake.nix, flake.lock and nix/vendor-hash
 	@test -n "$(REV)" || { echo "usage: make bump-core REV=<core commit>"; exit 2; }
 	hack/bump-core.sh $(REV) $(VENDOR_PACKAGE)

@@ -78,7 +78,7 @@ type host struct {
 
 // testMinUptime is the test hosts' MigrationConfig.MinUptime, the mitigation
 // of the device_tree deadlock (cloud-hypervisor#9463): past the firmware's
-// PCI setup, 0.22-0.28 s after the boot (docs/operations.md, "Known issue"),
+// PCI setup, 0.22-0.28 s after the boot,
 // and shorter than the daemon's default. A test waits it out before it
 // migrates (awaitMinUptime); one that does not is refused, and never hangs.
 const testMinUptime = 2 * time.Second

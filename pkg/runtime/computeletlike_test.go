@@ -112,7 +112,7 @@ func resyncUntil(t *testing.T, what string, cond func() bool, ds ...*computeletL
 // TestComputeletLikeResyncsAcrossALiveMigration repeats CreateMachine on both
 // hosts, as the computelet's resync does, before, during and after a live
 // migration: after SUCCEEDED the source's Create carries native
-// connections, which a repeated Create ignores (ERI spec §7.6).
+// connections, which a repeated Create ignores.
 func TestComputeletLikeResyncsAcrossALiveMigration(t *testing.T) {
 	ca := certtest.NewCA(t)
 	src, dst := newHost(t, ca), newHost(t, ca)

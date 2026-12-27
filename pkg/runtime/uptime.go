@@ -13,8 +13,8 @@ import (
 
 // The live-migration eligibility restriction (MigrationConfig.MinUptime,
 // --live-migration-min-uptime): a temporary mitigation of a
-// cloud-hypervisor 55 deadlock (docs/operations.md, "Known issue: the
-// device_tree deadlock"). A guest's firmware moves PCI BARs early in its
+// cloud-hypervisor 55 deadlock
+// (https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock). A guest's firmware moves PCI BARs early in its
 // boot; a vCPU doing so holds the device's lock and waits for the VMM's
 // device_tree, which a running migration's dirty-log collection holds while
 // it waits for that device's lock. Migrate refuses a new attempt while the
@@ -124,6 +124,6 @@ func (s *Server) checkUptime(id string) error {
 		return nil
 	}
 	return failedPrecondition("machine %s is not yet eligible for live migration: its guest has run %v since its latest boot, "+
-		"less than --live-migration-min-uptime %v (a mitigation of a cloud-hypervisor deadlock during the guest's early boot, docs/operations.md); retry in %v",
+		"less than --live-migration-min-uptime %v (a mitigation of a cloud-hypervisor deadlock during the guest's early boot, https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock); retry in %v",
 		id, up.Round(time.Millisecond), minUp, (minUp - up).Round(time.Millisecond))
 }

@@ -26,11 +26,10 @@ import (
 )
 
 // vhostUserBlkLiveMigration gates live migration of machines with a
-// vhost-user-blk volume (spec §9.4). The vhost-user-blk spike (plan Task 2)
-// found that qemu-storage-daemon answers GET_VRING_BASE without completing
+// vhost-user-blk volume. make spike found that qemu-storage-daemon answers GET_VRING_BASE without completing
 // in-flight requests, so a request in flight at the switchover is lost and
 // the guest's I/O hangs: such machines migrate offline only. Ceph volumes
-// come as krbd block_paths (provider-ceph spec §11), which live-migrate.
+// come as krbd block_paths, which live-migrate.
 const vhostUserBlkLiveMigration = false
 
 // The files of a machine's directory, the VMM's working directory. The VM

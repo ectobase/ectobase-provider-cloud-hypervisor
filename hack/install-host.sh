@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # ectobase-ch-install-host: the pod's init container. It copies each
 # directory of the host bundle that the host root lacks, once and by
 # rename (running VMs keep the one they started with), and creates

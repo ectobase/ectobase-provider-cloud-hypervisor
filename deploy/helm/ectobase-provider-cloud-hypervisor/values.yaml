@@ -40,9 +40,9 @@ machineruntime:
   flags:
     cloud-hypervisor: ""
     # Live migration stays off in the supported configuration until it is
-    # qualified on cloud-hypervisor (docs/operations.md, "Known issue: the
-    # device_tree deadlock"); qualification and reproduction environments
-    # set it to false.
+    # qualified on cloud-hypervisor
+    # (https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock).
+    # To try it, set it to false.
     disable-live-migration: true
     endpoint: unix:///run/ectobase/eri/machine.sock
     firmware: ""

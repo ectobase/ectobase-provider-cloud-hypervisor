@@ -19,8 +19,9 @@ Resolves, on the source host, a live migration stuck after Complete whose
 target received the guest: the target machine's events.json has
 migration-receive-finished. It records complete-acked in <state-dir>/vm/ID/,
 and the daemon then reports the migration SUCCEEDED; core promotes the
-target. Run it only after checking the target (docs/operations.md, "A
-migration stuck RUNNING after Complete"). ID is the source machine's id.
+target. Run it only after checking the target, as
+https://cloud-hypervisor.ectobase.dev/operate/stuck-migration/ says. ID is the source
+machine's id.
 
 Flags:
 `

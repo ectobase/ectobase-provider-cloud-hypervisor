@@ -1,8 +1,7 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# The paused receive across two hosts (test/pausedreceive; design §4.22.2,
-# specs #51-#53). Both hosts run this MachineRuntime as a root daemon under
+# The paused receive across two hosts (test/pausedreceive). Both hosts run this MachineRuntime as a root daemon under
 # the system's systemd, with live migration on over TLS between the relays
 # and the --live-migration-min-uptime mitigation at its default (10s). No
 # Ceph: each host boots the guest from its own read-only copy of the test

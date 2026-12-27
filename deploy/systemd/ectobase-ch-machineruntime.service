@@ -45,9 +45,10 @@
 # hosts of the migration group; it routes each stream, in the clear and by
 # its token's hash, to the relay unit that serves the TLS. Its port is the
 # only one a host needs. --migration-advertise is the address the others
-# dial, and must be in this host's certificate (IP or DNS SAN). All hosts'
-# certificates come from one CA dedicated to migration, each valid for
-# both TLS server and client use.
+# dial, and must be in this host's certificate (IP or DNS SAN). Each host's
+# certificate comes from the CA of its own cell, is of the organization
+# ectobase:migration, and is valid for both TLS server and client use. The
+# hosts trust the CAs of all cells (--migration-ca).
 
 [Unit]
 Description=ectobase cloud-hypervisor MachineRuntime
@@ -57,9 +58,9 @@ AssertControlGroupController=v2
 
 [Service]
 # Live migration is off (--disable-live-migration defaults to true) until it
-# is qualified on cloud-hypervisor (docs/operations.md, "Known issue: the
-# device_tree deadlock"). A qualification or reproduction host turns it on
-# by adding:
+# is qualified on cloud-hypervisor
+# (https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock).
+# To try it, add:
 #   --disable-live-migration=false \
 #   --relay=/usr/bin/ectobase-ch-relay \
 #   --migration-listen=:7461 \

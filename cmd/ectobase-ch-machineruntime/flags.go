@@ -86,7 +86,7 @@ func newFlagSet() (*flag.FlagSet, *config) {
 	fs.BoolVar(&c.systemd.Private, "systemd-private", false, "Reach the system manager over systemd's private socket (/run/systemd/private, root only) instead of the D-Bus system bus: for a host without a D-Bus broker, such as a kind node.")
 	fs.StringVar(&c.systemd.Prefix, "unit-prefix", launcher.DefaultPrefix, "Prefix of the VM and relay units' names. Two providers on one manager need distinct prefixes and slices.")
 	fs.StringVar(&c.systemd.Slice, "slice", launcher.DefaultSlice, "Slice of the VM and relay units. Two providers on one manager need distinct slices.")
-	fs.BoolVar(&c.disableLive, "disable-live-migration", true, "Report no live migration, and refuse PrepareMigration and Migrate. The default until live migration on cloud-hypervisor is qualified (docs/operations.md, \"Known issue: the device_tree deadlock\"): qualification and reproduction environments pass --disable-live-migration=false.")
+	fs.BoolVar(&c.disableLive, "disable-live-migration", true, "Report no live migration, and refuse PrepareMigration and Migrate. The default until live migration on cloud-hypervisor is qualified (https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock): qualification and reproduction environments pass --disable-live-migration=false.")
 	fs.StringVar(&c.listen, "migration-listen", "", "host:port of the live-migration router: the one port incoming migrations use. Required unless --disable-live-migration.")
 	fs.StringVar(&c.advertise, "migration-advertise", "", "host:port other hosts dial for the router: the host of PrepareMigration's endpoints. It must be in this host's certificate; a bare IPv6 host (fd00::1:7461, as $(HOST_IP):<port> renders) is bracketed. Required unless --disable-live-migration.")
 	fs.StringVar(&c.files.CA, "migration-ca", "", "PEM CAs of the hosts' migration certificates: those of all cells. This file, --migration-cert and --migration-key are read anew for every migration. Required unless --disable-live-migration.")
@@ -95,7 +95,7 @@ func newFlagSet() (*flag.FlagSet, *config) {
 	fs.StringVar(&c.files.Key, "migration-key", "", "PEM key of --migration-cert. Required unless --disable-live-migration.")
 	fs.StringVar(&c.relayFlag, "relay", defaultRelay(), "The ectobase-ch-relay binary, an absolute path, run in a unit of its own per migration. Default: next to this binary.")
 	fs.DurationVar(&c.tokenTTL, "migration-token-ttl", runtime.DefaultTokenTTL, "How long a prepared target admits its source.")
-	fs.DurationVar(&c.minUptime, "live-migration-min-uptime", runtime.DefaultMinUptime, "Migrate refuses a new attempt (FAILED_PRECONDITION, which the computelet retries) while the guest has run less than this since its latest boot or reboot: a temporary mitigation of a cloud-hypervisor deadlock during the guest's early boot, which it makes rarer and does not remove (docs/operations.md). 0 turns it off.")
+	fs.DurationVar(&c.minUptime, "live-migration-min-uptime", runtime.DefaultMinUptime, "Migrate refuses a new attempt (FAILED_PRECONDITION, which the computelet retries) while the guest has run less than this since its latest boot or reboot: a temporary mitigation of a cloud-hypervisor deadlock during the guest's early boot, which it makes rarer and does not remove (https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock). 0 turns it off.")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
 	return fs, c
 }
@@ -174,7 +174,8 @@ restart of this daemon, which re-adopts them. Live migration needs
 and --migration-key, or is turned off with --disable-live-migration.
 
 roll-forward resolves a live migration stuck after Complete whose target
-received the guest; see "roll-forward --help" and docs/operations.md.
+received the guest; see "roll-forward --help" and
+https://cloud-hypervisor.ectobase.dev/operate/stuck-migration/.
 probe calls Identity.GetInfo (alive) or, with --ready, Identity.Probe on
 the ERI socket, for the chart's exec probes; see "probe --help".
 

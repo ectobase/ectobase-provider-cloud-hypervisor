@@ -6,9 +6,15 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    # Core, for the theme and the build of the documentation. make bump-core moves it with go.mod.
+    ectobase = {
+      url = "github:ectobase/ectobase/57ae35e5f03ece7585efe43a0472d81544206f1a";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-utils.follows = "flake-utils";
+    };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ... }:
+  outputs = { self, nixpkgs, flake-utils, ectobase, ... }:
     # cloud-hypervisor and KVM are Linux only; the test guest is x86_64.
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
       let
@@ -27,7 +33,32 @@
       in
       {
         # The integration tests' guest (nix/test-guest.nix).
-        packages = built // { test-guest = testGuest; };
+        packages = built // {
+          test-guest = testGuest;
+          # The documentation site, with core's theme.
+          docs = ectobase.lib.docs.mkSite {
+            inherit pkgs;
+            name = "ectobase-provider-cloud-hypervisor-docs";
+            src = lib.fileset.toSource {
+              root = ./.;
+              # The pages show the chart's values and the systemd unit.
+              fileset = lib.fileset.unions [
+                ./zensical.toml
+                ./docs
+                ./deploy/helm/ectobase-provider-cloud-hypervisor/values.yaml
+                ./deploy/systemd/ectobase-ch-machineruntime.service
+              ];
+            };
+          };
+        };
+
+        checks.docs = self.packages.${system}.docs;
+
+        # Serves the site while you edit it.
+        apps.docs-serve = {
+          type = "app";
+          program = lib.getExe (ectobase.lib.docs.serve { inherit pkgs; });
+        };
 
         # The NixOS VM tests (nix/vmtest): `nix build .#checks.x86_64-linux.<name>`
         # runs one in the sandbox; make test-vm runs their drivers.
@@ -52,12 +83,12 @@
           name = "durable-writes";
           testScript = builtins.readFile ./nix/vmtest/durable-writes.py;
         };
-        # The DaemonSet's init container (hack/install-host.sh).
+        # The chart's init container (hack/install-host.sh).
         checks.install-host = pkgs.callPackage ./nix/install-host-check.nix {
           inherit (built) ectobase-ch-install-host;
         };
         # hack/test-chart.sh, offline (make test-chart runs it in the dev
-        # shell). The defaults need machineruntime.migrationTLSSecret.
+        # shell). The defaults lack machineruntime.hosts, which it needs.
         checks.chart = pkgs.callPackage ./nix/chart-check.nix {
           inherit k8sSchemas;
           src = lib.cleanSource ./.;

@@ -2,7 +2,7 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# The gating spike (spec §6): live-migrate a cloud-hypervisor VM whose data
+# The gating spike: live-migrate a cloud-hypervisor VM whose data
 # disk is a vhost-user-blk export of qemu-storage-daemon, between two VMMs
 # on this host, while the guest writes a sequential counter to that disk
 # with O_DIRECT. Each VMM has its own daemon exporting the same file, as
@@ -68,8 +68,10 @@ truncate -s 256M "$R/data.raw"
 for side in A B; do
 	cp "$GUEST" "$R/$side/boot.raw"
 	chmod u+w "$R/$side/boot.raw"
+	# shellcheck disable=SC2054 # one argument with commas
 	throttle=(--blockdev driver=raw,file=f,node-name=data)
 	if [ "$IOPS" != 0 ]; then
+		# shellcheck disable=SC2054 # the same
 		throttle=(--object throttle-group,id=tg,x-iops-total="$IOPS" --blockdev driver=raw,file=f,node-name=r
 			--blockdev driver=throttle,throttle-group=tg,file=r,node-name=data)
 	fi
@@ -88,6 +90,7 @@ api "$R/A/api.sock" PUT vm.create "$config"
 serial "$R/A"
 api "$R/A/api.sock" PUT vm.boot
 waitfor "$R/A/serial.out" ECTOBASE-PWRBTN 60
+# shellcheck disable=SC2016 # the guest's shell expands it
 send "$R/A" 'w() { i=0; while [ ! -e /stop ]; do printf "%-511s\n" "blk-$i" | dd of=/dev/vdb bs=512 seek=$i count=1 oflag=direct conv=notrunc 2>/dev/null; i=$((i+1)); done; echo "WROTE $i"; }; w &'
 sleep 3
 

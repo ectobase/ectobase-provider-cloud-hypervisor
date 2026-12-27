@@ -1,7 +1,7 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# The gating spike (plan Task 2): live-migrate a cloud-hypervisor VM between
+# The gating spike: live-migrate a cloud-hypervisor VM between
 # hostA and hostB whose disk is the same RBD image mapped with krbd on each
 # host (a block_path), each mapping as its own attachment user with
 # provider-ceph's caps (mon 'allow r'), while the guest writes a counter with

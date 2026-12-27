@@ -41,17 +41,17 @@ prepare_runner() {
   fi
 }
 
-run_vm_e2e() { hosts_in_containers; make test-vm; }
-run_vm_paused() { hosts_in_containers; make test-vm-paused-receive; }
-run_vm_durable() { hosts_in_containers; make test-vm-durable-writes; }
-run_vm_krbd() { hosts_in_containers; make spike-krbd; }
+run_vm_e2e() { hosts_in_containers make test-vm; }
+run_vm_paused() { hosts_in_containers make test-vm-paused-receive; }
+run_vm_durable() { hosts_in_containers make test-vm-durable-writes; }
+run_vm_krbd() { hosts_in_containers make spike-krbd; }
 
-# hosts_in_containers makes the hosts of a VM test containers on a hosted runner, and only there. The
-# runner is a VM itself: with VMs as hosts their guests are VMs in VMs in a VM, which is too slow with an
-# AMD processor. The hosts share the kernel of the runner then.
+# hosts_in_containers COMMAND runs a VM test. On a hosted runner, and only there, its hosts are
+# containers. The runner is a VM itself: with VMs as hosts their guests are VMs in VMs in a VM, which is
+# too slow with an AMD processor. The hosts share the kernel of the runner then.
 hosts_in_containers() {
   local modules=(rbd dm_mod sch_netem sch_prio sch_ingress cls_u32 act_police bridge veth tun) m missing=()
-  if [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then return; fi
+  if [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then "$@"; return; fi
   say "$(sed -n 's/^model name.*: //p;T;q' /proc/cpuinfo), Linux $(uname -r), the hosts are containers"
   for m in "${modules[@]}"; do sudo modprobe --dry-run --quiet "$m" || missing+=("$m"); done
   if [ ${#missing[@]} != 0 ]; then
@@ -62,9 +62,17 @@ hosts_in_containers() {
   sudo modprobe --all "${modules[@]}"
   # Each host has a systemd, and the default is 128.
   sudo sysctl --quiet fs.inotify.max_user_instances=8192
+  # A network namespace begins with the settings that the machine has now, and Docker has made it a
+  # router. With 2 it begins with the defaults of the kernel, as a VM does.
+  sudo sysctl --quiet net.core.devconf_inherit_init_net=2
   # Docker drops what the machine forwards, on bridges too if this module is loaded.
   if [ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]; then
     sudo sysctl --quiet net.bridge.bridge-nf-call-iptables=0 net.bridge.bridge-nf-call-ip6tables=0
   fi
   export VMTEST_HOSTS=containers
+  # The error output is a pipe that some program on the runner has made non-blocking. A long text does
+  # not fit into it when the reader is slow, and the driver ends with an error. A file takes everything.
+  "$@" > "$TMPDIR/vm.log" 2>&1 &
+  tail --pid=$! --lines=+1 --follow "$TMPDIR/vm.log"
+  wait $!
 }

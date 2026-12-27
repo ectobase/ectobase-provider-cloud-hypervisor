@@ -116,7 +116,7 @@ func startSlowly(t *testing.T, memory int64) (*pair, string) {
 	t.Helper()
 	p := newPair(t, counterSpec(t, memory))
 	p.slowly()
-	p.src.exec(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
+	p.src.console(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
 	p.neverTwo(t)
 	endpoint := p.prepare(t)
 	p.migrate(t, endpoint)
@@ -154,7 +154,7 @@ func (p *pair) promote(t *testing.T) *session {
 		t.Fatalf("promoted mode %v", resp.GetMachine().GetMode())
 	}
 	p.dst.wait(t, p.dref.Id, "the target RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-	con := p.dst.exec(t, p.dref)
+	con := p.dst.console(t, p.dref)
 	guestHas(t, con, "echo alive", "alive")
 	if n := p.guests(); n != 1 {
 		t.Fatalf("%d guests run, want 1", n)
@@ -335,7 +335,7 @@ func TestPromoteOfATargetNotReceived(t *testing.T) {
 func TestTheCompleteWindow(t *testing.T) {
 	p := newPair(t, counterSpec(t, 256<<20))
 	p.src.srv.relayTest.DropAfterComplete = true
-	p.src.exec(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
+	p.src.console(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
 	p.neverTwo(t)
 	p.migrate(t, p.prepare(t))
 	m := p.src.wait(t, p.sref.Id, "the operator's message", func(m *machinev1alpha1.Machine) bool {
@@ -468,7 +468,7 @@ func (h *host) relayPid(t *testing.T, id string) int {
 func TestAStrandedRelayThatDies(t *testing.T) {
 	p := newPair(t, counterSpec(t, 256<<20))
 	p.src.srv.relayTest.DropAfterComplete = true
-	p.src.exec(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
+	p.src.console(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
 	p.neverTwo(t)
 	p.migrate(t, p.prepare(t))
 	// Once the VMM sends (the provider asked it)...

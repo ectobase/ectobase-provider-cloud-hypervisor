@@ -303,7 +303,7 @@ func isState(st machinev1alpha1.MachineState) func(*machinev1alpha1.Machine) boo
 	return func(m *machinev1alpha1.Machine) bool { return m.GetState() == st }
 }
 
-// guest is a console on a machine's guest: an Exec session (session) or
+// guest is a console on a machine's guest: a Console session (session) or
 // a direct connection to the serial socket (chtest.Serial).
 type guest interface {
 	Send(t testing.TB, line string)
@@ -318,24 +318,28 @@ func (h *host) serial(t *testing.T, id string) *chtest.Serial {
 	return chtest.DialSerial(t, filepath.Join(h.cfg.StateDir, "vm", id, serialSocket))
 }
 
-// session is an Exec session.
+// session is a Console session.
 type session struct {
-	stream machinev1alpha1.MachineRuntime_ExecClient
+	stream machinev1alpha1.MachineRuntime_ConsoleClient
 	mu     sync.Mutex
 	out    strings.Builder
 }
 
-// exec opens the machine's console through Exec.
-func (h *host) exec(t *testing.T, r *machinev1alpha1.MachineRef) *session {
+// console opens a session on the machine's console, and returns once it is open.
+func (h *host) console(t *testing.T, r *machinev1alpha1.MachineRef) *session {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	stream, err := h.client.Exec(ctx)
+	stream, err := h.client.Console(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := stream.Send(&machinev1alpha1.ExecRequest{Input: &machinev1alpha1.ExecRequest_Start{Start: &machinev1alpha1.ExecStart{Ref: r}}}); err != nil {
+	if err := stream.Send(&machinev1alpha1.ConsoleRequest{Input: &machinev1alpha1.ConsoleRequest_Start{Start: &machinev1alpha1.ConsoleStart{Ref: r}}}); err != nil {
 		t.Fatal(err)
+	}
+	if md, err := stream.Header(); err != nil || md == nil {
+		_, err = stream.Recv()
+		t.Fatalf("Console: %v", err)
 	}
 	c := &session{stream: stream}
 	go func() {
@@ -360,7 +364,7 @@ func (c *session) Output() string {
 
 func (c *session) Send(t testing.TB, line string) {
 	t.Helper()
-	if err := c.stream.Send(&machinev1alpha1.ExecRequest{Input: &machinev1alpha1.ExecRequest_Stdin{Stdin: []byte(line + "\n")}}); err != nil {
+	if err := c.stream.Send(&machinev1alpha1.ConsoleRequest{Input: &machinev1alpha1.ConsoleRequest_Stdin{Stdin: []byte(line + "\n")}}); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -112,7 +112,7 @@ func (p *pair) outcome(t *testing.T) *machinev1alpha1.MigrationStatus {
 
 func TestLiveMigrationCarriesTheGuest(t *testing.T) {
 	p := newPair(t, counterSpec(t, 256<<20))
-	con := p.src.exec(t, p.sref)
+	con := p.src.console(t, p.sref)
 	con.WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
 	con.Send(t, "echo carried-$((6*7)) > /marker")
 	time.Sleep(3 * time.Second) // the counter writes on
@@ -154,7 +154,7 @@ func (p *pair) slowly() { p.src.srv.relayTest.Rate = 20 << 20 }
 func TestCancelBeforeTheHandOff(t *testing.T) {
 	p := newPair(t, counterSpec(t, 1<<30))
 	p.slowly()
-	con := p.src.exec(t, p.sref)
+	con := p.src.console(t, p.sref)
 	con.WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
 	endpoint := p.prepare(t)
 	p.migrate(t, endpoint)

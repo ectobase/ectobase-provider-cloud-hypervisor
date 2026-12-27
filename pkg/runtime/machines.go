@@ -135,7 +135,9 @@ func (s *Server) DeleteMachine(ctx context.Context, req *machinev1alpha1.DeleteM
 		return nil, err
 	}
 	s.stopAllBackground(ref.GetId())
-	s.endSession(ref.GetId())
+	s.mu.Lock()
+	delete(s.paces, ref.GetId())
+	s.mu.Unlock()
 	s.exitedMu.Lock()
 	delete(s.exited, ref.GetId())
 	s.exitedMu.Unlock()

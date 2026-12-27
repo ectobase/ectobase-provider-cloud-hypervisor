@@ -47,9 +47,32 @@ deployment/<release>-machineruntime-<host>`. `log-level: debug` shows more.
 
 ## The console { #console }
 
-The serial port of the guest, `ttyS0`, goes to the socket `serial.sock` in the VM's directory. ERI has it as `Exec`, for
-one session at a time. A second one is refused with `FAILED_PRECONDITION`. The daemon itself holds no copy of what the
-guest printed, so let the guest write its log to its disk or over the network too.
+The serial port of the guest, `ttyS0`, goes to the socket `serial.sock` in the VM's directory. ERI has it as `Console`, a
+session that carries bytes in both directions.
+
+- **A VM has one session.** A new one takes over, and the one before ends with `CONSOLE_TAKEN_OVER`.
+- **A session stays while the VM is off**, and when it starts again. Up to 64 KiB that are typed meanwhile go to the
+  guest that comes up.
+- **It ends** when the VM is deleted, when [its run](../how-it-works/index.md#epochs) is over, when a live move
+  succeeded, and when the daemon restarts. A VM that is the target of a live move has no console before it takes over.
+
+What the guest prints is not stored:
+
+| When | What is kept |
+|---|---|
+| nobody is connected | the newest 1 MiB, in the memory of Cloud Hypervisor. The next session starts with it |
+| a caller does not read | the newest 1 MiB, in the memory of the daemon. The guest never waits for it |
+| the VM stops or moves while nobody is connected | nothing of it |
+
+So let the guest write its log to its disk or over the network too.
+
+### Limits { #console-limits }
+
+- **Large data does not belong on the console.** Cloud Hypervisor 55 keeps what the guest did not read yet without a
+  limit, and dies once about 192 KiB wait there. The daemon therefore passes on 16 KiB a second, after a first 32 KiB.
+  A guest that reads `ttyS0` keeps up with that. **One that does not read it can still lose its VM.**
+- **A line feed (`\n`) that arrives alone reaches the guest as a carriage return (`\r`)** with Cloud Hypervisor 55. A
+  shell does not notice. A program that reads the terminal in raw mode does.
 
 ## The state directory { #state-directory }
 

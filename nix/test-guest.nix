@@ -10,7 +10,8 @@
 #   ECTOBASE-POWEROFF                  the power button was pressed
 # and leaves a shell on ttyS0. User data containing the word
 # "ectobase-counter" starts the counter workload on /dev/vda (see
-# ectobase-counter). The disk is 128 MiB: the ESP fills 1..63 MiB, and the
+# ectobase-counter). With "ectobase-echo" the guest sends back each byte it gets
+# on ttyS0, instead of a shell. The disk is 128 MiB: the ESP fills 1..63 MiB, and the
 # counter area starts at 64 MiB.
 { runCommand, linuxPackages, makeModulesClosure, makeInitrd, pkgsStatic, go, writeScript, systemdUkify, util-linux, mtools, dosfstools }:
 let
@@ -71,6 +72,7 @@ let
       f=/cfg/user-data; [ -f "$f" ] || f=/cfg/openstack/latest/user_data
       echo "ECTOBASE-USERDATA $(sha256sum "$f" | cut -d' ' -f1)"
       if grep -q ectobase-counter "$f"; then /ectobase-counter run /dev/vda & fi
+      if grep -q ectobase-echo "$f"; then echo=1; fi
       umount /cfg
     else
       echo ECTOBASE-USERDATA-NONE
@@ -82,6 +84,7 @@ let
         (dd if=/dev/input/$ev of=/dev/null bs=24 count=1 2>/dev/null && { touch /stop; sleep 1; echo ECTOBASE-POWEROFF; poweroff -f; }) &
       fi
     done
+    if [ -n "$echo" ]; then stty raw -echo; cat; fi
     while :; do sh; done
   '';
   initrd = makeInitrd {

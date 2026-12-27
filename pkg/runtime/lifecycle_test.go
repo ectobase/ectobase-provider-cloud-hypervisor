@@ -463,10 +463,10 @@ func (s *Server) mapSizes() map[string]int {
 	s.exitedMu.Lock()
 	exited := len(s.exited)
 	s.exitedMu.Unlock()
-	s.execMu.Lock()
-	execs := len(s.execs)
-	s.execMu.Unlock()
-	return map[string]int{"locks": locks, "bg": bg, "exited": exited, "execs": execs}
+	s.mu.Lock()
+	consoles, paces := len(s.consoles), len(s.paces)
+	s.mu.Unlock()
+	return map[string]int{"locks": locks, "bg": bg, "exited": exited, "consoles": consoles, "paces": paces}
 }
 
 // The server keeps nothing in memory for a deleted machine, nor for a call
@@ -481,7 +481,7 @@ func TestDeletePrunesTheMaps(t *testing.T) {
 		r := ref(unique("m"), unique("machine"), 1)
 		h.create(t, r, active, spec(""))
 		h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-		h.exec(t, r)
+		h.console(t, r)
 		if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
 			t.Fatal(err)
 		}
@@ -509,8 +509,8 @@ func TestDeletePrunesTheMaps(t *testing.T) {
 	if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: bad, Power: machinev1alpha1.Power_POWER_ON}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("UpdatePower of an invalid id: %v, want InvalidArgument", err)
 	}
-	if err := h.execErr(t, bad); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("Exec of an invalid id: %v, want InvalidArgument", err)
+	if err := h.consoleErr(t, bad); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Console of an invalid id: %v, want InvalidArgument", err)
 	}
 	if _, err := h.client.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: bad, AttemptId: unique("attempt")}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("PrepareMigration of an invalid id: %v, want InvalidArgument", err)

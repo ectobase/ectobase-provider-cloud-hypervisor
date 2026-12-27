@@ -345,7 +345,7 @@ func TestHotplugWaitsForTheMigration(t *testing.T) {
 	s.Volumes = append(s.Volumes, blockVolume("data", blockFile(t, 16<<20)))
 	p := newPair(t, s)
 	p.slowly()
-	p.src.exec(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
+	p.src.console(t, p.sref).WaitFor(t, "ECTOBASE-COUNTER-VERIFIED 0", 60*time.Second)
 	ctx := t.Context()
 	endpoint := p.prepare(t)
 	p.migrate(t, endpoint)

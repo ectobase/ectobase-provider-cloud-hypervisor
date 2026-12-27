@@ -36,8 +36,9 @@ def send(h, line):
 
 
 def wait_serial(h, text, timeout=120):
+    """Wait for a complete line with the text: a number at its end is all there, too."""
     try:
-        h.wait_until_succeeds(f"grep -aq {shlex.quote(text)} {VM}/serial.out", timeout=timeout)
+        h.wait_until_succeeds(f"grep -aF {shlex.quote(text)} {VM}/serial.out | grep -q \"$(printf '\\r')\"", timeout=timeout)
     except Exception:
         for c in ["ls -l /dev/kvm", f"ls -l {VM}", f"tail -c 3000 {VM}/serial.out", "systemctl status ch-vmm ch-serial --no-pager", "journalctl -u ch-vmm -u ch-serial --no-pager | tail -30", f"curl -s --unix-socket {VM}/api.sock http://localhost/api/v1/vm.info | head -c 400", "dmesg | tail -20"]:
             h.log(f"--- {c}\n" + h.execute(c + " 2>&1")[1])

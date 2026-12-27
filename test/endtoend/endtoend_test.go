@@ -556,7 +556,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	create(a, m1, active, spec(root1))
 	a.wait(t, m1.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	conA := a.exec(t, m1)
-	conA.waitFor(t, regexp.MustCompile(`ECTOBASE-COUNTER-VERIFIED 0`), 0)
+	conA.waitFor(t, regexp.MustCompile(`ECTOBASE-COUNTER-VERIFIED 0\r?\n`), 0)
 	conA.started(t)
 	// The probes see the guest, on hostA only; from now on it never runs
 	// on both hosts.
@@ -727,7 +727,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.wait(t, m2.Id, "STOPPED", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
-	m, _ := conB.waitFor(t, regexp.MustCompile(`ECTOBASE-COUNTER-STOPPED (\d+)`), from)
+	m, _ := conB.waitFor(t, regexp.MustCompile(`ECTOBASE-COUNTER-STOPPED (\d+)\r?\n`), from)
 	stopped := m[1]
 	if _, err := b.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m2}); err != nil {
 		t.Fatal(err)
@@ -740,7 +740,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 	create(a, m4, active, spec(root4))
 	a.wait(t, m4.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	conA4 := a.exec(t, m4)
-	got, _ := conA4.waitFor(t, regexp.MustCompile(`ECTOBASE-COUNTER-(VERIFIED|BAD) (\d+)`), 0)
+	got, _ := conA4.waitFor(t, regexp.MustCompile(`ECTOBASE-COUNTER-(VERIFIED|BAD) (\d+)\r?\n`), 0)
 	if got[1] != "VERIFIED" || got[2] != stopped {
 		t.Fatalf("on hostA the counter is %s %s, want VERIFIED %s", got[1], got[2], stopped)
 	}

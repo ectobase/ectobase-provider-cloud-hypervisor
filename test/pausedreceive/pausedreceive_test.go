@@ -208,19 +208,6 @@ func tail(s string) string {
 	return s
 }
 
-// heartbeat matches a vCPU counter's line: HB-<cpu>-<count>.
-var heartbeat = regexp.MustCompile(`HB-(\d)-(\d+)`)
-
-// beats are the highest count of each vCPU's counter in out.
-func beats(out string) map[string]int {
-	last := map[string]int{}
-	for _, m := range heartbeat.FindAllStringSubmatch(out, -1) {
-		n, _ := strconv.Atoi(m[2])
-		last[m[1]] = max(last[m[1]], n)
-	}
-	return last
-}
-
 // allBeat waits until each vCPU's counter printed past after's count in
 // c's output from offset from, and returns the counts.
 func (c *console) allBeat(t *testing.T, from int, after map[string]int) map[string]int {
@@ -306,8 +293,9 @@ func (h *host) still(t *testing.T, ref *machinev1alpha1.MachineRef, attempt stri
 		}
 	}
 	if c != nil {
-		if got := beats(c.output()[from:]); len(got) != 0 {
-			t.Fatalf("%s: the paused target's guest printed its counters %v", when, got)
+		// Not beats: an unfinished line counts, too.
+		if got := c.output()[from:]; strings.Contains(got, "HB-") {
+			t.Fatalf("%s: the paused target's guest printed its counters: %q", when, tail(got))
 		}
 	}
 	t.Logf("%s: PAUSED, RECEIVED_PAUSED; vCPU ticks %v (from %v); no counter printed", when, now, base)
@@ -357,7 +345,7 @@ func TestPausedReceiveAcrossHosts(t *testing.T) {
 	}
 	a.wait(t, src.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	conA := a.exec(t, src)
-	if m := conA.run(t, "echo CPUS-$(grep -c ^processor /proc/cpuinfo)", regexp.MustCompile(`CPUS-(\d+)`)); m[1] != strconv.Itoa(vcpus) {
+	if m := conA.run(t, "echo CPUS-$(grep -c ^processor /proc/cpuinfo)", regexp.MustCompile(`CPUS-(\d+)\r?\n`)); m[1] != strconv.Itoa(vcpus) {
 		t.Fatalf("the guest has %s CPUs, want %d", m[1], vcpus)
 	}
 	conA.send(t, fmt.Sprintf(`for c in $(seq 0 %d); do taskset -c $c sh -c "i=0; while :; do i=\$((i+1)); case \$i in *0000) echo HB-$c-\$i;; esac; done" & done`, vcpus-1))

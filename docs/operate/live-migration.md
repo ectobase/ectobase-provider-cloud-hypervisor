@@ -90,7 +90,8 @@ deadlock rarer and does not remove it: a guest can move an address at any time, 
 
 ??? note "What was measured"
 
-    Cloud Hypervisor 55.0, a VM with one CPU and 256 MiB that runs only its firmware, a receiver on the same host:
+    First with Cloud Hypervisor 55.0 as it was released, a VM with one CPU and 256 MiB that runs only its firmware, and
+    a receiver on the same host:
 
     | The move began | Moves | Deadlocks |
     |---|---|---|
@@ -105,8 +106,24 @@ deadlock rarer and does not remove it: a guest can move an address at any time, 
     0 of 100 is no proof. It means that the rate is likely below 3 percent, under these conditions. The small VM was
     sent before its firmware got to the addresses. A larger one takes longer, and that makes an overlap likelier.
 
+    Then the patched one, in December 2026, against the released one on the same host, which was busy (a load of 10 to
+    30 on 16 CPUs). This VM boots Linux, and a move only counts as good if the guest answers at the receiver:
+
+    | The move began | Released: moves | Deadlocks | Patched: moves | Deadlocks |
+    |---|---|---|---|---|
+    | 170 to 230 ms after the boot | 200 | 1 | 200 | 0 |
+    | 170 to 350 ms after the boot | 200 | 17 | 400 | 0 |
+    | 0.5 s after the boot | 100 | 4 | 100 | 0 |
+    | 1 s after the boot | 100 | 0 | 100 | 0 |
+    | 10 s after the boot, while the guest moves its addresses all the time | 20 | **20** | 200 | 0 |
+    | the same, and a disk is detached just before | 10 | **10** | 200 | 0 |
+
+    With the patch all 1200 guests ran on at the receiver. The firmware of this VM moves the addresses later, 250 to 500 ms
+    after the start, so the first row seldom meets it. In the last row it was already the detach that hung.
+    [A test](../contribute.md#cloud-hypervisor) repeats this.
+
     In a stack dump of the blocked process one thread `vcpu*` is in `AddressManager::move_bar`, and `migration-worker`
     waits for a lock below `notify_started_migration`, `do_memory_migration` or `dirty_log`.
 
-Live moves can be on by default once the patched Cloud Hypervisor, or a release with the fix, has passed the same
-measurements. Then `live-migration-min-uptime` goes away.
+The patched Cloud Hypervisor has passed these measurements. That was the condition for live moves by default, and for the
+end of `live-migration-min-uptime`. Neither has changed yet.

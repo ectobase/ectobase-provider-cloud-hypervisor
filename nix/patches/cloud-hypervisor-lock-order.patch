@@ -1,0 +1,175 @@
+vmm: release the device tree before a device is locked
+
+A vCPU that moves a BAR holds the PCI device and then locks the device tree (move_bar).
+remove_device, and pause, resume, snapshot and the calls of a migration, held the tree and
+then locked the device. When both happen at once, the API and the guest hang for good.
+
+The devices stay valid without the tree: each of these calls, and the eject by the guest, holds
+the lock of the DeviceManager.
+
+Upstream: https://github.com/cloud-hypervisor/cloud-hypervisor/issues/9463 (open).
+https://github.com/cloud-hypervisor/cloud-hypervisor/pull/9617 has the same change for main.
+Remove this file once the pinned release has the fix.
+
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -5595,9 +5595,11 @@
+ 
+         let pci_device_handle = pci_device_node
+             .pci_device_handle
+-            .as_ref()
++            .clone()
+             .ok_or(DeviceManagerError::MissingPciDevice)?;
+-        if let PciDeviceHandle::Virtio(virtio_pci_device) = pci_device_handle {
++        // A vCPU that moves a BAR holds the device and then locks the tree.
++        drop(device_tree);
++        if let PciDeviceHandle::Virtio(virtio_pci_device) = &pci_device_handle {
+             let device_type = VirtioDeviceType::from(
+                 virtio_pci_device
+                     .lock()
+@@ -6485,17 +6487,28 @@
+     .to_aml_bytes(sink);
+ }
+ 
++impl DeviceManager {
++    /// The devices that take part in a pause, a snapshot and a migration. The tree is
++    /// released before one of them is locked: a vCPU that moves a BAR holds the device
++    /// and then locks the tree.
++    fn migratable_devices(&self) -> Vec<(String, Arc<Mutex<dyn Migratable>>)> {
++        let device_tree = self.device_tree.lock().unwrap();
++        device_tree
++            .iter()
++            .filter_map(|(id, node)| Some((id.clone(), Arc::clone(node.migratable.as_ref()?))))
++            .collect()
++    }
++}
++
+ impl Pausable for DeviceManager {
+     fn pause(&mut self) -> result::Result<(), MigratableError> {
+-        for (_, device_node) in self.device_tree.lock().unwrap().iter() {
+-            if let Some(migratable) = &device_node.migratable {
+-                match migratable.lock().unwrap().pause() {
+-                    Ok(()) => {}
+-                    Err(MigratableError::DeviceDisconnected(id)) => {
+-                        warn!("Skipping pause for disconnected device {id}");
+-                    }
+-                    Err(e) => return Err(e),
++        for (_, migratable) in self.migratable_devices() {
++            match migratable.lock().unwrap().pause() {
++                Ok(()) => {}
++                Err(MigratableError::DeviceDisconnected(id)) => {
++                    warn!("Skipping pause for disconnected device {id}");
+                 }
++                Err(e) => return Err(e),
+             }
+         }
+         // On AArch64, the pause of device manager needs to trigger
+@@ -6514,15 +6527,13 @@
+     }
+ 
+     fn resume(&mut self) -> result::Result<(), MigratableError> {
+-        for (_, device_node) in self.device_tree.lock().unwrap().iter() {
+-            if let Some(migratable) = &device_node.migratable {
+-                match migratable.lock().unwrap().resume() {
+-                    Ok(()) => {}
+-                    Err(MigratableError::DeviceDisconnected(id)) => {
+-                        warn!("Skipping resume for disconnected device {id}");
+-                    }
+-                    Err(e) => return Err(e),
++        for (_, migratable) in self.migratable_devices() {
++            match migratable.lock().unwrap().resume() {
++                Ok(()) => {}
++                Err(MigratableError::DeviceDisconnected(id)) => {
++                    warn!("Skipping resume for disconnected device {id}");
+                 }
++                Err(e) => return Err(e),
+             }
+         }
+         let mut notification = AcpiNotificationFlags::MEMORY_DEVICES_CHANGED
+@@ -6553,11 +6564,9 @@
+         }
+ 
+         // We aggregate all devices snapshots.
+-        for (_, device_node) in self.device_tree.lock().unwrap().iter() {
+-            if let Some(migratable) = &device_node.migratable {
+-                let mut migratable = migratable.lock().unwrap();
+-                snapshot.add_snapshot(migratable.id(), migratable.snapshot()?);
+-            }
++        for (_, migratable) in self.migratable_devices() {
++            let mut migratable = migratable.lock().unwrap();
++            snapshot.add_snapshot(migratable.id(), migratable.snapshot()?);
+         }
+ 
+         Ok(snapshot)
+@@ -6568,48 +6577,38 @@
+ 
+ impl Migratable for DeviceManager {
+     fn start_dirty_log(&mut self) -> result::Result<(), MigratableError> {
+-        for (_, device_node) in self.device_tree.lock().unwrap().iter() {
+-            if let Some(migratable) = &device_node.migratable {
+-                migratable.lock().unwrap().start_dirty_log()?;
+-            }
++        for (_, migratable) in self.migratable_devices() {
++            migratable.lock().unwrap().start_dirty_log()?;
+         }
+         Ok(())
+     }
+ 
+     fn stop_dirty_log(&mut self) -> result::Result<(), MigratableError> {
+-        for (_, device_node) in self.device_tree.lock().unwrap().iter() {
+-            if let Some(migratable) = &device_node.migratable {
+-                migratable.lock().unwrap().stop_dirty_log()?;
+-            }
++        for (_, migratable) in self.migratable_devices() {
++            migratable.lock().unwrap().stop_dirty_log()?;
+         }
+         Ok(())
+     }
+ 
+     fn dirty_log(&mut self) -> result::Result<MemoryRangeTable, MigratableError> {
+         let mut table = MemoryRangeTable::default();
+-        for (_, device_node) in self.device_tree.lock().unwrap().iter() {
+-            if let Some(migratable) = &device_node.migratable {
+-                table.extend(migratable.lock().unwrap().dirty_log()?);
+-            }
++        for (_, migratable) in self.migratable_devices() {
++            table.extend(migratable.lock().unwrap().dirty_log()?);
+         }
+         Ok(table)
+     }
+ 
+     fn notify_started_migration(&mut self) -> result::Result<(), MigratableError> {
+-        for (_, device_node) in self.device_tree.lock().unwrap().iter() {
+-            if let Some(migratable) = &device_node.migratable {
+-                migratable.lock().unwrap().notify_started_migration()?;
+-            }
++        for (_, migratable) in self.migratable_devices() {
++            migratable.lock().unwrap().notify_started_migration()?;
+         }
+         Ok(())
+     }
+ 
+     fn notify_failed_migration(&mut self) -> result::Result<(), MigratableError> {
+         let mut result = Ok(());
+-        for (id, device_node) in self.device_tree.lock().unwrap().iter() {
+-            if let Some(migratable) = &device_node.migratable
+-                && let Err(e) = migratable.lock().unwrap().notify_failed_migration()
+-            {
++        for (id, migratable) in self.migratable_devices() {
++            if let Err(e) = migratable.lock().unwrap().notify_failed_migration() {
+                 warn!(
+                     "Failed to abort migration for device {id}: {}",
+                     flatten_error_chain_to_string(&e)
+@@ -6621,10 +6620,8 @@
+     }
+ 
+     fn notify_completed_migration(&mut self) -> result::Result<(), MigratableError> {
+-        for (_, device_node) in self.device_tree.lock().unwrap().iter() {
+-            if let Some(migratable) = &device_node.migratable {
+-                migratable.lock().unwrap().notify_completed_migration()?;
+-            }
++        for (_, migratable) in self.migratable_devices() {
++            migratable.lock().unwrap().notify_completed_migration()?;
+         }
+         Ok(())
+     }

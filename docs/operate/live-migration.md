@@ -10,8 +10,8 @@ host. Every installation can do that.
 
 !!! danger "Experimental, and off by default"
 
-    Cloud Hypervisor 55 has [a deadlock](#deadlock) that can hang a VM during a live move. Such a VM has to be ended, and
-    starts again from its disks. Turn live moves on to try them, not for VMs that matter.
+    Cloud Hypervisor 55 has [a deadlock](#deadlock) that could hang a VM during a live move. This provider ships a
+    patched one, but its live moves were not measured enough yet. Turn them on to try them, not for VMs that matter.
 
 ## Turn it on
 
@@ -63,6 +63,15 @@ Cloud Hypervisor can block itself if the guest moves the address of a PCI device
 looks at that device. Upstream it is
 [cloud-hypervisor#9463](https://github.com/cloud-hypervisor/cloud-hypervisor/issues/9463).
 
+!!! success "Patched here"
+
+    The Cloud Hypervisor that this provider installs has a [patch](https://github.com/ectobase/ectobase-provider-cloud-hypervisor/tree/main/nix/patches)
+    for it, until a release has the fix. The rest of this section is for a VM that still runs an older one: a VM keeps
+    the Cloud Hypervisor that it was started with.
+
+The same deadlock could hang a VM when a disk was detached just after it was attached. In a test that does this eight
+times, 6 of 72 runs hung, and 0 of 144 with the patch.
+
 **You see:** the guest hangs, and the move stays `Running` without an end. A cancel does nothing.
 
 **What to do:** nothing brings this guest back. End its VM on the **source** host. The target never had it:
@@ -99,5 +108,5 @@ deadlock rarer and does not remove it: a guest can move an address at any time, 
     In a stack dump of the blocked process one thread `vcpu*` is in `AddressManager::move_bar`, and `migration-worker`
     waits for a lock below `notify_started_migration`, `do_memory_migration` or `dirty_log`.
 
-Live moves will be on by default once a release of Cloud Hypervisor has the fix and has passed the same tests. Then
-`live-migration-min-uptime` goes away.
+Live moves can be on by default once the patched Cloud Hypervisor, or a release with the fix, has passed the same
+measurements. Then `live-migration-min-uptime` goes away.

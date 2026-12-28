@@ -18,7 +18,14 @@
     # cloud-hypervisor and KVM are Linux only; the test guest is x86_64.
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
       let
-        pkgs = import nixpkgs { inherit system; };
+        pkgs = import nixpkgs {
+          inherit system;
+          overlays = [
+            (final: prev: {
+              cloud-hypervisor = import ./nix/cloud-hypervisor.nix { inherit (prev) cloud-hypervisor; };
+            })
+          ];
+        };
         lib = pkgs.lib;
         ceph = pkgs.ceph;
         testGuest = pkgs.callPackage ./nix/test-guest.nix { };
@@ -35,6 +42,7 @@
         # The integration tests' guest (nix/test-guest.nix).
         packages = built // {
           test-guest = testGuest;
+          inherit (pkgs) cloud-hypervisor;
           # The documentation site, with core's theme.
           docs = ectobase.lib.docs.mkSite {
             inherit pkgs;
@@ -105,7 +113,7 @@
             gnumake
             git
             pkg-config
-            cloud-hypervisor # 55.0: the VMM, ch-remote
+            cloud-hypervisor # 55.0 with our patch: the VMM, ch-remote
             dosfstools # mkfs.vfat: the config disk
             mtools # mmd, mcopy: the config disk, without mounting
             util-linux # unshare: the tests' network namespace

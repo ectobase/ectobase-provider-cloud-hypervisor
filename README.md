@@ -6,9 +6,9 @@ Runs the VMs of [ectobase](https://github.com/ectobase/ectobase) on each host of
 [Cloud Hypervisor](https://www.cloudhypervisor.org), KVM and systemd. The VMs run on while this program restarts or is
 updated.
 
-Live migration is **experimental and off by default**, because of
-[a deadlock in Cloud Hypervisor](https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock). Offline moves
-always work.
+Live migration is **experimental and off by default**:
+[a deadlock in Cloud Hypervisor](https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock) is patched here,
+but not measured enough yet. Offline moves always work.
 
 **Documentation: [cloud-hypervisor.ectobase.dev](https://cloud-hypervisor.ectobase.dev)**
 

@@ -93,9 +93,12 @@ Two more things that the daemon relies on have a test against the real Cloud Hyp
 one API request after the other (`pkg/chapi/oneatatime_test.go`), and it has 32 PCI slots (`TestNoFreeSlot`). The first is
 what makes it safe to repeat an `AttachVolume`.
 
-Live migration can be on by default once a release of Cloud Hypervisor has the fix for
-[#9463](https://github.com/cloud-hypervisor/cloud-hypervisor/issues/9463). Then: pin that release, repeat
-[the measurements](operate/live-migration.md#deadlock), change the default of `--disable-live-migration`, and remove
+We patch Cloud Hypervisor (`nix/cloud-hypervisor.nix`): it can hang when a guest moves the address of a device while that
+device is detached or the VM moves, [#9463](https://github.com/cloud-hypervisor/cloud-hypervisor/issues/9463). A new
+version that the patch does not fit fails to build. Remove the patch when the pinned release has the fix.
+
+Live migration can be on by default once [the measurements](operate/live-migration.md#deadlock) were repeated with the
+patched one, or with such a release. Then change the default of `--disable-live-migration`, and remove
 `--live-migration-min-uptime`.
 
 ## Follow core { #follow-core }

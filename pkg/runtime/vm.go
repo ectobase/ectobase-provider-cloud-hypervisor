@@ -51,7 +51,7 @@ func (s *Server) prepareDir(ctx context.Context, rec *vmstate.Record, spec *mach
 	}
 	if _, err := os.Stat(filepath.Join(dir, configImage)); errors.Is(err, os.ErrNotExist) {
 		meta := configdisk.Meta{InstanceID: rec.Ref.MachineID, Hostname: rec.Ref.MachineID}
-		if err := s.cfg.ConfigDisk.Build(ctx, filepath.Join(dir, configImage), spec.GetIgnition(), meta); err != nil {
+		if err := s.cfg.ConfigDisk.Build(ctx, filepath.Join(dir, configImage), spec.GetUserData(), meta); err != nil {
 			return err
 		}
 	}

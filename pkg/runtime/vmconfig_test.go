@@ -92,7 +92,7 @@ func TestValidateSpec(t *testing.T) {
 		{"valid", ok(func(*machinev1alpha1.MachineSpec) {}), codes.OK, ""},
 		{"no power", ok(func(s *machinev1alpha1.MachineSpec) { s.Power = 0 }), codes.InvalidArgument, ""},
 		{"no memory", ok(func(s *machinev1alpha1.MachineSpec) { s.Resources = &machinev1alpha1.Resources{CpuMillis: 1} }), codes.InvalidArgument, ""},
-		{"too much ignition", ok(func(s *machinev1alpha1.MachineSpec) { s.Ignition = make([]byte, 1<<20+1) }), codes.InvalidArgument, ""},
+		{"too much user data", ok(func(s *machinev1alpha1.MachineSpec) { s.UserData = make([]byte, 1<<20+1) }), codes.InvalidArgument, ""},
 		{"a bad volume name", ok(func(s *machinev1alpha1.MachineSpec) { s.Volumes = append(s.Volumes, vhostVolume("../x", "/s", 0)) }), codes.InvalidArgument, ""},
 		{"a volume twice", ok(func(s *machinev1alpha1.MachineSpec) {
 			s.Volumes = append(s.Volumes, vhostVolume("a", "/s", 0), vhostVolume("a", "/t", 0))

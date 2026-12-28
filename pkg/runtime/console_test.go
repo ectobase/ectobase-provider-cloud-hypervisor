@@ -49,13 +49,13 @@ func (h *host) consoleErr(t *testing.T, ref *machinev1alpha1.MachineRef) error {
 func TestConsole(t *testing.T) {
 	h := newHost(t, nil)
 	ctx := t.Context()
-	ignition := "#cloud-config\nhostname: console\n"
+	userData := "#cloud-config\nhostname: console\n"
 	r := ref(unique("m"), unique("machine"), 1)
-	h.create(t, r, active, spec(ignition, guestVolume(t)))
+	h.create(t, r, active, spec(userData, guestVolume(t)))
 	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 
 	// The console replays the boot, and runs commands.
-	sum := sha256.Sum256([]byte(ignition))
+	sum := sha256.Sum256([]byte(userData))
 	con := h.console(t, r)
 	con.WaitFor(t, "ECTOBASE-USERDATA "+hex.EncodeToString(sum[:]), 60*time.Second)
 	guestHas(t, con, "echo CONSOLE-$((6*7))", "CONSOLE-42")

@@ -56,16 +56,16 @@ func names[T interface{ GetName() string }](xs []T) []string {
 func TestLifecycle(t *testing.T) {
 	h := newHost(t, nil)
 	ctx := t.Context()
-	ignition := "#cloud-config\nhostname: lifecycle\n"
+	userData := "#cloud-config\nhostname: lifecycle\n"
 	r := ref(unique("m"), unique("machine"), 1)
-	h.create(t, r, active, spec(ignition, guestVolume(t)))
+	h.create(t, r, active, spec(userData, guestVolume(t)))
 	m := h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	if m.GetPower() != machinev1alpha1.Power_POWER_ON || m.GetMode() != active {
 		t.Fatalf("machine %v", m)
 	}
 
 	// The guest read its user data from the config disk.
-	sum := sha256.Sum256([]byte(ignition))
+	sum := sha256.Sum256([]byte(userData))
 	con := h.serial(t, r.Id)
 	con.WaitFor(t, "ECTOBASE-USERDATA "+hex.EncodeToString(sum[:]), 60*time.Second)
 	con.WaitFor(t, "ECTOBASE-PWRBTN", 60*time.Second)
@@ -382,7 +382,7 @@ func TestCreateRefuses(t *testing.T) {
 		{"a connection", spec("", connection), codes.FailedPrecondition, eristatus.ReasonUnsupported},
 		{"encryption", spec("", encrypted), codes.FailedPrecondition, eristatus.ReasonUnsupported},
 		{"a VF", vf, codes.FailedPrecondition, eristatus.ReasonUnsupported},
-		{"too much ignition", spec(strings.Repeat("x", 1<<20+1)), codes.InvalidArgument, ""},
+		{"too much user data", spec(strings.Repeat("x", 1<<20+1)), codes.InvalidArgument, ""},
 		{"no power", noPower, codes.InvalidArgument, ""},
 	} {
 		_, err := h.client.CreateMachine(ctx, &machinev1alpha1.CreateMachineRequest{Ref: ref(unique("m"), unique("machine"), 1), Mode: active, Spec: tt.spec})
@@ -402,6 +402,12 @@ func TestCreateRefuses(t *testing.T) {
 	bigger.Resources.MemoryBytes *= 2
 	if _, err := h.client.CreateMachine(ctx, &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: bigger}); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Errorf("other resources: %v, want CONFLICT", err)
+	}
+	// Other user data is not looked at.
+	for _, data := range []string{"#cloud-config\n", strings.Repeat("x", 1<<20+1)} {
+		if _, err := h.client.CreateMachine(ctx, &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: spec(data)}); err != nil {
+			t.Errorf("a repeat with %d bytes of user data: %v", len(data), err)
+		}
 	}
 }
 

@@ -52,7 +52,7 @@ There is no metadata service.
 
 ??? note "For a program that calls the runtime itself"
 
-    ERI has user data, the field `ignition` of the machine's spec, up to 1 MiB. Its content decides on the format:
+    ERI has user data, the field `user_data` of the machine's spec, up to 1 MiB. Those of the first creation count, and a repeated call does not change them. Its content decides on the format:
 
     | The content | The disk | What the guest has to look for |
     |---|---|---|

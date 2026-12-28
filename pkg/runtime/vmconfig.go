@@ -130,20 +130,20 @@ func validateInterface(i *machinev1alpha1.Interface) error {
 }
 
 // validateSpec checks a new machine's CreateMachine spec: its identity and
-// power (validateIdentity), and its devices.
+// power (validateIdentity), its user data and its devices.
 func validateSpec(spec *machinev1alpha1.MachineSpec) error {
 	if err := validateIdentity(spec); err != nil {
 		return err
 	}
-	return validateDevices(spec)
+	return validateNew(spec)
 }
 
 // validateIdentity checks what a repeated CreateMachine is checked for:
-// the power, and the identity's resources and ignition. A repeated Create
-// that differs only in power, interfaces or volumes succeeds (ERI spec
-// §7.6), so its devices are never looked at: a source whose machine
-// migrated away sends its volumes' native connections, which it no longer
-// stages (computelet.MigratedAway).
+// the power, and the identity's resources. A repeated Create that differs only
+// in user data, power, interfaces or volumes succeeds (ERI spec §7.6), so its
+// devices are never looked at: a source whose machine migrated away sends its
+// volumes' native connections, which it no longer stages
+// (computelet.MigratedAway).
 func validateIdentity(spec *machinev1alpha1.MachineSpec) error {
 	if spec.GetPower() == machinev1alpha1.Power_POWER_UNSPECIFIED {
 		return status.Error(codes.InvalidArgument, "power must be POWER_ON or POWER_OFF")
@@ -151,14 +151,15 @@ func validateIdentity(spec *machinev1alpha1.MachineSpec) error {
 	if r := spec.GetResources(); r.GetCpuMillis() <= 0 || r.GetMemoryBytes() <= 0 {
 		return status.Error(codes.InvalidArgument, "resources need cpu_millis and memory_bytes")
 	}
-	if n := len(spec.GetIgnition()); n > configdisk.MaxUserData {
-		return status.Errorf(codes.InvalidArgument, "ignition is %d bytes, more than %d", n, configdisk.MaxUserData)
-	}
 	return nil
 }
 
-// validateDevices checks a new machine's volumes and interfaces.
-func validateDevices(spec *machinev1alpha1.MachineSpec) error {
+// validateNew checks what only a new machine is checked for: its user data,
+// volumes and interfaces.
+func validateNew(spec *machinev1alpha1.MachineSpec) error {
+	if n := len(spec.GetUserData()); n > configdisk.MaxUserData {
+		return status.Errorf(codes.InvalidArgument, "user_data is %d bytes, more than %d", n, configdisk.MaxUserData)
+	}
 	names := map[string]bool{}
 	for _, v := range spec.GetVolumes() {
 		if err := validateVolume(v); err != nil {

@@ -236,11 +236,11 @@ func (h *host) restart(t *testing.T) {
 }
 
 // spec is a machine of 1 vCPU and 256 MiB.
-func spec(ignition string, vols ...*machinev1alpha1.Volume) *machinev1alpha1.MachineSpec {
+func spec(userData string, vols ...*machinev1alpha1.Volume) *machinev1alpha1.MachineSpec {
 	return &machinev1alpha1.MachineSpec{
 		Resources: &machinev1alpha1.Resources{CpuMillis: 1000, MemoryBytes: 256 << 20},
 		Power:     machinev1alpha1.Power_POWER_ON,
-		Ignition:  []byte(ignition),
+		UserData:  []byte(userData),
 		Volumes:   vols,
 	}
 }

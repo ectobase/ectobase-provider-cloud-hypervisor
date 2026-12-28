@@ -533,7 +533,7 @@ func TestMigrateACephBackedMachine(t *testing.T) {
 		return &machinev1alpha1.MachineSpec{
 			Resources: &machinev1alpha1.Resources{CpuMillis: 1000, MemoryBytes: 256 << 20},
 			Power:     machinev1alpha1.Power_POWER_ON,
-			Ignition:  []byte("#cloud-config\n# ectobase-counter\n"),
+			UserData:  []byte("#cloud-config\n# ectobase-counter\n"),
 			Volumes:   []*machinev1alpha1.Volume{root},
 		}
 	}

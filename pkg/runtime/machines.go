@@ -4,7 +4,6 @@
 package runtime
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -25,9 +24,9 @@ import (
 
 // CreateMachine acquires the machine and, for an ACTIVE one, brings its
 // VM up; a MIGRATION_TARGET waits for PrepareMigration. The identity is
-// ref, mode, resources and ignition: a repeated Create returns the current
-// machine, and resumes a Create that a crash interrupted. Its power,
-// interfaces and volumes are not compared and their devices not checked.
+// ref, mode and resources: a repeated Create returns the current machine, and
+// resumes a Create that a crash interrupted. Its user data, power, interfaces
+// and volumes are not looked at: those of the first Create stay.
 func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateMachineRequest) (*machinev1alpha1.CreateMachineResponse, error) {
 	ref := req.GetRef()
 	if err := checkRef(ref); err != nil {
@@ -56,9 +55,9 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 		if s.deletedElsewhere(ref) {
 			return nil, eristatus.Conflict("machine %s was deleted and can't be created again", ref.GetId())
 		}
-		// Only a new machine's devices are checked; a repeated Create's are
-		// ignored (validateIdentity).
-		if err := validateDevices(spec); err != nil {
+		// Only a new machine's user data and devices are checked; those of a
+		// repeated Create are ignored (validateIdentity).
+		if err := validateNew(spec); err != nil {
 			return nil, err
 		}
 	}
@@ -72,8 +71,8 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 		if err != nil {
 			return nil, unavailable("%v", err)
 		}
-		if !proto.Equal(stored.GetResources(), spec.GetResources()) || !bytes.Equal(stored.GetIgnition(), spec.GetIgnition()) {
-			return nil, eristatus.Conflict("machine %s already exists with different resources or ignition", ref.GetId())
+		if !proto.Equal(stored.GetResources(), spec.GetResources()) {
+			return nil, eristatus.Conflict("machine %s already exists with different resources", ref.GetId())
 		}
 		// A crash may have come before vm.boot: realize resumes until the
 		// machine booted once.

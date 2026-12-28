@@ -67,6 +67,9 @@ works with both kinds of processor.
 **One test never runs in CI:** `make spike` moves a VM with a vhost-user-blk disk between two Cloud Hypervisors. It is
 expected to fail. It shows that a request that is open at the switch is lost, which is why such VMs move offline only.
 
+**CI keeps what Nix built** [in the cache of GitHub Actions](https://ectobase.dev/contribute/ci/#cache): above all our
+patched Cloud Hypervisor, which no public cache has. Pull requests read what `main` built. `cache-gc.yml` cleans up.
+
 ## Where things are
 
 | Path | What is in it |

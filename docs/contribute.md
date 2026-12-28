@@ -100,8 +100,17 @@ We patch Cloud Hypervisor (`nix/cloud-hypervisor.nix`): it can hang when a guest
 device is detached or the VM moves, [#9463](https://github.com/cloud-hypervisor/cloud-hypervisor/issues/9463). A new
 version that the patch does not fit fails to build. Remove the patch when the pinned release has the fix.
 
-Live migration can be on by default once [the measurements](operate/live-migration.md#deadlock) were repeated with the
-patched one, or with such a release. Then change the default of `--disable-live-migration`, and remove
+`TestMoveWhileABarMoves` (`pkg/chapi`) moves VMs that do this, and detaches a disk of some. Without the patch it hangs.
+`make test` moves a few, in less than a minute. More of them, before you remove the patch or take another version:
+
+```sh
+ECTOBASE_CH_BAR_MOVES=200 go test ./pkg/chapi -run TestMoveWhileABarMoves -v -parallel 6 -timeout 2h
+```
+
+This takes 15 minutes and 2 GB of memory. `ECTOBASE_CH_BINARY` names another Cloud Hypervisor to compare with.
+
+The patched one has passed [the measurements](operate/live-migration.md#deadlock). That was the condition for two changes
+that are still to be made: turn live migration on by default (`--disable-live-migration`), and remove
 `--live-migration-min-uptime`.
 
 ## Follow core { #follow-core }

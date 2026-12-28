@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,15 +21,25 @@ import (
 )
 
 // startVMM runs cloud-hypervisor in dir (its working directory, so the
-// relative paths of the config resolve there) and returns a client.
+// relative paths of the config resolve there) and returns a client. Its log goes
+// to vmm.log there, and its process id to vmm.pid.
 func startVMM(t *testing.T, e chtest.Env, dir string) *chapi.Client {
 	t.Helper()
 	cmd := exec.Command(e.CloudHypervisor, "--api-socket", "path=api.sock", "--event-monitor", "path=events.json", "--guest-shutdown-action", "shutdown-vm")
 	cmd.Dir = dir
+	log, err := os.Create(filepath.Join(dir, "vmm.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = log.Close() }()
+	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	if err := os.WriteFile(filepath.Join(dir, "vmm.pid"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	c := chapi.New(filepath.Join(dir, "api.sock"))
 	deadline := time.Now().Add(10 * time.Second)
 	for {

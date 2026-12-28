@@ -23,12 +23,15 @@ let
     rootModules = [ "virtio_pci" "virtio_blk" "virtio_net" "vfat" "nls_cp437" "nls_iso8859_1" "button" "evdev" ];
   };
   busybox = pkgsStatic.busybox;
-  # ectobase-io: the durable-writes test's disk load (test/guestio), started
-  # from the console.
-  io = runCommand "ectobase-io" { nativeBuildInputs = [ go ]; } ''
+  # Programs that a test starts from the console.
+  program = name: src: runCommand name { nativeBuildInputs = [ go ]; } ''
     export HOME=$TMPDIR GOCACHE=$TMPDIR/cache GO111MODULE=off CGO_ENABLED=0
-    go build -trimpath -ldflags="-s -w" -o $out ${../test/guestio/main.go}
+    go build -trimpath -ldflags="-s -w" -o $out ${src}
   '';
+  # The disk load of the durable-writes test.
+  io = program "ectobase-io" ../test/guestio/main.go;
+  # Moves the addresses of its PCI devices all the time (TestMoveWhileABarMoves in pkg/chapi).
+  bars = program "ectobase-bars" ../test/guestbars/main.go;
   # ectobase-counter run|verify DEV: block 131072 (64 MiB) holds "next <n>";
   # blocks 131073+i hold "ctr-<i>". run verifies, then appends until /stop
   # exists; verify checks blocks 0..n-1 and prints the result.
@@ -94,6 +97,7 @@ let
       { object = "${modules}/lib"; symlink = "/lib"; }
       { object = counter; symlink = "/ectobase-counter"; }
       { object = io; symlink = "/ectobase-io"; }
+      { object = bars; symlink = "/ectobase-bars"; }
     ];
   };
 in

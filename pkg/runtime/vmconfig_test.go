@@ -22,6 +22,7 @@ import (
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/chapi"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
@@ -143,7 +144,7 @@ func TestAnUnknownDeviceKindIsRefused(t *testing.T) {
 		if _, err := s.CreateMachine(t.Context(), &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: spec("", vol)}); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("%s: CreateMachine: %v, want InvalidArgument", name, err)
 		}
-		if _, err := s.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: vol}); status.Code(err) != codes.InvalidArgument {
+		if _, err := s.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: vol, Order: order()}); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "no device") {
 			t.Errorf("%s: AttachVolume: %v, want InvalidArgument", name, err)
 		}
 	}
@@ -152,6 +153,47 @@ func TestAnUnknownDeviceKindIsRefused(t *testing.T) {
 	}
 	if subjects := s.tracker.SubjectIDs(); len(subjects) != 0 {
 		t.Errorf("the refused machines left the subjects %v", subjects)
+	}
+}
+
+// A serial number that a disk cannot have is refused, and one that it can have is the
+// disk's.
+func TestSerialNumber(t *testing.T) {
+	for serial, want := range map[string]codes.Code{
+		"": codes.OK, "3829fff8-6ede-4146-a": codes.OK, "!~": codes.OK,
+		"3829fff8-6ede-4146-ab": codes.InvalidArgument, "two words": codes.InvalidArgument, "tab\t": codes.InvalidArgument, "é": codes.InvalidArgument, "\x7f": codes.InvalidArgument,
+	} {
+		v := blockVolume("data", "/dev/null")
+		v.Serial = serial
+		if err := validateVolume(v); status.Code(err) != want {
+			t.Errorf("the serial number %q: %v, want %v", serial, err, want)
+		}
+		if got := diskConfig(v).Serial; got != serial {
+			t.Errorf("the disk's serial number is %q, want %q", got, serial)
+		}
+	}
+	// The backend of a vhost-user disk answers the guest.
+	v := vhostVolume("data", "/run/vub.sock", 0)
+	v.Serial = "3829fff8"
+	if got := diskConfig(v).Serial; got != "" {
+		t.Errorf("a vhost-user disk has the serial number %q, which the guest never sees", got)
+	}
+	have := chapi.DiskConfig{Path: "a", Serial: "1"}
+	for want, same := range map[string]bool{"1": true, "2": false, "": false} {
+		if got := sameDisk(have, chapi.DiskConfig{Path: "a", Serial: want}); got != same {
+			t.Errorf("a disk with the serial number 1 is the one that wants %q: %v, want %v", want, got, same)
+		}
+	}
+}
+
+// A call on a volume that does not say its order is refused.
+func TestOrderIsRequired(t *testing.T) {
+	s := &Server{}
+	if _, err := s.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: ref("m", "machine", 1), Volume: blockVolume("data", "/dev/null")}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("AttachVolume: %v, want InvalidArgument", err)
+	}
+	if _, err := s.DetachVolume(t.Context(), &machinev1alpha1.DetachVolumeRequest{Ref: ref("m", "machine", 1), Name: "data"}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("DetachVolume: %v, want InvalidArgument", err)
 	}
 }
 

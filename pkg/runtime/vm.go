@@ -222,11 +222,12 @@ func (s *Server) realize(ctx context.Context, rec *vmstate.Record) error {
 func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alpha1.Machine {
 	spec, _ := rec.MachineSpec()
 	m := &machinev1alpha1.Machine{
-		Ref:        &machinev1alpha1.MachineRef{Id: rec.Ref.ID, MachineId: rec.Ref.MachineID, Epoch: rec.Ref.Epoch},
-		Mode:       wireMode(rec.Mode),
-		Interfaces: spec.GetInterfaces(),
-		Volumes:    spec.GetVolumes(),
-		Migration:  migrationStatus(rec.Migration),
+		Ref:         &machinev1alpha1.MachineRef{Id: rec.Ref.ID, MachineId: rec.Ref.MachineID, Epoch: rec.Ref.Epoch},
+		Mode:        wireMode(rec.Mode),
+		Interfaces:  spec.GetInterfaces(),
+		Volumes:     spec.GetVolumes(),
+		Migration:   migrationStatus(rec.Migration),
+		VolumeOrder: rec.VolumeOrder,
 		// A target's disks are the guest's from its promotion on.
 		DurableWrites: rec.Mode == subject.Active && durableWrites(rec, spec),
 	}

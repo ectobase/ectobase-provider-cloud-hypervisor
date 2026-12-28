@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,6 +64,11 @@ func unique(prefix string) string {
 	_, _ = rand.Read(b)
 	return prefix + "-" + hex.EncodeToString(b)
 }
+
+var lastOrder atomic.Uint64
+
+// order is the number of the next AttachVolume or DetachVolume (AttachVolumeRequest.order).
+func order() uint64 { return lastOrder.Add(1) }
 
 // host is one provider: a Server on its own state directory, unit prefix
 // and, with a CA, relay listener.

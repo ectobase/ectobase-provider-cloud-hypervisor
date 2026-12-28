@@ -53,6 +53,10 @@ type DiskConfig struct {
 	VhostUser   bool   `json:"vhost_user,omitempty"`
 	VhostSocket string `json:"vhost_socket,omitempty"`
 	ImageType   string `json:"image_type,omitempty"`
+	// Serial is what the guest sees as the disk's serial number, at most 20
+	// bytes. Without one, it sees a number that the VMM makes from the file's
+	// device and inode on the host. A vhost-user disk's is its backend's.
+	Serial string `json:"serial,omitempty"`
 }
 
 // NetConfig is a virtio-net device. A tap is never named: its file
@@ -87,6 +91,28 @@ type VmInfo struct {
 // DeviceNode is a device of the device tree.
 type DeviceNode struct {
 	ID string `json:"id"`
+	// PciBdf is the device's address on the PCI bus. A virtio device has none:
+	// the node of its PCI function has, its parent.
+	PciBdf string `json:"pci_bdf,omitempty"`
+}
+
+// PCISlots is how many devices a PCI bus has (cloud-hypervisor's NUM_DEVICE_IDS).
+const PCISlots = 32
+
+// FreeSlots is how many devices can still be added. All are on one bus, whose first slot
+// is its root's. A VM that is off has no device tree: then each disk and each net of its
+// config takes one, and the random device, which every VM has.
+func (i *VmInfo) FreeSlots() int {
+	if i.DeviceTree == nil {
+		return PCISlots - 2 - len(i.Config.Disks) - len(i.Config.Net)
+	}
+	free := PCISlots - 1
+	for _, n := range i.DeviceTree {
+		if n.PciBdf != "" {
+			free--
+		}
+	}
+	return free
 }
 
 // Has reports whether the VM has device id: in its config, or in its

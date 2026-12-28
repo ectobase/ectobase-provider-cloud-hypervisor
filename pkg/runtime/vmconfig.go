@@ -75,10 +75,20 @@ func interfaceFile(i *machinev1alpha1.Interface) string { return interfaceID(i.G
 // queues is a tap's queue pairs: at least one.
 func queues(t *corev1alpha1.TapDevice) int { return max(int(t.GetQueues()), 1) }
 
+// maxSerial is the longest serial number of a virtio disk.
+const maxSerial = 20
+
+// maxDevices is how many volumes and interfaces a machine can have: its PCI bus has a slot
+// for each, and the root, the random device and the config disk take three.
+const maxDevices = chapi.PCISlots - 3
+
 // validateVolume checks a volume CreateMachine or AttachVolume names.
 func validateVolume(v *machinev1alpha1.Volume) error {
 	if !vmstate.ValidID(v.GetName()) {
 		return status.Errorf(codes.InvalidArgument, "volume name %q is not valid", v.GetName())
+	}
+	if s := v.GetSerial(); len(s) > maxSerial || strings.ContainsFunc(s, func(r rune) bool { return r <= ' ' || r > '~' }) {
+		return status.Errorf(codes.InvalidArgument, "volume %s: the serial number %q is not 1 to %d printable ASCII characters without a space", v.GetName(), s, maxSerial)
 	}
 	if v.GetEncryption() != nil {
 		return eristatus.Unsupported("volume %s: encryption at rest is not supported", v.GetName())
@@ -194,11 +204,12 @@ func direct(path string) bool {
 func diskConfig(v *machinev1alpha1.Volume) chapi.DiskConfig {
 	d := chapi.DiskConfig{ID: volumeID(v.GetName())}
 	if v.GetDevice().GetVhostUserBlkSocket() != "" {
-		// Read-only is the backend's to enforce (VIRTIO_BLK_F_RO).
+		// Read-only is the backend's to enforce (VIRTIO_BLK_F_RO), and the
+		// serial number its own to tell: the VMM ignores one for such a disk.
 		d.VhostUser, d.VhostSocket = true, volumeFile(v)
 		return d
 	}
-	d.Path, d.ImageType, d.Readonly = volumeFile(v), "Raw", v.GetReadOnly()
+	d.Path, d.ImageType, d.Readonly, d.Serial = volumeFile(v), "Raw", v.GetReadOnly(), v.GetSerial()
 	if p := v.GetDevice().GetBlockPath(); p != "" && direct(p) {
 		d.Direct = true
 	}

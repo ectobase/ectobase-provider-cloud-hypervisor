@@ -43,11 +43,12 @@ kubectl --context cell-a -n ectobase-system logs deployment/<release>-machinerun
 | You see | Why | What to do |
 |---|---|---|
 | A disk is not taken away: "the guest has not ejected it yet" | the guest still uses it, or has no PCI hot-plug | Unmount it in the guest, or power the Machine off |
+| "no free PCI slot" | the VM has 29 volumes and interfaces already | Take one away |
 | A power off takes a minute | the guest does not act on the power button | [What the guest has to bring](../use.md#guest) |
 | A power off or a delete does not end at all | a disk does not answer | [A power off that does not end](storage.md#power-off) |
 | An attach or detach waits: "is migrating" | the VM moves live | wait until the move is over |
 | The Host has `foreignMachines` | the runtime has a VM that the cell does not know | [A machine that the cell does not know](cleanup.md#foreign-machine) |
-| The Host has `unresolvedOperations`, with an attach or a power on that never ends | A call got no answer, and this runtime does not tell the computelet that it may be repeated. It ends when the machine is deleted | [A call that holds only its VM](https://ectobase.dev/operate/repair-host/#a-call-that-holds-only-its-vm) |
+| The Host has `unresolvedOperations`, with the attach of an interface or a power on that never ends | A call got no answer, and this runtime does not tell the computelet that it may be repeated. It ends when the machine is deleted | [A call that holds only its VM](https://ectobase.dev/operate/repair-host/#a-call-that-holds-only-its-vm) |
 
 ## Live moves
 

@@ -37,7 +37,7 @@ func TestHotPlug(t *testing.T) {
 	data, nic := fileDisk(t, "data", 16<<20), tapInterface("eth0")
 	data.AttachmentId, nic.AttachmentId = "va-data", "nic-eth0"
 	for range 2 {
-		if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data}); err != nil {
+		if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data, Order: order()}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := h.client.AttachInterface(ctx, &machinev1alpha1.AttachInterfaceRequest{Ref: r, Interface: nic}); err != nil {
@@ -57,10 +57,10 @@ func TestHotPlug(t *testing.T) {
 
 	other := proto.CloneOf(data)
 	other.Device = fileDisk(t, "data", 32<<20).GetDevice()
-	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: other}); eristatus.Reason(err) != eristatus.ReasonConflict {
+	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: other, Order: order()}); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("another volume of the same name: %v, want CONFLICT", err)
 	}
-	if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "root"}); status.Code(err) != codes.FailedPrecondition {
+	if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "root", Order: order()}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("detaching the boot volume: %v, want FailedPrecondition", err)
 	}
 	// GetMachine reports each device's attachment_id, and a Detach naming
@@ -71,7 +71,7 @@ func TestHotPlug(t *testing.T) {
 	if i := m.GetInterfaces()[0]; i.GetAttachmentId() != "nic-eth0" {
 		t.Fatalf("interface eth0's attachment_id = %q, want nic-eth0", i.GetAttachmentId())
 	}
-	if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data", AttachmentId: "va-other"}); eristatus.Reason(err) != eristatus.ReasonConflict {
+	if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data", AttachmentId: "va-other", Order: order()}); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("detaching volume data of another attachment: %v, want CONFLICT", err)
 	}
 	if _, err := h.client.DetachInterface(ctx, &machinev1alpha1.DetachInterfaceRequest{Ref: r, Name: "eth0", AttachmentId: "nic-other"}); eristatus.Reason(err) != eristatus.ReasonConflict {
@@ -102,7 +102,7 @@ func TestHotPlug(t *testing.T) {
 		}
 	}
 	detached("volume data", func(m *machinev1alpha1.Machine) bool { return slices.Contains(names(m.GetVolumes()), "data") }, func() error {
-		_, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data", AttachmentId: "va-data"})
+		_, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data", AttachmentId: "va-data", Order: order()})
 		return err
 	})
 	assertUnplugged(t, h, r.Id, volumeID("data"))
@@ -114,7 +114,7 @@ func TestHotPlug(t *testing.T) {
 	assertUnplugged(t, h, r.Id, interfaceID("eth0"))
 	guestLacks(t, con, "ls /sys/class/net", "eth0")
 	// Detach is idempotent.
-	if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data"}); err != nil {
+	if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data", Order: order()}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.client.DetachInterface(ctx, &machinev1alpha1.DetachInterfaceRequest{Ref: r, Name: "eth0"}); err != nil {
@@ -133,7 +133,7 @@ func TestHotPlug(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.wait(t, r.Id, "STOPPED", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
-	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: fileDisk(t, "cold", 8<<20)}); err != nil {
+	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: fileDisk(t, "cold", 8<<20), Order: order()}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_ON}); err != nil {
@@ -146,7 +146,7 @@ func TestHotPlug(t *testing.T) {
 
 	// A superseded machine's hot-plug is STALE_EPOCH.
 	h.create(t, ref(unique("m"), r.MachineId, 2), active, spec(""))
-	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: fileDisk(t, "late", 1<<20)}); eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
+	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: fileDisk(t, "late", 1<<20), Order: order()}); eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
 		t.Fatalf("hot-plug of a superseded machine: %v, want STALE_EPOCH", err)
 	}
 }
@@ -186,16 +186,16 @@ func TestDetachWaitsForTheGuest(t *testing.T) {
 	h.create(t, r, active, spec(""))
 	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	data := fileDisk(t, "data", 16<<20)
-	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data}); err != nil {
+	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data, Order: order()}); err != nil {
 		t.Fatal(err)
 	}
 	for range 3 {
-		if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data"}); status.Code(err) != codes.Unavailable {
+		if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data", Order: order()}); status.Code(err) != codes.Unavailable {
 			t.Fatalf("DetachVolume of a volume the guest keeps: %v, want Unavailable", err)
 		}
 		time.Sleep(time.Second)
 	}
-	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data}); status.Code(err) != codes.Unavailable {
+	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data, Order: order()}); status.Code(err) != codes.Unavailable {
 		t.Fatalf("AttachVolume of a volume being detached: %v, want Unavailable", err)
 	}
 	resp, err := h.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: r.Id})
@@ -209,13 +209,13 @@ func TestDetachWaitsForTheGuest(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.wait(t, r.Id, "STOPPED", isState(machinev1alpha1.MachineState_MACHINE_STATE_STOPPED))
-	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data}); err != nil {
+	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data, Order: order()}); err != nil {
 		t.Fatalf("AttachVolume once the VM stopped: %v", err)
 	}
 	if info, err := h.srv.client(r.Id).Info(ctx); err != nil || info.Disk(volumeID("data")) == nil {
 		t.Fatalf("the VMM after the re-Attach: %+v, %v", info, err)
 	}
-	if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data"}); err != nil {
+	if _, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data", Order: order()}); err != nil {
 		t.Fatalf("DetachVolume of a stopped VM's volume: %v", err)
 	}
 	assertUnplugged(t, h, r.Id, volumeID("data"))
@@ -241,13 +241,13 @@ func TestAttachAfterACrashBeforeTheRecord(t *testing.T) {
 	if err := h.srv.prepareVolume(r.Id, data); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.AddDisk(ctx, diskConfig(data)); err != nil {
-		t.Fatal(err)
-	}
 	// The provider chose no MAC: the VMM did, and it says nothing.
 	nic.Mac = ""
 	rec, err := h.srv.store.Load(r.Id)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.plugDisk(ctx, c, rec, data); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.srv.plugNet(ctx, c, rec, nic); err != nil {
@@ -260,7 +260,7 @@ func TestAttachAfterACrashBeforeTheRecord(t *testing.T) {
 	if _, err := h.client.AttachInterface(ctx, &machinev1alpha1.AttachInterfaceRequest{Ref: r, Interface: next}); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("AttachInterface while the VMM has the device of another attachment: %v, want CONFLICT", err)
 	}
-	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data}); err != nil {
+	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data, Order: order()}); err != nil {
 		t.Fatalf("AttachVolume of a plugged, unrecorded volume: %v", err)
 	}
 	if _, err := h.client.AttachInterface(ctx, &machinev1alpha1.AttachInterfaceRequest{Ref: r, Interface: nic}); err != nil {
@@ -280,11 +280,14 @@ func TestAttachAfterACrashBeforeTheRecord(t *testing.T) {
 	if err := h.srv.prepareVolume(r.Id, ro); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.AddDisk(ctx, diskConfig(ro)); err != nil {
+	if rec, err = h.srv.store.Load(r.Id); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.plugDisk(ctx, c, rec, ro); err != nil {
 		t.Fatal(err)
 	}
 	ro.ReadOnly = true
-	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: ro}); eristatus.Reason(err) != eristatus.ReasonConflict {
+	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: ro, Order: order()}); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("AttachVolume of another plugged volume of that name: %v, want CONFLICT", err)
 	}
 }
@@ -298,11 +301,11 @@ func TestHotPlugOfATargetIsModeConflict(t *testing.T) {
 	h.create(t, r, corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET, spec(""))
 	calls := map[string]func() error{
 		"AttachVolume": func() error {
-			_, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: fileDisk(t, "data", 1<<20)})
+			_, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: fileDisk(t, "data", 1<<20), Order: order()})
 			return err
 		},
 		"DetachVolume": func() error {
-			_, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data"})
+			_, err := h.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: r, Name: "data", Order: order()})
 			return err
 		},
 		"AttachInterface": func() error {
@@ -359,19 +362,19 @@ func TestHotplugWaitsForTheMigration(t *testing.T) {
 	nic := tapInterface("eth1")
 	// The migration runs for most of a minute; each call is made while it does.
 	for range 2 {
-		_, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: data2})
+		_, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: data2, Order: order()})
 		deferred("AttachVolume", err)
-		_, err = p.src.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: p.sref, Name: "data"})
+		_, err = p.src.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: p.sref, Name: "data", Order: order()})
 		deferred("DetachVolume", err)
 		_, err = p.src.client.AttachInterface(ctx, &machinev1alpha1.AttachInterfaceRequest{Ref: p.sref, Interface: nic})
 		deferred("AttachInterface", err)
 		_, err = p.src.client.DetachInterface(ctx, &machinev1alpha1.DetachInterfaceRequest{Ref: p.sref, Name: "eth0"})
 		deferred("DetachInterface", err)
 		// What is done already: as before.
-		if _, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: s.GetVolumes()[1]}); err != nil {
+		if _, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: s.GetVolumes()[1], Order: order()}); err != nil {
 			t.Fatalf("a repeated AttachVolume of an attached volume during the migration: %v", err)
 		}
-		if _, err := p.src.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: p.sref, Name: "none"}); err != nil {
+		if _, err := p.src.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: p.sref, Name: "none", Order: order()}); err != nil {
 			t.Fatalf("DetachVolume of an unknown volume during the migration: %v", err)
 		}
 		m, err := p.src.client.GetMachine(ctx, &machinev1alpha1.GetMachineRequest{Id: p.sref.Id})
@@ -388,7 +391,7 @@ func TestHotplugWaitsForTheMigration(t *testing.T) {
 	}
 
 	// Ended: hot-plug works again.
-	if _, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: data2}); err != nil {
+	if _, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: data2, Order: order()}); err != nil {
 		t.Fatalf("AttachVolume after the migration: %v", err)
 	}
 }
@@ -401,10 +404,10 @@ func TestMigrateWaitsForADetach(t *testing.T) {
 	ctx := t.Context()
 	endpoint := p.prepare(t)
 	data := blockVolume("data", blockFile(t, 16<<20))
-	if _, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: data}); err != nil {
+	if _, err := p.src.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: p.sref, Volume: data, Order: order()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.src.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: p.sref, Name: "data"}); status.Code(err) != codes.Unavailable {
+	if _, err := p.src.client.DetachVolume(ctx, &machinev1alpha1.DetachVolumeRequest{Ref: p.sref, Name: "data", Order: order()}); status.Code(err) != codes.Unavailable {
 		t.Fatalf("DetachVolume of a device the guest keeps: %v, want UNAVAILABLE", err)
 	}
 	_, err := p.src.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: p.sref, TargetEndpoint: endpoint, AttemptId: unique("attempt")})

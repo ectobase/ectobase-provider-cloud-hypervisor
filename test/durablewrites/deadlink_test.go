@@ -347,7 +347,7 @@ func noGuestBefore(t *testing.T, image string) {
 	vmm := vmmPID(t, m.src.Id)
 	con := attach(t, m.e.a, m.src)
 	waitText(t, con, "ECTOBASE-PWRBTN")
-	if _, err := m.e.a.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: m.src, Volume: volume("data", m.e.HostA[m.images[1]])}); err != nil {
+	if _, err := m.e.a.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: m.src, Volume: volume("data", m.e.HostA[m.images[1]]), Order: order()}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := con.ask("[ -b /dev/vdc ] && echo DISK-''HERE", reHere, time.Minute); err != nil {

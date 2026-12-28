@@ -24,6 +24,10 @@ what it has to bring.
 - The VM boots from the first volume of the Machine. That one cannot be taken away while the Machine exists.
 - The other volumes follow, and last a small read-only config disk. Mount disks by label or UUID, not by names such as
   `/dev/vdb`.
+- **Each disk has a serial number**, the first 20 characters of its Volume's UID. The guest finds it in
+  `/sys/block/vdb/serial`, and with udev the disk as `/dev/disk/by-id/virtio-3829fff8-6ede-4146-a`. It stays the same
+  through restarts and moves.
+- **A VM can have 29 volumes and interfaces together.** One more waits until another leaves.
 - **A disk that you add** arrives with the next power off and on of the Machine. A reboot inside the guest is not
   enough ([why](https://ectobase.dev/operate/volumes/#a-volume-grant-that-was-deleted-by-hand)).
 - **A disk that you take away** leaves the VM once the guest has let go of it, which takes Linux about a second. Unmount

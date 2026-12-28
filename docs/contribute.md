@@ -89,6 +89,10 @@ Live moves are allowed with one tested version only, `PinnedVMM` in the code, be
 version comes from nixpkgs, so an update of `flake.lock` can change it. If it does, hosts offer no live moves until the
 relays and the `test-vm` targets were checked with the new one.
 
+Two more things that the daemon relies on have a test against the real Cloud Hypervisor, which `make test` runs: it serves
+one API request after the other (`pkg/chapi/oneatatime_test.go`), and it has 32 PCI slots (`TestNoFreeSlot`). The first is
+what makes it safe to repeat an `AttachVolume`.
+
 Live migration can be on by default once a release of Cloud Hypervisor has the fix for
 [#9463](https://github.com/cloud-hypervisor/cloud-hypervisor/issues/9463). Then: pin that release, repeat
 [the measurements](operate/live-migration.md#deadlock), change the default of `--disable-live-migration`, and remove
@@ -119,5 +123,8 @@ The workflow `images` publishes the images of the newest commit of `main`, with 
 - There is no launcher for hosts without systemd, such as Talos.
 - ERI has no field for how a VM ended. The daemon only logs the exit status.
 - `node.json` keeps every run that a host had, and is written anew at each change.
-- The daemon does not tell the computelet that a call may be repeated (`eri.ectobase.dev/safe-retry`), and does not look
-  at the `generation` of a power order.
+- `AttachVolume` is the only call that the daemon lists as safe to repeat (`eri.ectobase.dev/safe-retry`). It does not
+  look at the `generation` of a power order, and does not keep which interfaces were taken away.
+- A guest does not see the serial number of a vhost-user disk that ectobase gives it, but the one of the disk's backend.
+- A machine has 32 PCI slots. The root, the random device and the config disk take three, so volumes and interfaces
+  together can be 29. More would need a second PCI bus.

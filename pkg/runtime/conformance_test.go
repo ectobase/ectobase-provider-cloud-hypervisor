@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -100,6 +101,36 @@ func TestConformance(t *testing.T) {
 		NewVolume: func(t *testing.T, name string) *machinev1alpha1.Volume {
 			return fileDisk(t, name, 1<<20)
 		},
+		// The VMM's own word (vm.info).
+		Disks: func(t *testing.T, id string) map[string]string {
+			info, err := src.srv.client(id).Info(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			disks := map[string]string{}
+			for dev := range info.DeviceTree {
+				if name, ok := strings.CutPrefix(dev, volumeID("")); ok {
+					disks[name] = ""
+				}
+			}
+			for _, d := range info.Config.Disks {
+				if name, ok := strings.CutPrefix(d.ID, volumeID("")); ok {
+					disks[name] = d.Serial
+				}
+			}
+			return disks
+		},
+		PlugUnrecorded: func(t *testing.T, id string, v *machinev1alpha1.Volume) {
+			defer src.srv.lock(id)()
+			rec, err := src.srv.store.Load(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(src.srv.prepareVolume(id, v), src.srv.plugDisk(t.Context(), src.srv.client(id), rec, v)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		VolumeSlots:      maxDevices,
 		Eventually:       60 * time.Second,
 		MigrationTimeout: 2 * time.Minute,
 	})

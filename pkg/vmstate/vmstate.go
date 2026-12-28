@@ -101,9 +101,13 @@ type Record struct {
 	// Detaching are the VMM ids of the devices being hot-removed: the spec
 	// keeps each until the guest ejected it.
 	Detaching []string `json:"detaching,omitempty"`
-	// Attaching are the interfaces being hot-plugged: the attachment_id by
-	// the VMM id. Each is written before the device is plugged and goes once
-	// the spec has the interface: after a crash between the two, it says
+	// VolumeOrder is the highest order of a DetachVolume, written before
+	// anything else is done for it: an AttachVolume with a lower one was sent
+	// before, and is refused.
+	VolumeOrder uint64 `json:"volumeOrder,omitempty"`
+	// Attaching are the devices being hot-plugged: the attachment_id by the
+	// VMM id. Each is written before the device is plugged and goes once the
+	// spec has the interface or volume: after a crash between the two, it says
 	// whose device the VMM has.
 	Attaching map[string]string `json:"attaching,omitempty"`
 	// VMM is the VMM that opened Disks, as its ping names it.

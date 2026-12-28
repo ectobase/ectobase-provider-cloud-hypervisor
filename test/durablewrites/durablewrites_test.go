@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -53,6 +54,11 @@ type machine struct {
 	// held are the devices, held open (boot).
 	held []*os.File
 }
+
+var lastOrder atomic.Uint64
+
+// order is the number of the next AttachVolume or DetachVolume (AttachVolumeRequest.order).
+func order() uint64 { return lastOrder.Add(1) }
 
 func volume(name, dev string) *machinev1alpha1.Volume {
 	return &machinev1alpha1.Volume{Name: name, Bus: "virtio", AttachmentId: "att-" + name,
@@ -119,7 +125,7 @@ func boot(t *testing.T, e *environment, name_, path string, disks int, args stri
 	waitText(t, m.con, "ECTOBASE-PWRBTN")
 	devs := "/dev/vda"
 	if disks > 1 {
-		if _, err := e.a.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: m.src, Volume: volume("data", e.HostA[m.images[1]])}); err != nil {
+		if _, err := e.a.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: m.src, Volume: volume("data", e.HostA[m.images[1]]), Order: order()}); err != nil {
 			t.Fatal(err)
 		}
 		// The boot disk is vda and the config disk vdb.
@@ -645,7 +651,7 @@ func TestADrainThatCannotFinish(t *testing.T) {
 	restart(t)
 	m.stands(t, 20*time.Second)
 	// No device changes and no other attempt beside it.
-	if _, err := m.e.a.DetachVolume(t.Context(), &machinev1alpha1.DetachVolumeRequest{Ref: m.src, Name: "data"}); status.Code(err) != codes.FailedPrecondition {
+	if _, err := m.e.a.DetachVolume(t.Context(), &machinev1alpha1.DetachVolumeRequest{Ref: m.src, Name: "data", Order: order()}); status.Code(err) != codes.FailedPrecondition {
 		t.Errorf("DetachVolume while the guest stands still: %v, want FAILED_PRECONDITION", err)
 	}
 	if _, err := m.e.a.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: m.src, TargetEndpoint: m.endpoint, AttemptId: unique("attempt")}); err == nil {

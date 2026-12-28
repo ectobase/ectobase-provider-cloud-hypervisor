@@ -233,10 +233,17 @@ func (s *Server) noteDisks(ctx context.Context, c *chapi.Client, rec *vmstate.Re
 		return err
 	}
 	rec.VMM = "cloud-hypervisor v" + ping.Version
+	before := rec.Disks
 	rec.Disks = map[string]vmstate.Disk{}
 	for _, v := range spec.GetVolumes() {
 		id := volumeID(v.GetName())
 		rec.Disks[id] = openedAs(v, info.Disk(id))
+	}
+	// One whose plug was never recorded is opened with the others.
+	for id, d := range before {
+		if _, ok := rec.Attaching[id]; ok && info.Disk(id) != nil {
+			rec.Disks[id] = d
+		}
 	}
 	return nil
 }

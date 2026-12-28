@@ -231,7 +231,7 @@ func TestNoGuestOnStaleRequests(t *testing.T) {
 		t.Errorf("the VMM was asked %q, want the boot", got)
 	}
 	sys.set(t, "ectobasetest0", "1", "3")
-	if _, err := p.s.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: p.ref, Volume: blockVolume("data", "/dev/ectobasetest0")}); status.Code(err) != codes.Unavailable ||
+	if _, err := p.s.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: p.ref, Volume: blockVolume("data", "/dev/ectobasetest0"), Order: order()}); status.Code(err) != codes.Unavailable ||
 		!strings.Contains(err.Error(), "disk data (/dev/ectobasetest0) has 3 requests") {
 		t.Errorf("AttachVolume: %v, want UNAVAILABLE and the disk's name", err)
 	}
@@ -380,7 +380,7 @@ func TestASettingThatCannotBeRead(t *testing.T) {
 	refused("the first POWER_ON", <-first)
 	begun = time.Now()
 	refused("POWER_ON", p.tryOn())
-	_, err := p.s.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: p.ref, Volume: blockVolume("data", "/dev/ectobasetest0")})
+	_, err := p.s.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: p.ref, Volume: blockVolume("data", "/dev/ectobasetest0"), Order: order()})
 	refused("AttachVolume", err)
 	if took := time.Since(begun); took > settingTimeout/2 {
 		t.Errorf("later calls waited %s for a disk's setting", took)

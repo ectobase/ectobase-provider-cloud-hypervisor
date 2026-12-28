@@ -53,7 +53,6 @@ host. Every installation can do that.
 | Cloud Hypervisor | exactly v55.0.0, which the image has. With any other the host offers offline moves only |
 | Two hosts | [the same CPU, firmware and versions](../how-it-works/live-migration.md#migration-group). One different CPU flag is enough to keep them apart |
 | Disks | block devices such as krbd. With a vhost-user-blk disk a VM moves offline: a request that is open at the switch would be lost. `Auto` finds that out only after 5 minutes |
-| A guest that just booted | waits until it has run for 10 seconds (`live-migration-min-uptime`). The move is repeated by itself. After a restart of the daemon a guest may have to wait again |
 | While it moves | no disk and no interface is added or removed |
 | At the end | the guest stands still while the last of its memory, its disks and its network change over |
 
@@ -85,8 +84,8 @@ The Machine then starts again from its disks after 30 seconds. First make sure t
 Here it does not.
 
 **How likely is it?** The firmware moves these addresses at each boot, a quarter of a second after the start, and up to
-3 seconds on a busy host. This is why a guest has to run for 10 seconds first. Leave that setting. It makes the
-deadlock rarer and does not remove it: a guest can move an address at any time, also on purpose, and then hangs itself.
+3 seconds on a busy host. So a VM without the patch is safest if it does not move in its first 10 seconds. A guest can
+also move an address later, even on purpose, and then hangs itself.
 
 ??? note "What was measured"
 
@@ -125,5 +124,5 @@ deadlock rarer and does not remove it: a guest can move an address at any time, 
     In a stack dump of the blocked process one thread `vcpu*` is in `AddressManager::move_bar`, and `migration-worker`
     waits for a lock below `notify_started_migration`, `do_memory_migration` or `dirty_log`.
 
-The patched Cloud Hypervisor has passed these measurements. That was the condition for live moves by default, and for the
-end of `live-migration-min-uptime`. Neither has changed yet.
+The patched Cloud Hypervisor has passed these measurements, so a guest may move right after its boot. Live moves stay off
+by default until VMs with more CPUs and memory, and busier hosts, were measured too.

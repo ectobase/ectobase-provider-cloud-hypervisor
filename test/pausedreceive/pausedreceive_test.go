@@ -6,8 +6,7 @@
 // Package pausedreceive checks the paused receive across two hosts (design
 // §4.22.2; specs #51–#53): a guest of four vCPUs, each running a counter,
 // live-migrates over TLS through both hosts' relays, from hostA to hostB,
-// with the --live-migration-min-uptime mitigation on and no shared
-// writable disk (each host boots the guest from its own read-only copy of
+// with no shared writable disk (each host boots the guest from its own read-only copy of
 // the test image). Its VM test (nix/vmtest/paused-receive.py) runs it on
 // hostA, which reaches hostB's MachineRuntime, its vCPU probe and its
 // daemon's restart through forwarded sockets (ECTOBASE_LM_*).
@@ -371,18 +370,10 @@ func TestPausedReceiveAcrossHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The migration, over TLS between the relays; Migrate waits out the
-	// min-uptime mitigation (FAILED_PRECONDITION, transient).
+	// The migration, over TLS between the relays.
 	start := time.Now()
-	for {
-		_, err := a.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: src, TargetEndpoint: prep.GetEndpoint(), AttemptId: attempt})
-		if err == nil {
-			break
-		}
-		if status.Code(err) != codes.FailedPrecondition || eristatus.Reason(err) != "" || time.Since(start) > 2*time.Minute {
-			t.Fatal(err)
-		}
-		time.Sleep(time.Second)
+	if _, err := a.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: src, TargetEndpoint: prep.GetEndpoint(), AttemptId: attempt}); err != nil {
+		t.Fatal(err)
 	}
 	m := a.wait(t, src.Id, "a terminal phase", func(m *machinev1alpha1.Machine) bool {
 		switch m.GetMigration().GetPhase() {
@@ -394,7 +385,7 @@ func TestPausedReceiveAcrossHosts(t *testing.T) {
 	if m.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
 		t.Fatalf("the migration: %v", m.GetMigration())
 	}
-	t.Logf("migration SUCCEEDED %v after the first Migrate", time.Since(start).Round(time.Millisecond))
+	t.Logf("migration SUCCEEDED %v after Migrate", time.Since(start).Round(time.Millisecond))
 	lastOnA := beats(conA.output())
 
 	// The source's SUCCEEDED came after hostB persisted RECEIVED_PAUSED.

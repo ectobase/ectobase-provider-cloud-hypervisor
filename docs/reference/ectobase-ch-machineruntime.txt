@@ -36,13 +36,6 @@ Flags:
         How long POWER_OFF waits for the guest after the ACPI power button before it
         stops the VM. Keep it below core's offline-migration stop timeout (2m).
         (default 1m0s)
-  -live-migration-min-uptime duration
-        Migrate refuses a new attempt (FAILED_PRECONDITION, which the computelet
-        retries) while the guest has run less than this since its latest boot or
-        reboot: a temporary mitigation of a cloud-hypervisor deadlock during the
-        guest's early boot, which it makes rarer and does not remove
-        (https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock). 0
-        turns it off. (default 10s)
   -log-level value
         Log level: debug, info, warn or error. (default INFO)
   -memory-overhead int

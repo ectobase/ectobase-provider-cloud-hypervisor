@@ -75,7 +75,7 @@ func (s *Server) prepareDir(ctx context.Context, rec *vmstate.Record, spec *mach
 // replaced, and an earlier VMM's events are removed: those that are there are
 // this one's.
 func (s *Server) startUnit(ctx context.Context, id string, spec *machinev1alpha1.MachineSpec) error {
-	// A new VMM, a new monitor clock (uptime.go).
+	// A new VMM, a new monitor clock (clock.go).
 	s.forgetClock(id)
 	start := func() error {
 		if err := removeFiles(s.store.Dir(id), eventsFile); err != nil {
@@ -114,7 +114,7 @@ func (s *Server) startUnit(ctx context.Context, id string, spec *machinev1alpha1
 
 // waitPing waits up to 10 s for machine id's VMM to answer. A VMM that
 // answered had started its event monitor: the time bounds its clock
-// (uptime.go).
+// (clock.go).
 func (s *Server) waitPing(ctx context.Context, id string) error {
 	c := s.client(id)
 	deadline := time.Now().Add(10 * time.Second)

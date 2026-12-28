@@ -170,8 +170,7 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 // reports Failed (computelet.Classify). A plain FAILED_PRECONDITION, or
 // UNAVAILABLE, it would retry as transient: those are for a machine still
 // being created, a paused guest (a failed send resumes it), a device whose
-// hot-unplug is pending, a guest that has not yet run MinUptime since its
-// latest start (checkUptime), and a VMM or manager that does not answer.
+// hot-unplug is pending, and a VMM or manager that does not answer.
 func (s *Server) checkRunning(ctx context.Context, rec *vmstate.Record) error {
 	id := rec.Ref.ID
 	if !rec.Created {
@@ -206,7 +205,7 @@ func (s *Server) checkRunning(ctx context.Context, rec *vmstate.Record) error {
 			return failedPrecondition("machine %s: device %s is being hot-unplugged and the guest has not ejected it yet; migrate it once the detach is done", id, d)
 		}
 	}
-	return s.checkUptime(id)
+	return nil
 }
 
 // refuseWhileMigrating refuses what would change rec's devices while its

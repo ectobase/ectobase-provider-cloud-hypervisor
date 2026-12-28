@@ -191,15 +191,8 @@ func (m *machine) migrate(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.endpoint = prep.GetEndpoint()
-	// Refused transiently until the guest has run --live-migration-min-uptime.
-	for deadline := time.Now().Add(time.Minute); ; time.Sleep(200 * time.Millisecond) {
-		_, err := m.e.a.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m.src, TargetEndpoint: m.endpoint, AttemptId: m.attempt})
-		if err == nil {
-			return
-		}
-		if status.Code(err) != codes.FailedPrecondition || time.Now().After(deadline) {
-			t.Fatal(err)
-		}
+	if _, err := m.e.a.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m.src, TargetEndpoint: m.endpoint, AttemptId: m.attempt}); err != nil {
+		t.Fatal(err)
 	}
 }
 

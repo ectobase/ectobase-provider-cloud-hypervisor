@@ -94,8 +94,6 @@ used is written down, so a new daemon does not accept it a second time.
 
 - **A reboot of the host.** It ends the VMs, and the daemon must not start them again.
 - **A console session.** It runs through the daemon, and has to be opened again.
-- **The measured uptime of a guest**, which lives in memory. After a restart the daemon counts it from the last event it
-  can prove, so a live move can wait [10 seconds](../operate/live-migration.md#limits) once more.
 
 ## Test it
 

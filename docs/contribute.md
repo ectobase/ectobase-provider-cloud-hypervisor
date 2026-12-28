@@ -107,11 +107,10 @@ version that the patch does not fit fails to build. Remove the patch when the pi
 ECTOBASE_CH_BAR_MOVES=200 go test ./pkg/chapi -run TestMoveWhileABarMoves -v -parallel 6 -timeout 2h
 ```
 
-This takes 15 minutes and 2 GB of memory. `ECTOBASE_CH_BINARY` names another Cloud Hypervisor to compare with.
+This takes about 15 minutes and 2 GB of memory. `ECTOBASE_CH_BINARY` names another Cloud Hypervisor to compare with.
 
-The patched one has passed [the measurements](operate/live-migration.md#deadlock). That was the condition for two changes
-that are still to be made: turn live migration on by default (`--disable-live-migration`), and remove
-`--live-migration-min-uptime`.
+The patched one has passed [the measurements](operate/live-migration.md#deadlock) with a small VM. Before live migration
+is on by default (`--disable-live-migration`), repeat them with more CPUs and memory, and on a busier host.
 
 ## Follow core { #follow-core }
 

@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The paused receive across two hosts (test/pausedreceive). Both hosts run this MachineRuntime as a root daemon under
-# the system's systemd, with live migration on over TLS between the relays
-# and the --live-migration-min-uptime mitigation at its default (10s). No
+# the system's systemd, with live migration on over TLS between the relays. No
 # Ceph: each host boots the guest from its own read-only copy of the test
 # image, so nothing writable is shared. hostB serves, through socat, a
 # probe of a VMM's vCPU threads' CPU time (7104) and a restart of its
@@ -58,8 +57,7 @@ for h in hosts:
     daemon = (f"{run} --unit=machineruntime /usr/local/bin/ectobase-ch-machineruntime "
               f"--firmware={fw} --cloud-hypervisor=/run/current-system/sw/bin/cloud-hypervisor "
               "--relay=/usr/local/bin/ectobase-ch-relay "
-              # Live migration on; the min-uptime mitigation stays at its
-              # default.
+              # Live migration on.
               "--disable-live-migration=false "
               f"--migration-listen=0.0.0.0:7461 --migration-advertise={ip[h.name]}:7461 "
               f"--migration-ca=/etc/ectobase/migration/ca.pem --migration-cert=/etc/ectobase/migration/{h.name}.pem "

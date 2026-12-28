@@ -46,7 +46,6 @@ type config struct {
 	// relayFlag is --relay as given.
 	relayFlag string
 	tokenTTL  time.Duration
-	minUptime time.Duration
 
 	level slog.Level
 }
@@ -95,7 +94,6 @@ func newFlagSet() (*flag.FlagSet, *config) {
 	fs.StringVar(&c.files.Key, "migration-key", "", "PEM key of --migration-cert. Required unless --disable-live-migration.")
 	fs.StringVar(&c.relayFlag, "relay", defaultRelay(), "The ectobase-ch-relay binary, an absolute path, run in a unit of its own per migration. Default: next to this binary.")
 	fs.DurationVar(&c.tokenTTL, "migration-token-ttl", runtime.DefaultTokenTTL, "How long a prepared target admits its source.")
-	fs.DurationVar(&c.minUptime, "live-migration-min-uptime", runtime.DefaultMinUptime, "Migrate refuses a new attempt (FAILED_PRECONDITION, which the computelet retries) while the guest has run less than this since its latest boot or reboot: a temporary mitigation of a cloud-hypervisor deadlock during the guest's early boot, which it makes rarer and does not remove (https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock). 0 turns it off.")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
 	return fs, c
 }
@@ -124,9 +122,6 @@ func parseFlags(args []string) (*config, error) {
 	}
 	if c.runtime.CloudHypervisor, err = filepath.Abs(bin); err != nil {
 		return nil, err
-	}
-	if c.minUptime < 0 {
-		return nil, fmt.Errorf("--live-migration-min-uptime %v is negative", c.minUptime)
 	}
 	if c.disableLive {
 		// A host configured for live migration whose flag was left at its

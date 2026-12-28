@@ -89,7 +89,6 @@ func TestParseFlags(t *testing.T) {
 		// Live migration is off by default: migration flags without
 		// --disable-live-migration=false are a mistake, not a silent no.
 		{[]string{"--firmware=/fw", "--cloud-hypervisor=" + env.CloudHypervisor, "--migration-listen=:7461"}, "live migration is disabled"},
-		{append(live, "--live-migration-min-uptime=-1s"), "negative"},
 		{[]string{"--firmware=/fw", "--cloud-hypervisor=/nonexistent/ch", "--disable-live-migration"}, "--cloud-hypervisor"},
 		{[]string{"--firmware=/fw", "--endpoint=tcp://x", "--disable-live-migration"}, "must be a unix socket"},
 		{[]string{"--firmware=/fw", "--state-dir=rel", "--disable-live-migration"}, "must be absolute"},

@@ -44,10 +44,6 @@ const (
 	DefaultMemoryOverhead      = 64 << 20
 	DefaultCallTimeout         = 10 * time.Second
 	DefaultTokenTTL            = 10 * time.Minute
-	// DefaultMinUptime is MigrationConfig.MinUptime's default for the
-	// daemon (--live-migration-min-uptime), from the measurements in
-	// https://cloud-hypervisor.ectobase.dev/operate/live-migration/#deadlock.
-	DefaultMinUptime = 10 * time.Second
 )
 
 // Config configures a Server.
@@ -101,11 +97,6 @@ type MigrationConfig struct {
 	Relay []string
 	// TokenTTL is how long a prepared target admits its source.
 	TokenTTL time.Duration
-	// MinUptime: Migrate refuses a new attempt, transiently, while the
-	// guest has run less than this since its latest start (uptime.go): a
-	// temporary mitigation of a cloud-hypervisor deadlock during the
-	// guest's early boot. 0 turns it off.
-	MinUptime time.Duration
 }
 
 func (c Config) withDefaults() Config {
@@ -165,7 +156,7 @@ type Server struct {
 	attemptsMu sync.Mutex
 	attempts   map[string]string
 	// clocks are, by machine, an upper bound of the origin of its VMM's
-	// event-monitor clock (uptime.go). Lock order: a machine's lock, then
+	// event-monitor clock (clock.go). Lock order: a machine's lock, then
 	// clockMu.
 	clockMu sync.Mutex
 	clocks  map[string]time.Time
@@ -551,8 +542,8 @@ func (s *Server) adopt(ctx context.Context) error {
 				if st.State == launcher.Running {
 					s.startBackground("firmware/"+id, func(ctx context.Context) { s.checkFirmware(ctx, id) })
 					// The clock bound of its VMM was lost with the server that
-					// started it: bounded again from its events (uptime.go).
-					if _, err := s.uptime(id); err != nil {
+					// started it: bounded again from its events (clock.go).
+					if _, err := s.clock(id); err != nil {
 						s.log.Warn("reading the event monitor", "id", id, "error", err)
 					}
 				}

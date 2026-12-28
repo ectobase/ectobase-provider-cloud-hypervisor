@@ -139,12 +139,11 @@ func (s *Server) vcpusOf(id string, m *vmstate.Migration, started bool) (vcpus, 
 	if v != vcpusStand {
 		return v, time.Time{}
 	}
-	if _, err := s.uptime(id); err != nil {
+	origin, err := s.clock(id)
+	if err != nil {
 		return vcpusUnknown, time.Time{}
 	}
-	s.clockMu.Lock()
-	defer s.clockMu.Unlock()
-	return v, s.clocks[id].Add(at.Since()).UTC().Round(time.Second)
+	return v, origin.Add(at.Since()).UTC().Round(time.Second)
 }
 
 // neverForwarded reports whether it is certain that machine id's last send

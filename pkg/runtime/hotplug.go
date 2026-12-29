@@ -303,6 +303,24 @@ func checkOrder(req interface{ GetOrder() uint64 }) error {
 	return nil
 }
 
+// holds reports whether the machine has device devID, and of which attachment it is, if that is
+// known. inSpec is its attachment_id in the record's spec, nil if the spec lacks it. Then the VMM
+// is asked: a crash may have come between the plug and its record.
+func (s *Server) holds(ctx context.Context, rec *vmstate.Record, devID string, inSpec *string, live bool) (whose string, known, has bool, err error) {
+	if inSpec != nil {
+		return *inSpec, true, true, nil
+	}
+	whose, known = rec.Attaching[devID]
+	if !live {
+		return whose, known, false, nil
+	}
+	info, err := s.client(rec.Ref.ID).Info(ctx)
+	if err != nil {
+		return "", false, false, unavailable("machine %s: %v", rec.Ref.ID, err)
+	}
+	return whose, known, info.Has(devID), nil
+}
+
 // DetachVolume unplugs a volume (vm.remove-device). A running guest ejects
 // it asynchronously: until it has, the volume stays in the record and in
 // GetMachine, and DetachVolume is UNAVAILABLE, so the caller retries and
@@ -339,17 +357,13 @@ func (s *Server) DetachVolume(ctx context.Context, req *machinev1alpha1.DetachVo
 		}
 	}
 	id := volumeID(req.GetName())
-	// The machine has it if the record or the VMM says so; whose it is, the record does.
-	whose, known := rec.Attaching[id]
-	has := false
+	var inSpec *string
 	if i := slices.IndexFunc(spec.GetVolumes(), func(v *machinev1alpha1.Volume) bool { return v.GetName() == req.GetName() }); i >= 0 {
-		whose, known, has = spec.GetVolumes()[i].GetAttachmentId(), true, true
-	} else if live {
-		info, err := s.client(rec.Ref.ID).Info(ctx)
-		if err != nil {
-			return nil, unavailable("machine %s: %v", rec.Ref.ID, err)
-		}
-		has = info.Has(id)
+		inSpec = &spec.GetVolumes()[i].AttachmentId
+	}
+	whose, known, has, err := s.holds(ctx, rec, id, inSpec, live)
+	if err != nil {
+		return nil, err
 	}
 	if !has {
 		// What is left on record of a plug that did not happen goes.
@@ -378,16 +392,36 @@ func (s *Server) DetachVolume(ctx context.Context, req *machinev1alpha1.DetachVo
 }
 
 // plugNet hot-plugs iface's device, once the record says whose it is
-// (vmstate.Record.Attaching).
+// (vmstate.Record.Attaching). After an error the VMM is asked whether it has the
+// device, for the reasons that plugDisk names.
 func (s *Server) plugNet(ctx context.Context, c *chapi.Client, rec *vmstate.Record, iface *machinev1alpha1.Interface) error {
+	id := interfaceID(iface.GetName())
 	if rec.Attaching == nil {
 		rec.Attaching = map[string]string{}
 	}
-	rec.Attaching[interfaceID(iface.GetName())] = iface.GetAttachmentId()
+	rec.Attaching[id] = iface.GetAttachmentId()
 	if err := s.store.Save(rec); err != nil {
 		return err
 	}
-	return s.addNet(ctx, c, iface)
+	err := s.addNet(ctx, c, iface)
+	if err == nil {
+		return nil
+	}
+	info, ierr := c.Info(ctx)
+	switch {
+	case ierr != nil:
+		return fmt.Errorf("%w; and whether the VMM has the interface is not known: %w", err, ierr)
+	case info.Net(id) != nil:
+		s.log.Warn("the VMM has an interface whose plug it answered with an error", "id", rec.Ref.ID, "device", id, "error", err)
+		return nil
+	case info.Has(id):
+		return err
+	}
+	delete(rec.Attaching, id)
+	if serr := s.store.Save(rec); serr != nil {
+		s.log.Warn("saving a machine", "id", rec.Ref.ID, "error", serr)
+	}
+	return err
 }
 
 // AttachInterface plugs an interface (vm.add-net, with the tap's
@@ -395,6 +429,8 @@ func (s *Server) plugNet(ctx context.Context, c *chapi.Client, rec *vmstate.Reco
 // CONFLICT, and one still being detached UNAVAILABLE. An interface the VMM
 // has but the record lacks (a crash between the two) is recorded when it
 // is the same, of the same attachment_id.
+// One whose attachment_id a DetachInterface named is FAILED_PRECONDITION: the
+// call was sent before that one. So a repeat is safe (eri.ectobase.dev/safe-retry).
 // While a live migration runs, an attach that is not done already is
 // FAILED_PRECONDITION (refuseWhileMigrating).
 func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.AttachInterfaceRequest) (*machinev1alpha1.AttachInterfaceResponse, error) {
@@ -410,6 +446,9 @@ func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.Attac
 	rec, spec, live, err := s.plug(ctx, req.GetRef())
 	if err != nil {
 		return nil, err
+	}
+	if a := iface.GetAttachmentId(); a != "" && slices.Contains(rec.DetachedInterfaces, a) {
+		return nil, failedPrecondition("attachment %s of interface %s was detached from machine %s, and never comes back; a new one can", a, iface.GetName(), rec.Ref.ID)
 	}
 	id, dir := interfaceID(iface.GetName()), s.store.Dir(rec.Ref.ID)
 	if slices.Contains(rec.Detaching, id) || !slices.ContainsFunc(spec.GetInterfaces(), func(n *machinev1alpha1.Interface) bool { return n.GetName() == iface.GetName() }) {
@@ -477,13 +516,20 @@ func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.Attac
 	return &machinev1alpha1.AttachInterfaceResponse{}, nil
 }
 
-// DetachInterface unplugs an interface; like DetachVolume, it is
-// UNAVAILABLE until the guest ejected it. An unknown interface is no
-// error; a request naming an attachment_id releases only the interface of
-// that attachment, and one of another attachment_id is CONFLICT, and stays.
-// While a live migration runs, the detach of a known interface is
-// FAILED_PRECONDITION (refuseWhileMigrating).
+// DetachInterface unplugs an interface. Like DetachVolume, it is UNAVAILABLE
+// until the guest ejected it, and asks the VMM about an interface that the
+// record lacks. One that neither has is no error. A request naming an
+// attachment_id releases only the interface of that attachment: one of another
+// attachment_id is CONFLICT, and stays.
+// While a live migration runs, the detach of an interface that the machine has
+// is FAILED_PRECONDITION (refuseWhileMigrating).
+//
+// The attachment_id is on record before anything else is done: no
+// AttachInterface of it is taken any more.
 func (s *Server) DetachInterface(ctx context.Context, req *machinev1alpha1.DetachInterfaceRequest) (*machinev1alpha1.DetachInterfaceResponse, error) {
+	if !vmstate.ValidID(req.GetName()) {
+		return nil, status.Errorf(codes.InvalidArgument, "interface name %q is not valid", req.GetName())
+	}
 	if err := checkRef(req.GetRef()); err != nil {
 		return nil, err
 	}
@@ -493,17 +539,35 @@ func (s *Server) DetachInterface(ctx context.Context, req *machinev1alpha1.Detac
 	if err != nil {
 		return nil, err
 	}
-	i := slices.IndexFunc(spec.GetInterfaces(), func(n *machinev1alpha1.Interface) bool { return n.GetName() == req.GetName() })
-	if i < 0 {
+	if a := req.GetAttachmentId(); a != "" && !slices.Contains(rec.DetachedInterfaces, a) {
+		rec.DetachedInterfaces = append(rec.DetachedInterfaces, a)
+		if err := s.store.Save(rec); err != nil {
+			return nil, unavailable("saving machine %s: %v", rec.Ref.ID, err)
+		}
+	}
+	id := interfaceID(req.GetName())
+	var inSpec *string
+	if i := slices.IndexFunc(spec.GetInterfaces(), func(n *machinev1alpha1.Interface) bool { return n.GetName() == req.GetName() }); i >= 0 {
+		inSpec = &spec.GetInterfaces()[i].AttachmentId
+	}
+	whose, known, has, err := s.holds(ctx, rec, id, inSpec, live)
+	if err != nil {
+		return nil, err
+	}
+	if !has {
+		// What is left on record of a plug that did not happen goes.
+		if _, err := s.detach(ctx, rec, spec, id, false); err != nil {
+			return nil, err
+		}
 		return &machinev1alpha1.DetachInterfaceResponse{}, nil
 	}
-	if a := req.GetAttachmentId(); a != "" && spec.GetInterfaces()[i].GetAttachmentId() != a {
+	if a := req.GetAttachmentId(); a != "" && known && whose != a {
 		return nil, eristatus.Conflict("machine %s has interface %s of another attachment than %s", rec.Ref.ID, req.GetName(), a)
 	}
 	if err := refuseWhileMigrating(rec, "detaching interface "+req.GetName()); err != nil {
 		return nil, err
 	}
-	done, err := s.detach(ctx, rec, spec, interfaceID(req.GetName()), live)
+	done, err := s.detach(ctx, rec, spec, id, live)
 	if err != nil {
 		return nil, err
 	}

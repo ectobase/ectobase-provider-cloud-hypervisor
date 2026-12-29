@@ -137,8 +137,8 @@ The workflow `images` publishes the images of the newest commit of `main`, with 
 - There is no launcher for hosts without systemd, such as Talos.
 - ERI has no field for how a VM ended. The daemon only logs the exit status.
 - `node.json` keeps every run that a host had, and is written anew at each change.
-- `AttachVolume` is the only call that the daemon lists as safe to repeat (`eri.ectobase.dev/safe-retry`). It does not
-  look at the `generation` of a power order, and does not keep which interfaces were taken away.
+- Only `AttachVolume` and `AttachInterface` are listed as safe to repeat (`eri.ectobase.dev/safe-retry`). The daemon does
+  not look at the `generation` of a power order.
 - A guest does not see the serial number of a vhost-user disk that ectobase gives it, but the one of the disk's backend.
 - A machine has 32 PCI slots. The root, the random device and the config disk take three, so volumes and interfaces
   together can be 29. More would need a second PCI bus.

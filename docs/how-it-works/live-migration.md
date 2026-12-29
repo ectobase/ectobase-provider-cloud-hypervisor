@@ -150,8 +150,8 @@ hosts with different kernels are in one group if KVM answers the same on both.
 - its CPUs are not all equal, in their features, address size or microcode for example,
 - KVM cannot scale the clock (TSC) of a guest on it. The guest's clock would run wrong if it came from a host with another rate.
 
-The daemon asks when it starts, and logs every part as text (`a part of the migration group`). So the logs of two hosts
-show why they are not in one group.
+The daemon asks only when it starts, so restart it after you change `ignore_msrs` or load a new microcode on a running host.
+It logs every part as text (`a part of the migration group`). So the logs of two hosts show why they are not in one group.
 
 ### What a VM keeps { #kept }
 

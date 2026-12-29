@@ -68,6 +68,9 @@ Old versions stay in `/opt/ectobase` while a VM uses them. The next start of the
     [groups](../how-it-works/live-migration.md#migration-group). Between them VMs move only offline until all hosts
     are updated. Live moves also need exactly the tested version, v55.0.0.
 
+    A new kernel can also make another group, if KVM offers a guest something else with it. Update the hosts one after
+    the other. VMs move live while a host with the old kernel has room, and those of the last such host move offline.
+
 ??? note "VMs from before the link `firmware.fd`"
 
     Early versions gave a VM the full path of the firmware. If that file is gone, a reboot of the guest fails and the VM

@@ -33,6 +33,7 @@ import (
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/chapi"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/configdisk"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/console"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/guestcpu"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
@@ -77,6 +78,9 @@ type Config struct {
 	CallTimeout time.Duration
 	// Migration enables live migration; nil disables it.
 	Migration *MigrationConfig
+	// GuestCPU says what a guest gets of this host's CPU, for the migration group. nil asks
+	// KVM (guestcpu.OfHost).
+	GuestCPU func() ([]guestcpu.Part, error)
 	// Log is the server's logger; nil discards.
 	Log *slog.Logger
 }
@@ -165,8 +169,8 @@ type Server struct {
 	// until a retried check succeeds (retryFreezer). Guarded by freezerMu.
 	freezerMu sync.Mutex
 	noFreezer string
-	// group is the migration group, with live migration enabled.
-	group string
+	// group is the migration group (hostGroup), "" if this host has none, as noGroup says.
+	group, noGroup string
 	// vmmVersion is the VMM's --version line: live migration needs
 	// PinnedVMM.
 	vmmVersion string
@@ -225,12 +229,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("runtime: %s --version: %w", cfg.CloudHypervisor, err)
 	}
-	var group string
-	if cfg.Migration != nil {
-		if group, err = migrationGroup(strings.TrimSpace(string(out)), cfg.Firmware); err != nil {
-			return nil, fmt.Errorf("runtime: the migration group: %w", err)
-		}
-	}
+	vmm := strings.TrimSpace(string(out))
+	group, noGroup := cfg.hostGroup(vmm)
 	lock, err := lockStateDir(cfg.StateDir)
 	if err != nil {
 		return nil, fmt.Errorf("runtime: %w", err)
@@ -266,9 +266,13 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		paces:      map[string]*console.Pace{},
 		stateLock:  lock,
 		group:      group,
-		vmmVersion: strings.TrimSpace(string(out)),
+		noGroup:    noGroup,
+		vmmVersion: vmm,
 	}
 	ok = true // s.Close lets go of the lock from here on
+	if cfg.Migration != nil && group == "" {
+		s.log.Warn("live migration is unavailable: this host has no migration group (live-migration is advertised \"false\"; PrepareMigration and Migrate are UNSUPPORTED)", "why", noGroup)
+	}
 	if cfg.Migration != nil && s.vmmVersion != PinnedVMM {
 		s.log.Warn("live migration is unavailable: the paused receive is implemented for the pinned VMM only (live-migration is advertised \"false\"; PrepareMigration and Migrate are UNSUPPORTED)", "vmm", s.vmmVersion, "pinned", PinnedVMM)
 	}

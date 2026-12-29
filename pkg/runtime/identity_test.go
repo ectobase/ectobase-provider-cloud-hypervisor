@@ -5,18 +5,23 @@ package runtime
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/ectobase/ectobase/eri/eristatus"
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
+	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/version"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/guestcpu"
 )
 
 func TestGetInfo(t *testing.T) {
@@ -132,44 +137,35 @@ func TestInstanceIDIsNeverStored(t *testing.T) {
 	}
 }
 
-const cpuinfo = `processor	: 0
-vendor_id	: AuthenticAMD
-cpu family	: 25
-model		: 97
-model name	: AMD Ryzen 9 7950X3D 16-Core Processor
-stepping	: 2
-flags		: sse2 fpu vme sse2 avx2
-
-processor	: 1
-vendor_id	: AuthenticAMD
-flags		: other
-`
-
 func TestMigrationGroup(t *testing.T) {
-	cpu, err := cpuIdentity(strings.NewReader(cpuinfo))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := "vendor=AuthenticAMD\nfamily=25\nmodel=97\nstepping=2\nflags=avx2,fpu,sse2,vme\n"; cpu != want {
-		t.Fatalf("cpuIdentity = %q, want %q", cpu, want)
-	}
-	g := MigrationGroup(cpu, "cloud-hypervisor v55.0.0", "2", []byte("fw"))
-	if len(g) != 64 {
+	parts := []guestcpu.Part{{Name: "cpuid", Value: "1.0:1,2,3,4"}, {Name: "relay", Value: "3"}}
+	g := MigrationGroup(parts)
+	if len(g) != 64 || g != MigrationGroup(parts) {
 		t.Fatalf("group %q", g)
 	}
-	for _, other := range []string{
-		MigrationGroup(cpu, "cloud-hypervisor v56.0.0", "2", []byte("fw")),
-		MigrationGroup(cpu, "cloud-hypervisor v55.0.0", "2", []byte("fw2")),
-		MigrationGroup(strings.Replace(cpu, "avx2,", "", 1), "cloud-hypervisor v55.0.0", "2", []byte("fw")),
-		// Another relay protocol: the relays could not speak to each other.
-		MigrationGroup(cpu, "cloud-hypervisor v55.0.0", "3", []byte("fw")),
-	} {
-		if other == g {
-			t.Fatal("a difference did not split the group")
+	for i := range parts {
+		other := slices.Clone(parts)
+		other[i].Value += "1"
+		if MigrationGroup(other) == g {
+			t.Errorf("another %s did not split the group", parts[i].Name)
 		}
 	}
-	if _, err := cpuIdentity(strings.NewReader("")); err == nil {
-		t.Fatal("an empty cpuinfo was accepted")
+}
+
+// A host of which not everything can be known starts, runs its VMs and offers no live moves.
+func TestAHostWithoutAGroup(t *testing.T) {
+	h := newHostWith(t, certtest.NewCA(t), func(c *Config) {
+		c.GuestCPU = func() ([]guestcpu.Part, error) { return nil, errors.New("KVM does not answer") }
+	})
+	if caps := h.srv.Capabilities(); caps[CapabilityLiveMigration] != "false" || caps[CapabilityMigrationGroup] != "" {
+		t.Fatalf("capabilities %v, want no live migration and no group", caps)
+	}
+	src, dst := ref(unique("m"), unique("machine"), 1), ref(unique("m"), unique("machine"), 2)
+	h.create(t, src, active, spec(""))
+	h.wait(t, src.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	h.create(t, dst, target, spec(""))
+	if _, err := h.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: dst, AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "KVM does not answer") {
+		t.Fatalf("PrepareMigration: %v, want UNSUPPORTED that says why", err)
 	}
 }
 

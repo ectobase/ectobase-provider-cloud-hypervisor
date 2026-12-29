@@ -61,13 +61,14 @@ The Host has no label `runtime.ectobase.dev/live-migration`. The daemon's log sa
 | it is off, which is the default | [Turn it on](live-migration.md#turn-it-on) |
 | the freezer does not work | The host needs systemd on cgroup v2 alone. The daemon checks again every 30 seconds, and needs no restart |
 | another Cloud Hypervisor than v55.0.0 | leave the flag `cloud-hypervisor` empty, so that the one of the image is used |
+| the host has no migration group | the log says what could not be read, which CPU differs, or that KVM cannot scale the clock. [Which hosts fit together](../how-it-works/live-migration.md#migration-group) |
 | a certificate or CA is missing or cannot be read | look at the Secret `ectobase-migration-<host>` and the ConfigMap `ectobase-central-trust`. The Host may be [`TrustBehind`](https://ectobase.dev/operate/repair-host/#a-host-without-the-newest-cas) |
 
 ### A live move goes wrong
 
 | You see | Why | What to do |
 |---|---|---|
-| No host is found, although others are free | The hosts are in different [groups](../how-it-works/live-migration.md#migration-group) | Update all hosts to one version. With different CPUs, move offline |
+| No host is found, although others are free | The hosts are in different [groups](../how-it-works/live-migration.md#migration-group) | Compare the lines `a part of the migration group` in the logs of two daemons. Update all hosts to one version and one kernel. With different CPUs, move offline |
 | "not yet eligible for live migration" | the guest booted less than 10 seconds ago | nothing. It is tried again |
 | It fails, and the log has a TLS or connection error | port 7461 is closed, or the certificate does not have the address | [Turn it on](live-migration.md#turn-it-on), step 1 |
 | `Running` without an end, and the guest hangs | the source waits for an answer, or it is the deadlock | [A move that is stuck](stuck-migration.md#is-it-this-case) |

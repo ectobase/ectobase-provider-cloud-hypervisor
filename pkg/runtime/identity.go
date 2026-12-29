@@ -4,16 +4,12 @@
 package runtime
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"os"
-	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -25,6 +21,7 @@ import (
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/version"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/guestcpu"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 )
 
@@ -76,8 +73,8 @@ func (s *Server) registerIdentity(g *grpc.Server) {
 // Capabilities are the endpoint's capabilities: the network device kinds
 // it plugs, the calls that are safe to repeat and, with live migration enabled, live migration, its durable
 // cancellation of attempts, its paused receive, and the migration group.
-// A host whose cgroup freezer does not work, or whose VMM is not
-// PinnedVMM, reports live migration "false" and no migration group.
+// A host that has no group (hostGroup), whose cgroup freezer does not work, or whose VMM
+// is not PinnedVMM, reports live migration "false" and no migration group.
 func (s *Server) Capabilities() map[string]string {
 	caps := map[string]string{
 		CapabilityDeviceKinds: corev1alpha1.DeviceKind_DEVICE_KIND_TAP.String() + "," + corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER.String(),
@@ -87,7 +84,7 @@ func (s *Server) Capabilities() map[string]string {
 		capability.SafeRetry: capability.SafeRetryAttachVolume + "," + capability.SafeRetryAttachInterface,
 	}
 	switch {
-	case s.cfg.Migration != nil && (s.freezerProblem() != "" || s.vmmVersion != PinnedVMM):
+	case s.cfg.Migration != nil && (s.group == "" || s.freezerProblem() != "" || s.vmmVersion != PinnedVMM):
 		caps[CapabilityLiveMigration] = "false"
 	case s.cfg.Migration != nil:
 		caps[CapabilityLiveMigration] = "true"
@@ -187,62 +184,41 @@ func (i *identity) launcherCheck() *check {
 	return c
 }
 
-// migrationGroup hashes what a live migration needs equal on both hosts:
-// the CPU, the VMM version and the firmware.
-func migrationGroup(chVersion, firmware string) (string, error) {
-	cpuinfo, err := os.Open("/proc/cpuinfo")
-	if err != nil {
-		return "", err
+// hostGroup is the migration group of this host: what a VM that starts now relies on, and what a
+// live move needs equal on both hosts. That is what KVM makes of the CPU (guestcpu), the VMM's
+// version line, the relays' protocol (migration.ProtocolVersion) and the firmware. Every part is
+// logged, so two hosts can be compared by their logs. Without one of them, or on a host that is not
+// fit for live moves, there is no group, and why says so: the VMs run, and move offline.
+func (c Config) hostGroup(vmm string) (group, why string) {
+	ask := c.GuestCPU
+	if ask == nil {
+		ask = guestcpu.OfHost
 	}
-	defer func() { _ = cpuinfo.Close() }()
-	cpu, err := cpuIdentity(cpuinfo)
-	if err != nil {
-		return "", err
-	}
-	fw, err := os.ReadFile(firmware)
-	if err != nil {
-		return "", err
-	}
-	return MigrationGroup(cpu, chVersion, migration.ProtocolVersion, fw), nil
-}
-
-// MigrationGroup is the migration-group capability: the SHA-256 of the
-// CPU identity (cpuIdentity), the VMM's version line, the relays'
-// protocol version (migration.ProtocolVersion) and the firmware's digest.
-func MigrationGroup(cpu, chVersion, relayProtocol string, firmware []byte) string {
-	fw := sha256.Sum256(firmware)
-	sum := sha256.Sum256([]byte(cpu + "ch=" + chVersion + "\nrelay=" + relayProtocol + "\nfirmware=" + hex.EncodeToString(fw[:]) + "\n"))
-	return hex.EncodeToString(sum[:])
-}
-
-// cpuIdentity reads the first processor of /proc/cpuinfo: vendor, family,
-// model, stepping and the sorted flags.
-func cpuIdentity(r io.Reader) (string, error) {
-	fields := map[string]string{}
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.TrimSpace(line) == "" {
-			if len(fields) > 0 {
-				break
-			}
-			continue
-		}
-		k, v, ok := strings.Cut(line, ":")
-		if ok {
-			fields[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	parts, err := ask()
+	if err == nil {
+		var fw []byte
+		if fw, err = os.ReadFile(c.Firmware); err == nil {
+			sum := sha256.Sum256(fw)
+			parts = append(parts, guestcpu.Part{Name: "vmm", Value: vmm}, guestcpu.Part{Name: "relay", Value: migration.ProtocolVersion},
+				guestcpu.Part{Name: "firmware", Value: hex.EncodeToString(sum[:])})
 		}
 	}
-	if err := sc.Err(); err != nil {
-		return "", err
+	for _, p := range parts {
+		c.Log.Info("a part of the migration group", "part", p.Name, "value", p.Value)
 	}
-	flags := strings.Fields(fields["flags"])
-	slices.Sort(flags)
-	flags = slices.Compact(flags)
-	if fields["vendor_id"] == "" {
-		return "", fmt.Errorf("/proc/cpuinfo has no vendor_id")
+	if err != nil {
+		return "", err.Error()
 	}
-	return fmt.Sprintf("vendor=%s\nfamily=%s\nmodel=%s\nstepping=%s\nflags=%s\n",
-		fields["vendor_id"], fields["cpu family"], fields["model"], fields["stepping"], strings.Join(flags, ",")), nil
+	group = MigrationGroup(parts)
+	c.Log.Info("the migration group", "group", group)
+	return group, ""
+}
+
+// MigrationGroup is the migration-group capability: the SHA-256 of all parts.
+func MigrationGroup(parts []guestcpu.Part) string {
+	h := sha256.New()
+	for _, p := range parts {
+		_, _ = fmt.Fprintf(h, "%s=%s\n", p.Name, p.Value)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

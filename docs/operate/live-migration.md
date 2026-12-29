@@ -51,7 +51,7 @@ host. Every installation can do that.
 | | |
 |---|---|
 | Cloud Hypervisor | exactly v55.0.0, which the image has. With any other the host offers offline moves only |
-| Two hosts | [the same CPU, firmware and versions](../how-it-works/live-migration.md#migration-group). One different CPU flag is enough to keep them apart |
+| Two hosts | [the same for a guest](../how-it-works/live-migration.md#migration-group): CPU, what KVM makes of it, firmware and versions. One difference is enough to keep them apart |
 | Disks | block devices such as krbd. With a vhost-user-blk disk a VM moves offline: a request that is open at the switch would be lost. `Auto` finds that out only after 5 minutes |
 | While it moves | no disk and no interface is added or removed |
 | At the end | the guest stands still while the last of its memory, its disks and its network change over |

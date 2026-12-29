@@ -43,6 +43,9 @@ func (s *Server) refuseLive(spec *machinev1alpha1.MachineSpec) error {
 	if s.vmmVersion != PinnedVMM {
 		return eristatus.Unsupported("live migration is unavailable on this host: it runs %q, and the paused receive is implemented for %q only", s.vmmVersion, PinnedVMM)
 	}
+	if s.group == "" {
+		return eristatus.Unsupported("live migration is unavailable on this host: it has no migration group (%s)", s.noGroup)
+	}
 	if why := s.freezerProblem(); why != "" {
 		return eristatus.Unsupported("live migration is unavailable on this host: the cgroup freezer does not work (%s)", why)
 	}

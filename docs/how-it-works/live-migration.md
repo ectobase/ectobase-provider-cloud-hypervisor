@@ -127,11 +127,30 @@ Afterwards the move goes to its end.
 
 ## Which hosts fit together { #migration-group }
 
-Each host reports a migration group, and ectobase moves live only within one. It is a checksum of
+A guest looks at its CPU when it boots and relies on that until it ends. So a new host has to give it the same. Each host
+reports a migration group, and ectobase moves live only within one. It is a checksum of what is in this table. Any
+difference makes another group, and between groups a VM moves offline.
 
-- the vendor, family, model, stepping and flags of the first CPU,
-- the version of Cloud Hypervisor,
-- the version of the protocol between the relays, now 3,
-- the firmware.
+| What has to be equal | What could happen otherwise | Where it is from |
+|---|---|---|
+| the CPU features that KVM offers a guest, and the size of its physical addresses | the guest uses an instruction that is not there, or has memory that the new host cannot address | KVM |
+| the feature registers `ARCH_CAPABILITIES`, `PERF_CAPABILITIES`, `DE_CFG` and `PLATFORM_INFO` | the guest does not guard against a flaw that the new CPU has | KVM |
+| the list of registers that KVM saves, and the size of the saved CPU state | a register is lost without an error, or the state does not fit | KVM |
+| KVM's setting `ignore_msrs` | an access that was ignored becomes an error in the guest | `/sys/module/kvm/parameters` |
+| the CPU's vendor, family, model and stepping | the guest works around the flaws of another CPU | `/proc/cpuinfo` |
+| the versions of Cloud Hypervisor and of the relays' protocol, now 3, and the firmware | the new host does not understand what is sent | the provider |
 
-Any difference makes another group. Between groups a VM moves offline.
+**The versions of the kernel and of the microcode are not in it.** What they change for a guest shows in KVM's answers. Two
+hosts with different kernels are in one group if KVM answers the same on both.
+
+**A host without a group** offers no live moves. Its VMs run, and move offline. That is so if
+
+- something in the table cannot be read,
+- its CPUs are not all equal, in their features, address size or microcode for example,
+- KVM cannot scale the clock (TSC) of a guest on it. The guest's clock would run wrong if it came from a host with another rate.
+
+The daemon asks when it starts, and logs every part as text (`a part of the migration group`). So the logs of two hosts
+show why they are not in one group.
+
+Cloud Hypervisor checks again at the target that no CPU feature is missing. It does not check the registers, the size of
+addresses or the CPU's model.

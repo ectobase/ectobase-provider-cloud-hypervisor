@@ -69,7 +69,8 @@ The Host has no label `runtime.ectobase.dev/live-migration`. The daemon's log sa
 | You see | Why | What to do |
 |---|---|---|
 | No host is found, although others are free | The hosts are in different [groups](../how-it-works/live-migration.md#migration-group) | Compare the lines `a part of the migration group` in the logs of two daemons. Update all hosts to one version and one kernel. With different CPUs, move offline |
-| "was started in the migration group", or "without a migration group" | the VM runs since before [an update](update.md) | move it offline once |
+| "was started with another CPU, KVM or Cloud Hypervisor", or "without a migration group" | the VM runs since before [an update](update.md) | move it offline once |
+| "was prepared with a relay of protocol" | the provider was updated in the middle of the move | nothing. The next try prepares a new relay |
 | "not yet eligible for live migration" | the guest booted less than 10 seconds ago | nothing. It is tried again |
 | It fails, and the log has a TLS or connection error | port 7461 is closed, or the certificate does not have the address | [Turn it on](live-migration.md#turn-it-on), step 1 |
 | `Running` without an end, and the guest hangs | the source waits for an answer, or it is the deadlock | [A move that is stuck](stuck-migration.md#is-it-this-case) |

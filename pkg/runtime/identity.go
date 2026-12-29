@@ -184,37 +184,40 @@ func (i *identity) launcherCheck() *check {
 	return c
 }
 
-// hostGroup is the migration group of this host: what a VM that starts now relies on, and what a
-// live move needs equal on both hosts. That is what KVM makes of the CPU (guestcpu), the VMM's
-// version line, the relays' protocol (migration.ProtocolVersion) and the firmware. Every part is
-// logged, so two hosts can be compared by their logs. Without one of them, or on a host that is not
-// fit for live moves, there is no group, and why says so: the VMs run, and move offline.
-func (c Config) hostGroup(vmm string) (group, why string) {
+// hostGroup is the migration group of this host, what a live move needs equal on both hosts:
+// what KVM makes of the CPU (guestcpu), the VMM's version line, the relays' protocol
+// (migration.ProtocolVersion) and the firmware. guest is of the first two alone, which a guest
+// relies on for as long as its VMM runs (vmstate.Record.Guest). It has its firmware in its memory,
+// and the relays are those of now. Every part is logged, so two hosts can be compared by their logs.
+// Without one of them, or on a host that is not fit for live moves, there is no group, and why says
+// so: the VMs run, and move offline.
+func (c Config) hostGroup(vmm string) (group, guest, why string) {
 	ask := c.GuestCPU
 	if ask == nil {
 		ask = guestcpu.OfHost
 	}
 	parts, err := ask()
 	if err == nil {
+		parts = append(parts, guestcpu.Part{Name: "vmm", Value: vmm})
+		guest = MigrationGroup(parts)
 		var fw []byte
 		if fw, err = os.ReadFile(c.Firmware); err == nil {
 			sum := sha256.Sum256(fw)
-			parts = append(parts, guestcpu.Part{Name: "vmm", Value: vmm}, guestcpu.Part{Name: "relay", Value: migration.ProtocolVersion},
-				guestcpu.Part{Name: "firmware", Value: hex.EncodeToString(sum[:])})
+			parts = append(parts, guestcpu.Part{Name: "relay", Value: migration.ProtocolVersion}, guestcpu.Part{Name: "firmware", Value: hex.EncodeToString(sum[:])})
 		}
 	}
 	for _, p := range parts {
 		c.Log.Info("a part of the migration group", "part", p.Name, "value", p.Value)
 	}
 	if err != nil {
-		return "", err.Error()
+		return "", "", err.Error()
 	}
 	group = MigrationGroup(parts)
-	c.Log.Info("the migration group", "group", group)
-	return group, ""
+	c.Log.Info("the migration group", "group", group, "guest", guest)
+	return group, guest, ""
 }
 
-// MigrationGroup is the migration-group capability: the SHA-256 of all parts.
+// MigrationGroup is the SHA-256 of parts. Of all of them it is the migration-group capability.
 func MigrationGroup(parts []guestcpu.Part) string {
 	h := sha256.New()
 	for _, p := range parts {

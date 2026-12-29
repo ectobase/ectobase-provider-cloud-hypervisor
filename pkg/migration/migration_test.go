@@ -31,15 +31,18 @@ func TestEndpoint(t *testing.T) {
 		t.Fatalf("NewToken = %q, %v", tok, err)
 	}
 	e := FormatEndpoint("10.0.0.2:7461", tok, "g1")
-	if want := "ch-migrate://10.0.0.2:7461/" + tok + "?group=g1"; e != want {
+	if want := "ch-migrate://10.0.0.2:7461/" + tok + "?guest=g1&relay=" + ProtocolVersion; e != want {
 		t.Fatalf("FormatEndpoint = %q, want %q", e, want)
 	}
 	hp, got, err := ParseEndpoint(e)
 	if err != nil || hp != "10.0.0.2:7461" || got != tok {
 		t.Fatalf("ParseEndpoint = %q, %q, %v", hp, got, err)
 	}
-	if g, none := EndpointGroup(e), EndpointGroup("ch-migrate://10.0.0.2:7461/"+tok); g != "g1" || none != "" {
-		t.Fatalf("EndpointGroup = %q, and %q of an endpoint without one", g, none)
+	if g, r := EndpointOffers(e); g != "g1" || r != ProtocolVersion {
+		t.Fatalf("EndpointOffers = %q, %q", g, r)
+	}
+	if g, r := EndpointOffers("ch-migrate://10.0.0.2:7461/" + tok); g != "" || r != "" {
+		t.Fatalf("EndpointOffers of an endpoint that says nothing = %q, %q", g, r)
 	}
 	for _, bad := range []string{"", "fake://x", "ch-migrate://h:1/", "ch-migrate:///t", "ch-migrate://h:1/a/b", "conformance://nowhere"} {
 		if _, _, err := ParseEndpoint(bad); err == nil {

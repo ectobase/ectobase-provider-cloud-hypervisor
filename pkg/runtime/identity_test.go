@@ -22,6 +22,7 @@ import (
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/version"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/guestcpu"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 )
 
@@ -177,13 +178,13 @@ func TestAHostWithoutAGroup(t *testing.T) {
 	}
 }
 
-// A VM is of the group that its host was in when it started. If the host comes into another one, by
-// an update of the daemon, the VM does not go live to a host of the new group, but still to one of
-// the old. One that starts then is of the new group. A target says its group itself, whatever its
-// host's label says.
-func TestAVMKeepsTheGroupItStartedIn(t *testing.T) {
+// A VM keeps what its host gave it when it started. If an update of the daemon finds something else,
+// the VM does not go live to a host with the new, but still to one with the old. One that starts then
+// has the new. The firmware does not count: the guest has it in its memory. A target says itself what
+// it gives, whatever its host's label says.
+func TestAVMKeepsWhatItStartedWith(t *testing.T) {
 	h := newHostWith(t, certtest.NewCA(t), ofGroup("old"))
-	old := h.srv.group
+	old, group := h.srv.guest, h.srv.group
 	vm := func() *machinev1alpha1.MachineRef {
 		r := ref(unique("m"), unique("machine"), 1)
 		h.create(t, r, active, spec(""))
@@ -191,37 +192,63 @@ func TestAVMKeepsTheGroupItStartedIn(t *testing.T) {
 		return r
 	}
 	before := vm()
+	firmware, err := os.ReadFile(h.cfg.Firmware)
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := h.cfg.Firmware
+	h.cfg.Firmware = filepath.Join(t.TempDir(), "other.fd")
+	if err := os.WriteFile(h.cfg.Firmware, append(firmware, 0), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.restart(t)
+	if h.srv.guest != old || h.srv.group == group {
+		t.Fatalf("with another firmware a guest gets %s, before %s, and the group is %s, before %s; want only another group", h.srv.guest, old, h.srv.group, group)
+	}
+	h.cfg.Firmware = was
 	ofGroup("new")(&h.cfg)
 	h.restart(t)
-	now := h.srv.group
+	now := h.srv.guest
 	if now == old {
-		t.Fatal("other answers of KVM gave the same group")
+		t.Fatal("other answers of KVM changed nothing")
 	}
 	after := vm()
 	dst := ref(unique("m"), unique("machine"), 2)
 	h.create(t, dst, target, spec(""))
 	resp, err := h.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: dst, AttemptId: unique("attempt")})
-	if err != nil || migration.EndpointGroup(resp.GetEndpoint()) != now {
-		t.Fatalf("PrepareMigration: %q, %v; want an endpoint that names the group %s", resp.GetEndpoint(), err, now)
+	if err != nil {
+		t.Fatal(err)
 	}
-	to := func(r *machinev1alpha1.MachineRef, group string) error {
-		_, err := h.client.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: r, AttemptId: unique("attempt"),
-			TargetEndpoint: migration.FormatEndpoint(h.cfg.Migration.Advertise, "unknown", group)})
+	if guest, relay := migration.EndpointOffers(resp.GetEndpoint()); guest != now || relay != migration.ProtocolVersion {
+		t.Fatalf("the endpoint names %q and the relay %q, want %q and %q", guest, relay, now, migration.ProtocolVersion)
+	}
+	migrate := func(r *machinev1alpha1.MachineRef, endpoint string) error {
+		_, err := h.client.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: r, AttemptId: unique("attempt"), TargetEndpoint: endpoint})
 		return err
 	}
-	for name, r := range map[string]struct {
-		vm    *machinev1alpha1.MachineRef
-		other string
-		own   string
-	}{"started before": {before, now, old}, "started after": {after, old, now}} {
-		for _, group := range []string{r.other, ""} {
-			if err := to(r.vm, group); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "started in the migration group") {
-				t.Errorf("the VM %s goes to a host of group %q: %v, want UNSUPPORTED", name, group, err)
-			}
+	refused := func(name string, r *machinev1alpha1.MachineRef, endpoint, says string) {
+		t.Helper()
+		if err := migrate(r, endpoint); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), says) {
+			t.Errorf("%s: %v, want UNSUPPORTED that says %q", name, err, says)
 		}
+		if st, err := h.cfg.Launcher.Status(t.Context(), launcher.RelayID(r.Id)); err != nil || st.State != launcher.Unknown {
+			t.Errorf("%s: the relay is %v, %v; want none", name, st, err)
+		}
+	}
+	at := h.cfg.Migration.Advertise
+	for name, r := range map[string]struct {
+		vm         *machinev1alpha1.MachineRef
+		other, own string
+	}{"a VM from before": {before, now, old}, "a VM from after": {after, old, now}} {
+		own := migration.FormatEndpoint(at, "unknown", r.own)
+		refused(name+", to a host that gives something else", r.vm, migration.FormatEndpoint(at, "unknown", r.other), "was started with another CPU")
+		refused(name+", to a host that does not say", r.vm, migration.FormatEndpoint(at, "unknown", ""), "was started with another CPU")
+		// The target was prepared before an update of its daemon, and its relay is from then.
+		refused(name+", to an older relay", r.vm, strings.Replace(own, "relay="+migration.ProtocolVersion, "relay=2", 1), "prepared with a relay")
+		refused(name+", to a relay that is not named", r.vm, strings.Replace(own, "&relay="+migration.ProtocolVersion, "", 1), "prepared with a relay")
 		// Past the check: the relay starts, and nobody knows the token.
-		if err := to(r.vm, r.own); err != nil {
-			t.Errorf("the VM %s goes to a host of its own group: %v", name, err)
+		if err := migrate(r.vm, own); err != nil {
+			t.Errorf("%s, to a host that gives the same: %v", name, err)
 		}
 	}
 	// One of which nobody knows it moves offline only.
@@ -229,9 +256,9 @@ func TestAVMKeepsTheGroupItStartedIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec.Group = ""
-	if err := sameGroup(rec, resp.GetEndpoint()); eristatus.Reason(err) != eristatus.ReasonUnsupported {
-		t.Errorf("a VM without a group: %v, want UNSUPPORTED", err)
+	rec.Guest = ""
+	if err := fits(rec, resp.GetEndpoint()); eristatus.Reason(err) != eristatus.ReasonUnsupported {
+		t.Errorf("a VM of which it is not known: %v, want UNSUPPORTED", err)
 	}
 }
 

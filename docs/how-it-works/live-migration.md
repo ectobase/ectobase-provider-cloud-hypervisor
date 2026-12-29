@@ -37,7 +37,8 @@ sequenceDiagram
 ## The connection { #connection }
 
 1. The target's daemon starts a Cloud Hypervisor that receives, and a relay. It makes a one-time token and answers with
-   the endpoint `ch-migrate://<address>:7461/<token>?group=<its migration group>`.
+   the endpoint `ch-migrate://<address>:7461/<token>?guest=<checksum>&relay=3`. The checksum is of
+   [what a guest gets there](#kept), and `relay` is the version of the protocol that this relay speaks.
 2. The source's daemon starts its relay and tells the VM to send to it.
 3. The source's relay connects to port 7461 of the target and sends one line in the clear,
    `ECTOBASE-CH-MIGRATE/3 <SHA-256 of the token>`. The target's daemon hands the connection to the right relay. This is the
@@ -152,10 +153,18 @@ hosts with different kernels are in one group if KVM answers the same on both.
 The daemon asks when it starts, and logs every part as text (`a part of the migration group`). So the logs of two hosts
 show why they are not in one group.
 
-**A VM stays in the group that its host was in when its Cloud Hypervisor started**, also if the host comes into another one,
-by an update for example. The daemon keeps that group with the VM. Before it sends anything it compares it with the group in
-the target's endpoint. If they differ it refuses, and the VM runs on and can move offline. After that move it is in the group of
-its new host.
+### What a VM keeps { #kept }
+
+A host can come into another group while its VMs run, by an update for example. The guests go on to rely on what they found.
+So when the daemon starts a Cloud Hypervisor, it writes a checksum of what KVM and the CPU gave it, and of the version of Cloud
+Hypervisor, into the record of the VM. The endpoint of a target has the same checksum of the target. The source's daemon
+compares the two before it starts or sends anything. If they differ it refuses. The VM runs on and can move offline, and then
+it has what its new host gives.
+
+**The firmware and the relays are not in this checksum**, only in the group of the host. The guest has its firmware in its
+memory, and takes that along. When it reboots after the move, it boots the firmware of its new host. The relays are always
+those of the daemons of now, with one exception: a target that was prepared just before an update of its daemon still has the
+relay from before. So the endpoint names the version of that relay, and the source refuses if its own is another one.
 
 Cloud Hypervisor checks again at the target that no CPU feature is missing. It does not check the registers, the size of
 addresses or the CPU's model.

@@ -68,9 +68,10 @@ Old versions stay in `/opt/ectobase` while a VM uses them. The next start of the
     [groups](../how-it-works/live-migration.md#migration-group). Between them VMs move only offline until all hosts
     are updated. Live moves also need exactly the tested version, v55.0.0.
 
-    A VM that runs during such an update stays in its old group. Once no host is in that any more, the VM moves offline
-    the next time, and live again after that. So does a VM without a group on
-    record, from before the daemon kept it. A power off and on does not help, as Cloud Hypervisor runs on.
+    **VMs that run during the update** can move live again once two hosts are updated, if only the firmware or the provider
+    is new. A new Cloud Hypervisor is different: a VM keeps the one that it was started with, so it moves offline the next
+    time, and live again after that. So does a VM from before the daemon wrote down
+    [what it relies on](../how-it-works/live-migration.md#kept). A power off and on does not help, as Cloud Hypervisor runs on.
 
     A new kernel can also make another group, if KVM offers a guest something else with it. Update the hosts one after
     the other. VMs move live while a host with the old kernel has room, and those of the last such host move offline.

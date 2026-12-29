@@ -169,8 +169,9 @@ type Server struct {
 	// until a retried check succeeds (retryFreezer). Guarded by freezerMu.
 	freezerMu sync.Mutex
 	noFreezer string
-	// group is the migration group (hostGroup), "" if this host has none, as noGroup says.
-	group, noGroup string
+	// group is the migration group, and guest the part of it that a VM keeps (hostGroup). Both
+	// are "" if this host has none, as noGroup says.
+	group, guest, noGroup string
 	// vmmVersion is the VMM's --version line: live migration needs
 	// PinnedVMM.
 	vmmVersion string
@@ -231,7 +232,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	vmm := strings.TrimSpace(string(out))
 	// Also without live migration: its VMs may move once it is turned on.
-	group, noGroup := cfg.hostGroup(vmm)
+	group, guest, noGroup := cfg.hostGroup(vmm)
 	lock, err := lockStateDir(cfg.StateDir)
 	if err != nil {
 		return nil, fmt.Errorf("runtime: %w", err)
@@ -267,6 +268,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		paces:      map[string]*console.Pace{},
 		stateLock:  lock,
 		group:      group,
+		guest:      guest,
 		noGroup:    noGroup,
 		vmmVersion: vmm,
 	}

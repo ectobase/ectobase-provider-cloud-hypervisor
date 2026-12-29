@@ -213,7 +213,7 @@ func (s *Server) PrepareMigration(ctx context.Context, req *machinev1alpha1.Prep
 	if err := migration.BindAttempt(dir, attempt); err != nil {
 		return nil, unavailable("machine %s: %v", id, err)
 	}
-	rec.Group = s.group
+	rec.Guest = s.guest
 	if err := s.startUnit(ctx, id, spec); err != nil {
 		return nil, unavailable("starting machine %s: %v", id, err)
 	}
@@ -255,7 +255,7 @@ func (s *Server) PrepareMigration(ctx context.Context, req *machinev1alpha1.Prep
 		return nil, unavailable("%v", err)
 	}
 	rec.Receive = &vmstate.Receive{
-		Endpoint:  migration.FormatEndpoint(s.cfg.Migration.Advertise, token, s.group),
+		Endpoint:  migration.FormatEndpoint(s.cfg.Migration.Advertise, token, s.guest),
 		Expires:   time.Now().Add(s.cfg.Migration.TokenTTL).UTC(),
 		AttemptID: attempt,
 	}

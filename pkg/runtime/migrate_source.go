@@ -121,6 +121,9 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	if err := s.checkVMMVersion(ctx, id); err != nil {
 		return nil, err
 	}
+	if err := sameGroup(rec, endpoint); err != nil {
+		return nil, err
+	}
 	conf, _, err := s.cfg.Migration.Files.Load()
 	if err != nil {
 		return nil, unavailable("%v", err)
@@ -162,6 +165,22 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	}
 	s.goBackground("send/"+id, func(ctx context.Context) { s.send(ctx, id) })
 	return &machinev1alpha1.MigrateResponse{Migration: migrationStatus(rec.Migration)}, nil
+}
+
+// sameGroup checks that the host behind endpoint gives rec's guest what it was started with. Core
+// compares the hosts' groups, which is not enough. This host may have got another group since the
+// VM started, by an update of the daemon or of KVM's settings, but the guest relies on what it
+// found then. And a host that was restarted keeps its old label until its daemon has answered. As
+// for a guest that does not run (checkRunning), it is UNSUPPORTED: the machine moves offline only.
+func sameGroup(rec *vmstate.Record, endpoint string) error {
+	theirs := migration.EndpointGroup(endpoint)
+	switch {
+	case rec.Group == "":
+		return eristatus.Unsupported("machine %s was started without a migration group, so nobody knows what its guest relies on; it can move offline only", rec.Ref.ID)
+	case rec.Group != theirs:
+		return eristatus.Unsupported("machine %s was started in the migration group %s, and the target is in %q: its guest may rely on what it would not find there; it can move offline only", rec.Ref.ID, rec.Group, theirs)
+	}
+	return nil
 }
 
 // checkRunning checks that rec's guest runs, for Migrate. A machine that

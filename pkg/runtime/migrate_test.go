@@ -230,7 +230,7 @@ func TestMigrateRefusals(t *testing.T) {
 	// A target that refuses the token: the migration FAILED, the source
 	// runs on.
 	h.wait(t, plain.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
-	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: plain, TargetEndpoint: "ch-migrate://" + h.cfg.Migration.Advertise + "/unknown", AttemptId: unique("attempt")}); err != nil {
+	if _, err := h.client.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: plain, TargetEndpoint: unknownTarget(h), AttemptId: unique("attempt")}); err != nil {
 		t.Fatal(err)
 	}
 	m := h.wait(t, plain.Id, "a terminal phase", func(m *machinev1alpha1.Machine) bool {

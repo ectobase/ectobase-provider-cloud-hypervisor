@@ -45,7 +45,7 @@ func newRelayHosts(t *testing.T) *relayHosts {
 	}
 	h.scfg = RelayConfig{
 		Role: RoleSource, TLS: load(t, sh), MachineID: "m", Epoch: 1,
-		Socket: "relay.sock", Endpoint: FormatEndpoint(l.Addr().String(), tok), AcceptTimeout: 5 * time.Second, Attempt: "attempt-1",
+		Socket: "relay.sock", Endpoint: FormatEndpoint(l.Addr().String(), tok, "g"), AcceptTimeout: 5 * time.Second, Attempt: "attempt-1",
 	}
 	h.dcfg = RelayConfig{
 		Role: RoleTarget, TLS: load(t, th), MachineID: "m", Epoch: 2,

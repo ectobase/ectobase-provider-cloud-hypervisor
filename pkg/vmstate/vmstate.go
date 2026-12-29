@@ -77,6 +77,9 @@ type Record struct {
 	// Boot is the boot volume: the first volume CreateMachine named. It
 	// can't be detached.
 	Boot string `json:"boot,omitempty"`
+	// Group is the migration group of the host when it started the VMM: what the guest relies on
+	// for as long as it runs, also if the host's group changes. "" if the host had none.
+	Group string `json:"group,omitempty"`
 	// Created: vm.create and the cold-plugged nets are done.
 	Created bool `json:"created,omitempty"`
 	// Booted: the VM has booted once. A repeated CreateMachine boots a

@@ -230,6 +230,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("runtime: %s --version: %w", cfg.CloudHypervisor, err)
 	}
 	vmm := strings.TrimSpace(string(out))
+	// Also without live migration: its VMs may move once it is turned on.
 	group, noGroup := cfg.hostGroup(vmm)
 	lock, err := lockStateDir(cfg.StateDir)
 	if err != nil {

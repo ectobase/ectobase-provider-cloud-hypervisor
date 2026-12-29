@@ -30,13 +30,16 @@ func TestEndpoint(t *testing.T) {
 	if err != nil || len(tok) != 43 {
 		t.Fatalf("NewToken = %q, %v", tok, err)
 	}
-	e := FormatEndpoint("10.0.0.2:7461", tok)
-	if want := "ch-migrate://10.0.0.2:7461/" + tok; e != want {
+	e := FormatEndpoint("10.0.0.2:7461", tok, "g1")
+	if want := "ch-migrate://10.0.0.2:7461/" + tok + "?group=g1"; e != want {
 		t.Fatalf("FormatEndpoint = %q, want %q", e, want)
 	}
 	hp, got, err := ParseEndpoint(e)
 	if err != nil || hp != "10.0.0.2:7461" || got != tok {
 		t.Fatalf("ParseEndpoint = %q, %q, %v", hp, got, err)
+	}
+	if g, none := EndpointGroup(e), EndpointGroup("ch-migrate://10.0.0.2:7461/"+tok); g != "g1" || none != "" {
+		t.Fatalf("EndpointGroup = %q, and %q of an endpoint without one", g, none)
 	}
 	for _, bad := range []string{"", "fake://x", "ch-migrate://h:1/", "ch-migrate:///t", "ch-migrate://h:1/a/b", "conformance://nowhere"} {
 		if _, _, err := ParseEndpoint(bad); err == nil {
@@ -220,7 +223,7 @@ func (h *hostRelay) prepare(t *testing.T, m, socket string, expires time.Time) *
 	return tg
 }
 
-func (h *hostRelay) endpoint(tok string) string { return FormatEndpoint(h.l.Addr().String(), tok) }
+func (h *hostRelay) endpoint(tok string) string { return FormatEndpoint(h.l.Addr().String(), tok, "g") }
 
 // roundTrip writes req on c and reads one response header.
 func roundTrip(t *testing.T, c net.Conn, req []byte) []byte {
@@ -517,7 +520,7 @@ func TestDialSendsTheTokenOnlyToTheTarget(t *testing.T) {
 			}
 			addr, seen := spy(t, host)
 			tok, _ := NewToken()
-			_, err := Dial(t.Context(), FormatEndpoint(addr, tok), "m", testAttempt, conf)
+			_, err := Dial(t.Context(), FormatEndpoint(addr, tok, "g"), "m", testAttempt, conf)
 			if err == nil {
 				t.Fatal("Dial succeeded")
 			}

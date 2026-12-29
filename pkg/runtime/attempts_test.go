@@ -34,7 +34,7 @@ func (c liveConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method s
 // unknownTarget is an endpoint of h's own listener with a token no target
 // holds: a Migrate to it starts a relay, which the listener refuses.
 func unknownTarget(h *host) string {
-	return "ch-migrate://" + h.cfg.Migration.Advertise + "/unknown"
+	return "ch-migrate://" + h.cfg.Migration.Advertise + "/unknown?group=" + h.srv.group
 }
 
 // A cancellation of an attempt the machine never started is on disk, in

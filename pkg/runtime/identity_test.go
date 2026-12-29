@@ -22,6 +22,7 @@ import (
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/version"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/guestcpu"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 )
 
 func TestGetInfo(t *testing.T) {
@@ -152,6 +153,13 @@ func TestMigrationGroup(t *testing.T) {
 	}
 }
 
+// Each host of a test has its own answers about the CPU.
+func ofGroup(name string) func(*Config) {
+	return func(c *Config) {
+		c.GuestCPU = func() ([]guestcpu.Part, error) { return []guestcpu.Part{{Name: "cpuid", Value: name}}, nil }
+	}
+}
+
 // A host of which not everything can be known starts, runs its VMs and offers no live moves.
 func TestAHostWithoutAGroup(t *testing.T) {
 	h := newHostWith(t, certtest.NewCA(t), func(c *Config) {
@@ -166,6 +174,64 @@ func TestAHostWithoutAGroup(t *testing.T) {
 	h.create(t, dst, target, spec(""))
 	if _, err := h.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: dst, AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "KVM does not answer") {
 		t.Fatalf("PrepareMigration: %v, want UNSUPPORTED that says why", err)
+	}
+}
+
+// A VM is of the group that its host was in when it started. If the host comes into another one, by
+// an update of the daemon, the VM does not go live to a host of the new group, but still to one of
+// the old. One that starts then is of the new group. A target says its group itself, whatever its
+// host's label says.
+func TestAVMKeepsTheGroupItStartedIn(t *testing.T) {
+	h := newHostWith(t, certtest.NewCA(t), ofGroup("old"))
+	old := h.srv.group
+	vm := func() *machinev1alpha1.MachineRef {
+		r := ref(unique("m"), unique("machine"), 1)
+		h.create(t, r, active, spec(""))
+		h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+		return r
+	}
+	before := vm()
+	ofGroup("new")(&h.cfg)
+	h.restart(t)
+	now := h.srv.group
+	if now == old {
+		t.Fatal("other answers of KVM gave the same group")
+	}
+	after := vm()
+	dst := ref(unique("m"), unique("machine"), 2)
+	h.create(t, dst, target, spec(""))
+	resp, err := h.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: dst, AttemptId: unique("attempt")})
+	if err != nil || migration.EndpointGroup(resp.GetEndpoint()) != now {
+		t.Fatalf("PrepareMigration: %q, %v; want an endpoint that names the group %s", resp.GetEndpoint(), err, now)
+	}
+	to := func(r *machinev1alpha1.MachineRef, group string) error {
+		_, err := h.client.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: r, AttemptId: unique("attempt"),
+			TargetEndpoint: migration.FormatEndpoint(h.cfg.Migration.Advertise, "unknown", group)})
+		return err
+	}
+	for name, r := range map[string]struct {
+		vm    *machinev1alpha1.MachineRef
+		other string
+		own   string
+	}{"started before": {before, now, old}, "started after": {after, old, now}} {
+		for _, group := range []string{r.other, ""} {
+			if err := to(r.vm, group); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "started in the migration group") {
+				t.Errorf("the VM %s goes to a host of group %q: %v, want UNSUPPORTED", name, group, err)
+			}
+		}
+		// Past the check: the relay starts, and nobody knows the token.
+		if err := to(r.vm, r.own); err != nil {
+			t.Errorf("the VM %s goes to a host of its own group: %v", name, err)
+		}
+	}
+	// One of which nobody knows it moves offline only.
+	rec, err := h.srv.store.Load(after.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Group = ""
+	if err := sameGroup(rec, resp.GetEndpoint()); eristatus.Reason(err) != eristatus.ReasonUnsupported {
+		t.Errorf("a VM without a group: %v, want UNSUPPORTED", err)
 	}
 }
 

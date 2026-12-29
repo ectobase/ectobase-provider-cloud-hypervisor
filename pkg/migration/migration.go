@@ -14,7 +14,7 @@
 //
 // The target host's provider runs the router (Listener) on the host's one
 // migration port. The endpoint PrepareMigration returns is
-// ch-migrate://<host:port>/<token>. The source relay connects and sends,
+// ch-migrate://<host:port>/<token>?group=<the host's migration group>. The source relay connects and sends,
 // in the clear, "ECTOBASE-CH-MIGRATE/3 <sha256 of the token, hex>\n"; the
 // router hands the connection, by descriptor, to the target relay that
 // hash names (or answers "ERR <reason>\n" and closes). The target relay
@@ -86,9 +86,22 @@ func HashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// FormatEndpoint is the endpoint of token at the listener hostport.
-func FormatEndpoint(hostport, token string) string {
-	return (&url.URL{Scheme: Scheme, Host: hostport, Path: "/" + token}).String()
+// groupKey names the migration group in an endpoint.
+const groupKey = "group"
+
+// FormatEndpoint is the endpoint of token at the listener hostport of a host in the migration
+// group.
+func FormatEndpoint(hostport, token, group string) string {
+	return (&url.URL{Scheme: Scheme, Host: hostport, Path: "/" + token, RawQuery: url.Values{groupKey: {group}}.Encode()}).String()
+}
+
+// EndpointGroup is the migration group of the host that made endpoint, "" if it names none.
+func EndpointGroup(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return ""
+	}
+	return u.Query().Get(groupKey)
 }
 
 // ParseEndpoint splits an endpoint into its listener and its token.

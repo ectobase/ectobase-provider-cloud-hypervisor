@@ -43,16 +43,19 @@ its next start.
 ## The config disk { #config-disk }
 
 Every VM gets a small disk that cloud-init understands as a `NoCloud` seed, with the label `cidata`. It has an
-`instance-id` and a `local-hostname`. Both are the UID of the Machine, so they stay the same through restarts and moves.
-There is no metadata service.
+`instance-id` and a `local-hostname`. The instance ID is the UID of the Machine. A direct ERI caller can supply a
+hostname; otherwise the local hostname is the Machine UID too. The first values stay the same through restarts and
+moves. There is no metadata service.
 
 !!! note "No user data yet"
 
-    A Machine has no field for user data. Put what the VM needs into its image.
+    A Machine has no field for user data or a guest hostname yet. Put what the VM needs into its image. Its local hostname remains the Machine UID.
 
 ??? note "For a program that calls the runtime itself"
 
-    ERI has user data, the field `user_data` of the machine's spec, up to 1 MiB. Those of the first creation count, and a repeated call does not change them. Its content decides on the format:
+    ERI has a `hostname` and user data in the machine's spec. The hostname is one DNS-1123 label of at most 63
+    characters. User data is the field `user_data`, up to 1 MiB. The values of the first creation count, and a
+    repeated call does not change them. The user data content decides on the format:
 
     | The content | The disk | What the guest has to look for |
     |---|---|---|

@@ -39,6 +39,16 @@ func (s *Server) prepareVolume(id string, v *machinev1alpha1.Volume) error {
 	return link(s.store.Dir(id), volumeFile(v), volumePath(v))
 }
 
+// configDiskMeta keeps the Machine identity stable and gives the guest the
+// requested name. An empty name preserves the older Machine-ID default.
+func configDiskMeta(rec *vmstate.Record, spec *machinev1alpha1.MachineSpec) configdisk.Meta {
+	hostname := spec.GetHostname()
+	if hostname == "" {
+		hostname = rec.Ref.MachineID
+	}
+	return configdisk.Meta{InstanceID: rec.Ref.MachineID, Hostname: hostname}
+}
+
 // prepareDir makes the machine's directory: its firmware link, its config
 // disk (once: the build is deterministic) and its devices' files.
 func (s *Server) prepareDir(ctx context.Context, rec *vmstate.Record, spec *machinev1alpha1.MachineSpec) error {
@@ -50,7 +60,7 @@ func (s *Server) prepareDir(ctx context.Context, rec *vmstate.Record, spec *mach
 		return fmt.Errorf("the firmware: %w", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, configImage)); errors.Is(err, os.ErrNotExist) {
-		meta := configdisk.Meta{InstanceID: rec.Ref.MachineID, Hostname: rec.Ref.MachineID}
+		meta := configDiskMeta(rec, spec)
 		if err := s.cfg.ConfigDisk.Build(ctx, filepath.Join(dir, configImage), spec.GetUserData(), meta); err != nil {
 			return err
 		}

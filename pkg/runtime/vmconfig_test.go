@@ -27,6 +27,23 @@ import (
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/vmstate"
 )
 
+func TestConfigDiskMeta(t *testing.T) {
+	rec := &vmstate.Record{Ref: vmstate.Ref{MachineID: "machine-1"}}
+	for _, tc := range []struct {
+		name, hostname, want string
+	}{
+		{"explicit hostname", "web-1", "web-1"},
+		{"empty hostname", "", "machine-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := configDiskMeta(rec, &machinev1alpha1.MachineSpec{Hostname: tc.hostname})
+			if got.InstanceID != "machine-1" || got.Hostname != tc.want {
+				t.Errorf("config disk metadata = %+v, want instance machine-1 and hostname %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func vhostVolume(name, sock string, order uint32) *machinev1alpha1.Volume {
 	return &machinev1alpha1.Volume{Name: name, BootOrder: order, Device: &corev1alpha1.VolumeDevice{Kind: &corev1alpha1.VolumeDevice_VhostUserBlkSocket{VhostUserBlkSocket: sock}}}
 }
@@ -90,6 +107,13 @@ func TestValidateSpec(t *testing.T) {
 		reason string
 	}{
 		{"valid", ok(func(*machinev1alpha1.MachineSpec) {}), codes.OK, ""},
+		{"a hostname", ok(func(s *machinev1alpha1.MachineSpec) { s.Hostname = "web-1" }), codes.OK, ""},
+		{"a 63 character hostname", ok(func(s *machinev1alpha1.MachineSpec) { s.Hostname = "a" + strings.Repeat("b", 61) + "c" }), codes.OK, ""},
+		{"a hostname with a dot", ok(func(s *machinev1alpha1.MachineSpec) { s.Hostname = "web.example" }), codes.InvalidArgument, ""},
+		{"an uppercase hostname", ok(func(s *machinev1alpha1.MachineSpec) { s.Hostname = "Web" }), codes.InvalidArgument, ""},
+		{"a hostname starting with a hyphen", ok(func(s *machinev1alpha1.MachineSpec) { s.Hostname = "-web" }), codes.InvalidArgument, ""},
+		{"a hostname ending with a hyphen", ok(func(s *machinev1alpha1.MachineSpec) { s.Hostname = "web-" }), codes.InvalidArgument, ""},
+		{"a 64 character hostname", ok(func(s *machinev1alpha1.MachineSpec) { s.Hostname = strings.Repeat("a", 64) }), codes.InvalidArgument, ""},
 		{"no power", ok(func(s *machinev1alpha1.MachineSpec) { s.Power = 0 }), codes.InvalidArgument, ""},
 		{"no memory", ok(func(s *machinev1alpha1.MachineSpec) { s.Resources = &machinev1alpha1.Resources{CpuMillis: 1} }), codes.InvalidArgument, ""},
 		{"too much user data", ok(func(s *machinev1alpha1.MachineSpec) { s.UserData = make([]byte, 1<<20+1) }), codes.InvalidArgument, ""},
@@ -119,6 +143,26 @@ func TestValidateSpec(t *testing.T) {
 		if status.Code(err) != tt.code || eristatus.Reason(err) != tt.reason {
 			t.Errorf("%s: %v, want %v %q", tt.name, err, tt.code, tt.reason)
 		}
+	}
+}
+
+func TestBadHostnameLeavesNothing(t *testing.T) {
+	store, err := vmstate.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{store: store, tracker: subject.NewTracker(subject.NodeTier), locks: map[string]*machineLock{}}
+	bad := spec("")
+	bad.Hostname = "web.example"
+	r := ref("m", "machine", 1)
+	if _, err := s.CreateMachine(t.Context(), &machinev1alpha1.CreateMachineRequest{Ref: r, Mode: active, Spec: bad}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("CreateMachine with a bad hostname: %v, want InvalidArgument", err)
+	}
+	if ids, err := store.IDs(); err != nil || len(ids) != 0 {
+		t.Errorf("the refused machine left %v, %v", ids, err)
+	}
+	if subjects := s.tracker.SubjectIDs(); len(subjects) != 0 {
+		t.Errorf("the refused machine left the subjects %v", subjects)
 	}
 }
 

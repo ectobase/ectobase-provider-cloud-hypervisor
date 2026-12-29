@@ -31,6 +31,7 @@ func TestRecordRoundTrip(t *testing.T) {
 		Resources: &machinev1alpha1.Resources{CpuMillis: 1500, MemoryBytes: 256 << 20},
 		Power:     machinev1alpha1.Power_POWER_ON,
 		UserData:  []byte("#cloud-config\n"),
+		Hostname:  "web-1",
 		Volumes: []*machinev1alpha1.Volume{{Name: "root", Device: &corev1alpha1.VolumeDevice{
 			Kind: &corev1alpha1.VolumeDevice_VhostUserBlkSocket{VhostUserBlkSocket: "/run/x/vhost.sock"}}}},
 	}

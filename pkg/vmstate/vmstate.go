@@ -69,7 +69,7 @@ type Record struct {
 	Version int          `json:"version"`
 	Ref     Ref          `json:"ref"`
 	Mode    subject.Mode `json:"mode"`
-	// Spec is the machine's spec as protojson: resources and user data as
+	// Spec is the machine's spec as protojson: resources, hostname and user data as
 	// created, the desired power, and the attached interfaces and volumes.
 	// A volume never carries a connection (refused), so no credential is
 	// stored.

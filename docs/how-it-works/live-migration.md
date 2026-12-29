@@ -37,7 +37,8 @@ sequenceDiagram
 ## The connection { #connection }
 
 1. The target's daemon starts a Cloud Hypervisor that receives, and a relay. It makes a one-time token and answers with
-   the endpoint `ch-migrate://<address>:7461/<token>`.
+   the endpoint `ch-migrate://<address>:7461/<token>?guest=<checksum>&relay=3`. The checksum is of
+   [what a guest gets there](#kept), and `relay` is the version of the protocol that this relay speaks.
 2. The source's daemon starts its relay and tells the VM to send to it.
 3. The source's relay connects to port 7461 of the target and sends one line in the clear,
    `ECTOBASE-CH-MIGRATE/3 <SHA-256 of the token>`. The target's daemon hands the connection to the right relay. This is the
@@ -127,11 +128,45 @@ Afterwards the move goes to its end.
 
 ## Which hosts fit together { #migration-group }
 
-Each host reports a migration group, and ectobase moves live only within one. It is a checksum of
+A guest looks at its CPU when it boots and relies on that until it ends. So a new host has to give it the same. Each host
+reports a migration group, and ectobase moves live only within one. It is a checksum of what is in this table. Any
+difference makes another group, and between groups a VM moves offline.
 
-- the vendor, family, model, stepping and flags of the first CPU,
-- the version of Cloud Hypervisor,
-- the version of the protocol between the relays, now 3,
-- the firmware.
+| What has to be equal | What could happen otherwise | Where it is from |
+|---|---|---|
+| the CPU features that KVM offers a guest, and the size of its physical addresses | the guest uses an instruction that is not there, or has memory that the new host cannot address | KVM |
+| the feature registers `ARCH_CAPABILITIES`, `PERF_CAPABILITIES`, `DE_CFG` and `PLATFORM_INFO` | the guest does not guard against a flaw that the new CPU has | KVM |
+| the list of registers that KVM saves, and the size of the saved CPU state | a register is lost without an error, or the state does not fit | KVM |
+| KVM's setting `ignore_msrs` | an access that was ignored becomes an error in the guest | `/sys/module/kvm/parameters` |
+| the CPU's vendor, family, model and stepping | the guest works around the flaws of another CPU | `/proc/cpuinfo` |
+| the versions of Cloud Hypervisor and of the relays' protocol, now 3, and the firmware | the new host does not understand what is sent | the provider |
 
-Any difference makes another group. Between groups a VM moves offline.
+**The versions of the kernel and of the microcode are not in it.** What they change for a guest shows in KVM's answers. Two
+hosts with different kernels are in one group if KVM answers the same on both.
+
+**A host without a group** offers no live moves. Its VMs run, and move offline. That is so if
+
+- something in the table cannot be read,
+- its CPUs are not all equal, in their features, address size or microcode for example,
+- KVM cannot scale the clock (TSC) of a guest on it. The guest's clock would run wrong if it came from a host with another rate.
+
+The daemon asks only when it starts, so restart it after you change `ignore_msrs` or load a new microcode on a running host.
+It logs every part as text (`a part of the migration group`). So the logs of two hosts show why they are not in one group.
+
+### What a VM keeps { #kept }
+
+A host can come into another group while its VMs run, by an update for example. The guests go on to rely on what they found.
+So when the daemon starts a Cloud Hypervisor, it writes a checksum of what KVM and the CPU gave it, and of the version of Cloud
+Hypervisor, into the record of the VM. The endpoint of a target has the same checksum of the target. The source's daemon
+compares the two before it starts or sends anything. If they differ it refuses. The VM runs on and can move offline, and then
+it has what its new host gives.
+
+**The firmware and the relays are not in this checksum**, only in the group of the host. The guest has its firmware in its
+memory, and takes that along. When it reboots after the move, it boots the firmware of its new host. The relays are always
+those of the daemons of now, with one exception: a target that was prepared just before an update of its daemon still has the
+relay from before. So the endpoint names the version of that relay, and the source refuses if its own is another one.
+
+Cloud Hypervisor checks again at the target that no CPU feature is missing, before it sends the memory. It does not check the
+registers, the size of addresses or the CPU's model. If the addresses have another size, the move fails late, when the target
+builds the devices: the guest stands still until then, and runs on at its old host.
+[A test](../contribute.md#ci) moves guests between such hosts by force, and shows this.

@@ -5,18 +5,25 @@ package runtime
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/ectobase/ectobase/eri/eristatus"
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
+	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/version"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/guestcpu"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 )
 
 func TestGetInfo(t *testing.T) {
@@ -132,44 +139,126 @@ func TestInstanceIDIsNeverStored(t *testing.T) {
 	}
 }
 
-const cpuinfo = `processor	: 0
-vendor_id	: AuthenticAMD
-cpu family	: 25
-model		: 97
-model name	: AMD Ryzen 9 7950X3D 16-Core Processor
-stepping	: 2
-flags		: sse2 fpu vme sse2 avx2
-
-processor	: 1
-vendor_id	: AuthenticAMD
-flags		: other
-`
-
 func TestMigrationGroup(t *testing.T) {
-	cpu, err := cpuIdentity(strings.NewReader(cpuinfo))
+	parts := []guestcpu.Part{{Name: "cpuid", Value: "1.0:1,2,3,4"}, {Name: "relay", Value: "3"}}
+	g := MigrationGroup(parts)
+	if len(g) != 64 || g != MigrationGroup(parts) {
+		t.Fatalf("group %q", g)
+	}
+	for i := range parts {
+		other := slices.Clone(parts)
+		other[i].Value += "1"
+		if MigrationGroup(other) == g {
+			t.Errorf("another %s did not split the group", parts[i].Name)
+		}
+	}
+}
+
+// Each host of a test has its own answers about the CPU.
+func ofGroup(name string) func(*Config) {
+	return func(c *Config) {
+		c.GuestCPU = func() ([]guestcpu.Part, error) { return []guestcpu.Part{{Name: "cpuid", Value: name}}, nil }
+	}
+}
+
+// A host of which not everything can be known starts, runs its VMs and offers no live moves.
+func TestAHostWithoutAGroup(t *testing.T) {
+	h := newHostWith(t, certtest.NewCA(t), func(c *Config) {
+		c.GuestCPU = func() ([]guestcpu.Part, error) { return nil, errors.New("KVM does not answer") }
+	})
+	if caps := h.srv.Capabilities(); caps[CapabilityLiveMigration] != "false" || caps[CapabilityMigrationGroup] != "" {
+		t.Fatalf("capabilities %v, want no live migration and no group", caps)
+	}
+	src, dst := ref(unique("m"), unique("machine"), 1), ref(unique("m"), unique("machine"), 2)
+	h.create(t, src, active, spec(""))
+	h.wait(t, src.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	h.create(t, dst, target, spec(""))
+	if _, err := h.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: dst, AttemptId: unique("attempt")}); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), "KVM does not answer") {
+		t.Fatalf("PrepareMigration: %v, want UNSUPPORTED that says why", err)
+	}
+}
+
+// A VM keeps what its host gave it when it started. If an update of the daemon finds something else,
+// the VM does not go live to a host with the new, but still to one with the old. One that starts then
+// has the new. The firmware does not count: the guest has it in its memory. A target says itself what
+// it gives, whatever its host's label says.
+func TestAVMKeepsWhatItStartedWith(t *testing.T) {
+	h := newHostWith(t, certtest.NewCA(t), ofGroup("old"))
+	old, group := h.srv.guest, h.srv.group
+	vm := func() *machinev1alpha1.MachineRef {
+		r := ref(unique("m"), unique("machine"), 1)
+		h.create(t, r, active, spec(""))
+		h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+		return r
+	}
+	before := vm()
+	firmware, err := os.ReadFile(h.cfg.Firmware)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "vendor=AuthenticAMD\nfamily=25\nmodel=97\nstepping=2\nflags=avx2,fpu,sse2,vme\n"; cpu != want {
-		t.Fatalf("cpuIdentity = %q, want %q", cpu, want)
+	was := h.cfg.Firmware
+	h.cfg.Firmware = filepath.Join(t.TempDir(), "other.fd")
+	if err := os.WriteFile(h.cfg.Firmware, append(firmware, 0), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	g := MigrationGroup(cpu, "cloud-hypervisor v55.0.0", "2", []byte("fw"))
-	if len(g) != 64 {
-		t.Fatalf("group %q", g)
+	h.restart(t)
+	if h.srv.guest != old || h.srv.group == group {
+		t.Fatalf("with another firmware a guest gets %s, before %s, and the group is %s, before %s; want only another group", h.srv.guest, old, h.srv.group, group)
 	}
-	for _, other := range []string{
-		MigrationGroup(cpu, "cloud-hypervisor v56.0.0", "2", []byte("fw")),
-		MigrationGroup(cpu, "cloud-hypervisor v55.0.0", "2", []byte("fw2")),
-		MigrationGroup(strings.Replace(cpu, "avx2,", "", 1), "cloud-hypervisor v55.0.0", "2", []byte("fw")),
-		// Another relay protocol: the relays could not speak to each other.
-		MigrationGroup(cpu, "cloud-hypervisor v55.0.0", "3", []byte("fw")),
-	} {
-		if other == g {
-			t.Fatal("a difference did not split the group")
+	h.cfg.Firmware = was
+	ofGroup("new")(&h.cfg)
+	h.restart(t)
+	now := h.srv.guest
+	if now == old {
+		t.Fatal("other answers of KVM changed nothing")
+	}
+	after := vm()
+	dst := ref(unique("m"), unique("machine"), 2)
+	h.create(t, dst, target, spec(""))
+	resp, err := h.client.PrepareMigration(t.Context(), &machinev1alpha1.PrepareMigrationRequest{Ref: dst, AttemptId: unique("attempt")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guest, relay := migration.EndpointOffers(resp.GetEndpoint()); guest != now || relay != migration.ProtocolVersion {
+		t.Fatalf("the endpoint names %q and the relay %q, want %q and %q", guest, relay, now, migration.ProtocolVersion)
+	}
+	migrate := func(r *machinev1alpha1.MachineRef, endpoint string) error {
+		_, err := h.client.Migrate(t.Context(), &machinev1alpha1.MigrateRequest{Ref: r, AttemptId: unique("attempt"), TargetEndpoint: endpoint})
+		return err
+	}
+	refused := func(name string, r *machinev1alpha1.MachineRef, endpoint, says string) {
+		t.Helper()
+		if err := migrate(r, endpoint); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), says) {
+			t.Errorf("%s: %v, want UNSUPPORTED that says %q", name, err, says)
+		}
+		if st, err := h.cfg.Launcher.Status(t.Context(), launcher.RelayID(r.Id)); err != nil || st.State != launcher.Unknown {
+			t.Errorf("%s: the relay is %v, %v; want none", name, st, err)
 		}
 	}
-	if _, err := cpuIdentity(strings.NewReader("")); err == nil {
-		t.Fatal("an empty cpuinfo was accepted")
+	at := h.cfg.Migration.Advertise
+	for name, r := range map[string]struct {
+		vm         *machinev1alpha1.MachineRef
+		other, own string
+	}{"a VM from before": {before, now, old}, "a VM from after": {after, old, now}} {
+		own := migration.FormatEndpoint(at, "unknown", r.own)
+		refused(name+", to a host that gives something else", r.vm, migration.FormatEndpoint(at, "unknown", r.other), "was started with another CPU")
+		refused(name+", to a host that does not say", r.vm, migration.FormatEndpoint(at, "unknown", ""), "was started with another CPU")
+		// The target was prepared before an update of its daemon, and its relay is from then.
+		refused(name+", to an older relay", r.vm, strings.Replace(own, "relay="+migration.ProtocolVersion, "relay=2", 1), "prepared with a relay")
+		refused(name+", to a relay that is not named", r.vm, strings.Replace(own, "&relay="+migration.ProtocolVersion, "", 1), "prepared with a relay")
+		// Past the check: the relay starts, and nobody knows the token.
+		if err := migrate(r.vm, own); err != nil {
+			t.Errorf("%s, to a host that gives the same: %v", name, err)
+		}
+	}
+	// One of which nobody knows it moves offline only.
+	rec, err := h.srv.store.Load(after.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Guest = ""
+	if err := fits(rec, resp.GetEndpoint()); eristatus.Reason(err) != eristatus.ReasonUnsupported {
+		t.Errorf("a VM of which it is not known: %v, want UNSUPPORTED", err)
 	}
 }
 

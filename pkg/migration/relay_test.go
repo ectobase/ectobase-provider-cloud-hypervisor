@@ -45,7 +45,7 @@ func newRelayHosts(t *testing.T) *relayHosts {
 	}
 	h.scfg = RelayConfig{
 		Role: RoleSource, TLS: load(t, sh), MachineID: "m", Epoch: 1,
-		Socket: "relay.sock", Endpoint: FormatEndpoint(l.Addr().String(), tok), AcceptTimeout: 5 * time.Second, Attempt: "attempt-1",
+		Socket: "relay.sock", Endpoint: FormatEndpoint(l.Addr().String(), tok, "g"), AcceptTimeout: 5 * time.Second, Attempt: "attempt-1",
 	}
 	h.dcfg = RelayConfig{
 		Role: RoleTarget, TLS: load(t, th), MachineID: "m", Epoch: 2,
@@ -227,6 +227,71 @@ func TestSourceRelayRecordsWhyItFailed(t *testing.T) {
 	if exists(h.src, ForwardedFile) {
 		t.Fatal("complete-forwarded without a Complete")
 	}
+}
+
+// Relays of different versions do not get to talk: the router refuses a source of another version,
+// and a source that a router of another version refuses tells its VMM nothing. A VMM that got no
+// answer has sent nothing of the guest and not paused it. The token is not spent.
+func TestRelaysOfDifferentVersions(t *testing.T) {
+	for _, version := range []string{"2", "4", "30"} {
+		t.Run("a source of version "+version, func(t *testing.T) {
+			h := newRelayHosts(t)
+			c, err := net.Dial("tcp", h.l.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = c.Close() }()
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.WriteString(c, "ECTOBASE-CH-MIGRATE/"+version+" "+h.dcfg.TokenHash+"\n"); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := io.ReadAll(c); err != nil || string(got) != "ERR bad handshake\n" {
+				t.Fatalf("the router answers %q, %v", got, err)
+			}
+			if !h.l.Pending(h.dcfg.TokenHash) || exists(h.dst, ClaimedFile) {
+				t.Fatal("the token is spent")
+			}
+		})
+	}
+	t.Run("a router of another version", func(t *testing.T) {
+		h := newRelayHosts(t)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		line := make(chan string, 1)
+		go func() { // as each version does with a line that is not of its own
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = c.Close() }()
+			got, _ := readLine(c)
+			line <- got
+			_, _ = io.WriteString(c, "ERR bad handshake\n")
+		}()
+		h.scfg.Endpoint = strings.Replace(h.scfg.Endpoint, h.l.Addr().String(), ln.Addr().String(), 1)
+		h.run(t)
+		vmm := sourceVMM(t, h.src)
+		if _, err := vmm.Write(frame(cmdStart, 0)); err != nil {
+			t.Fatal(err)
+		}
+		_ = vmm.SetReadDeadline(time.Now().Add(10 * time.Second))
+		// The end may come as a reset, as nobody read the request.
+		if n, err := vmm.Read(make([]byte, 1)); n > 0 || err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("the VMM reads %d bytes, %v; want the end of the connection", n, err)
+		}
+		if err := <-h.srcRun; err == nil || !strings.Contains(err.Error(), "bad handshake") {
+			t.Fatalf("the source relay: %v", err)
+		}
+		if got := <-line; !strings.HasPrefix(got, routePrefix) {
+			t.Fatalf("the first line is %q, want it to name the version", got)
+		}
+		if exists(h.src, ForwardedFile) {
+			t.Fatal("complete-forwarded without a Complete")
+		}
+	})
 }
 
 func TestSourceRelayGivesUpOnAVMMThatNeverConnects(t *testing.T) {

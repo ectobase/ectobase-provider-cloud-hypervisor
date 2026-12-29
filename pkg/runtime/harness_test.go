@@ -27,6 +27,7 @@ import (
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/certtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/eritest"
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/guestcpu"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 )
@@ -123,6 +124,8 @@ func newHostWith(t *testing.T, ca *certtest.CA, mod func(*Config)) *host {
 		GracefulStopTimeout: 3 * time.Second,
 		// The tests' block_paths are files in /tmp.
 		WritablePaths: []string{"/tmp"},
+		// Live moves also on a machine that is not fit for them. guestcpu's test asks its KVM.
+		GuestCPU: func() ([]guestcpu.Part, error) { return []guestcpu.Part{{Name: "cpuid", Value: "test"}}, nil },
 	}}
 	if ca != nil {
 		name := unique("host")

@@ -121,6 +121,9 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	if err := s.checkVMMVersion(ctx, id); err != nil {
 		return nil, err
 	}
+	if err := fits(rec, endpoint); err != nil {
+		return nil, err
+	}
 	conf, _, err := s.cfg.Migration.Files.Load()
 	if err != nil {
 		return nil, unavailable("%v", err)
@@ -162,6 +165,26 @@ func (s *Server) Migrate(ctx context.Context, req *machinev1alpha1.MigrateReques
 	}
 	s.goBackground("send/"+id, func(ctx context.Context) { s.send(ctx, id) })
 	return &machinev1alpha1.MigrateResponse{Migration: migrationStatus(rec.Migration)}, nil
+}
+
+// fits checks that the host behind endpoint gives rec's guest what it was started with, and that
+// the relays understand each other. Core compares the hosts' groups, which is not enough. This host
+// may have got another group since the VM started, by an update of the daemon or of KVM's settings,
+// but the guest relies on what it found then. A host that was restarted keeps its old label until its
+// daemon has answered. And a target that was prepared before an update of its daemon has a relay
+// from before it, which only the endpoint tells. As for a guest that does not run (checkRunning), the
+// answer is UNSUPPORTED, before anything is started or sent.
+func fits(rec *vmstate.Record, endpoint string) error {
+	guest, relay := migration.EndpointOffers(endpoint)
+	switch {
+	case relay != migration.ProtocolVersion:
+		return eristatus.Unsupported("machine %s: the target was prepared with a relay of protocol %q, and this host's is of %q", rec.Ref.ID, relay, migration.ProtocolVersion)
+	case rec.Guest == "":
+		return eristatus.Unsupported("machine %s was started on a host without a migration group, so nobody knows what its guest relies on; it can move offline only", rec.Ref.ID)
+	case rec.Guest != guest:
+		return eristatus.Unsupported("machine %s was started with another CPU, KVM or Cloud Hypervisor (%s) than the target has (%q), and its guest relies on that; it can move offline only", rec.Ref.ID, rec.Guest, guest)
+	}
+	return nil
 }
 
 // checkRunning checks that rec's guest runs, for Migrate. A machine that

@@ -82,6 +82,12 @@ test-vm-paused-receive: ## Run the paused receive across two hosts (test/pausedr
 	$(GO) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime ./cmd/ectobase-ch-relay
 	ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) vmtest vm-paused-receive
 
+.PHONY: test-vm-other-cpu
+test-vm-other-cpu: ## Ask hosts with different CPUs for their migration groups, and move a guest between them by force, in NixOS VMs (needs /dev/kvm, no root)
+	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
+	$(GO) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime ./cmd/ectobase-ch-relay
+	ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) vmtest vm-other-cpu
+
 .PHONY: spike
 spike: ## Show that a vhost-user-blk disk loses a request in a live migration (expected to fail)
 	hack/spike/vhost-user-blk-migration.sh

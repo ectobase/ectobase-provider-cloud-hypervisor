@@ -22,6 +22,7 @@ make test-integration         # the same, but a missing thing is a failure
 make test-vm                  # two hosts and Ceph in VMs: live, cancelled and offline moves
 make test-vm-paused-receive   # two hosts in VMs: a guest that arrives runs only after Promote
 make test-vm-durable-writes   # two hosts and Ceph in VMs: storage that does not answer
+make test-vm-other-cpu        # four hosts in VMs with different CPUs and kernels: their groups, and moves by force
 ```
 
 `make test` takes `testargs`, for example `testargs=-count=1`.
@@ -40,7 +41,8 @@ VM, in which the runtime runs as root on the system's own systemd. `nix/vmtest` 
 | the chart | `make chart-golden`, and read the diff |
 | a page | `nix run .#docs-serve` to see it, and `nix build .#docs` to check the links |
 | the host bundle or the image | `make test-images` |
-| `pkg/migration`, or how a VM is started or stopped | the three `test-vm` targets |
+| `pkg/migration`, or how a VM is started or stopped | the first three `test-vm` targets |
+| `pkg/guestcpu`, or the version of Cloud Hypervisor | `make test-vm-other-cpu` |
 
 ## What CI runs { #ci }
 
@@ -53,6 +55,7 @@ all but these, which run once a week and [by hand](https://ectobase.dev/contribu
 | `vm-paused` | `make test-vm-paused-receive` | 1 minute, 3 GB |
 | `vm-durable` | `make test-vm-durable-writes` | 35 minutes, 8 GB |
 | `vm-krbd` | `make spike-krbd`: Cloud Hypervisor without this runtime moves a guest with a Ceph disk | 4 minutes, up to 7 GB |
+| `vm-cpu` | `make test-vm-other-cpu` | 1 minute, 4 GB. **Not on GitHub**, see below |
 
 These are [tests with several machines](https://ectobase.dev/contribute/vm-tests/). On your machine the hosts are NixOS
 VMs, and on GitHub they are containers. `VMTEST_MACHINES=containers make ci GROUP=vm-e2e` runs one as GitHub does, in a VM.
@@ -61,7 +64,12 @@ VMs, and on GitHub they are containers. `VMTEST_MACHINES=containers make ci GROU
 kernels, each with its own KVM and clock. Every check of the tests runs in both. Each mapped disk has a Ceph client of its
 own, also on one kernel, so which host holds the lock, and that an old host is cut off, is tested in CI too.
 
-**Run all four with VMs before a release, and before you change how VMs move:** `make ci GROUP=vm-e2e`, and the others. It
+**`vm-cpu` runs on your machine only.** Its hosts have different CPUs, and containers all have that of the runner. On GitHub
+the group says so with a warning, and tests nothing. The processor has to have AVX2 and physical addresses of more than 40
+bits. One host has a newer kernel. Whether that puts it into another [group](how-it-works/live-migration.md#migration-group)
+depends on the processor, so the log says it and nothing checks it.
+
+**Run all five with VMs before a release, and before you change how VMs move:** `make ci GROUP=vm-e2e`, and the others. It
 works with both kinds of processor.
 
 **One test never runs in CI:** `make spike` moves a VM with a vhost-user-blk disk between two Cloud Hypervisors. It is

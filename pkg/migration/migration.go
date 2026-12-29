@@ -14,7 +14,7 @@
 //
 // The target host's provider runs the router (Listener) on the host's one
 // migration port. The endpoint PrepareMigration returns is
-// ch-migrate://<host:port>/<token>. The source relay connects and sends,
+// ch-migrate://<host:port>/<token>?guest=<what a guest gets there>&relay=3. The source relay connects and sends,
 // in the clear, "ECTOBASE-CH-MIGRATE/3 <sha256 of the token, hex>\n"; the
 // router hands the connection, by descriptor, to the target relay that
 // hash names (or answers "ERR <reason>\n" and closes). The target relay
@@ -54,7 +54,10 @@ const Scheme = "ch-migrate"
 // ProtocolVersion is the relays' protocol: the route line, the token
 // handshake (token, machine and attempt), the paused completion and the
 // markers. Two hosts whose relays speak different versions cannot migrate
-// between them, so it is part of the migration group.
+// between them, so it is part of the migration group. The router refuses a
+// source of another version. It cannot speak for a target relay from before
+// an update of the provider, which still waits, so the endpoint names the
+// version of that one (FormatEndpoint).
 const ProtocolVersion = "3"
 
 // routePrefix starts the line that routes a connection; handshake starts
@@ -86,9 +89,28 @@ func HashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// FormatEndpoint is the endpoint of token at the listener hostport.
-func FormatEndpoint(hostport, token string) string {
-	return (&url.URL{Scheme: Scheme, Host: hostport, Path: "/" + token}).String()
+// guestKey and relayKey name in an endpoint what the target gives a guest, and the protocol
+// that its relay speaks.
+const (
+	guestKey = "guest"
+	relayKey = "relay"
+)
+
+// FormatEndpoint is the endpoint of token at the listener hostport of a host that gives its
+// guests what guest says, with a relay of this ProtocolVersion.
+func FormatEndpoint(hostport, token, guest string) string {
+	return (&url.URL{Scheme: Scheme, Host: hostport, Path: "/" + token,
+		RawQuery: url.Values{guestKey: {guest}, relayKey: {ProtocolVersion}}.Encode()}).String()
+}
+
+// EndpointOffers is what the target behind endpoint gives a guest, and the protocol of its
+// relay, each "" if endpoint does not say so.
+func EndpointOffers(endpoint string) (guest, relay string) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "", ""
+	}
+	return u.Query().Get(guestKey), u.Query().Get(relayKey)
 }
 
 // ParseEndpoint splits an endpoint into its listener and its token.

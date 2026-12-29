@@ -177,6 +177,13 @@ func (s *Server) realize(ctx context.Context, rec *vmstate.Record) error {
 	case rec.Created:
 		return nil
 	default:
+		// Before the VMM starts: this holds for as long as it runs.
+		if rec.Guest != s.guest {
+			rec.Guest = s.guest
+			if err := s.store.Save(rec); err != nil {
+				return unavailable("saving machine %s: %v", id, err)
+			}
+		}
 		if err := s.startUnit(ctx, id, spec); err != nil {
 			return unavailable("starting machine %s: %v", id, err)
 		}

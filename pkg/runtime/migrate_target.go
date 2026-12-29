@@ -43,6 +43,9 @@ func (s *Server) refuseLive(spec *machinev1alpha1.MachineSpec) error {
 	if s.vmmVersion != PinnedVMM {
 		return eristatus.Unsupported("live migration is unavailable on this host: it runs %q, and the paused receive is implemented for %q only", s.vmmVersion, PinnedVMM)
 	}
+	if s.group == "" {
+		return eristatus.Unsupported("live migration is unavailable on this host: it has no migration group (%s)", s.noGroup)
+	}
 	if why := s.freezerProblem(); why != "" {
 		return eristatus.Unsupported("live migration is unavailable on this host: the cgroup freezer does not work (%s)", why)
 	}
@@ -210,6 +213,7 @@ func (s *Server) PrepareMigration(ctx context.Context, req *machinev1alpha1.Prep
 	if err := migration.BindAttempt(dir, attempt); err != nil {
 		return nil, unavailable("machine %s: %v", id, err)
 	}
+	rec.Guest = s.guest
 	if err := s.startUnit(ctx, id, spec); err != nil {
 		return nil, unavailable("starting machine %s: %v", id, err)
 	}
@@ -251,7 +255,7 @@ func (s *Server) PrepareMigration(ctx context.Context, req *machinev1alpha1.Prep
 		return nil, unavailable("%v", err)
 	}
 	rec.Receive = &vmstate.Receive{
-		Endpoint:  migration.FormatEndpoint(s.cfg.Migration.Advertise, token),
+		Endpoint:  migration.FormatEndpoint(s.cfg.Migration.Advertise, token, s.guest),
 		Expires:   time.Now().Add(s.cfg.Migration.TokenTTL).UTC(),
 		AttemptID: attempt,
 	}

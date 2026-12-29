@@ -166,5 +166,7 @@ memory, and takes that along. When it reboots after the move, it boots the firmw
 those of the daemons of now, with one exception: a target that was prepared just before an update of its daemon still has the
 relay from before. So the endpoint names the version of that relay, and the source refuses if its own is another one.
 
-Cloud Hypervisor checks again at the target that no CPU feature is missing. It does not check the registers, the size of
-addresses or the CPU's model.
+Cloud Hypervisor checks again at the target that no CPU feature is missing, before it sends the memory. It does not check the
+registers, the size of addresses or the CPU's model. If the addresses have another size, the move fails late, when the target
+builds the devices: the guest stands still until then, and runs on at its old host.
+[A test](../contribute.md#ci) moves guests between such hosts by force, and shows this.

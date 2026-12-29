@@ -86,6 +86,25 @@
           hostModule = { virtualisation.cores = 4; };
           testScript = builtins.readFile ./nix/vmtest/paused-receive.py;
         };
+        # Hosts with different CPUs and kernels: the groups that they are in, and what Cloud Hypervisor
+        # does with a guest that is moved between them all the same. The last -cpu counts.
+        checks.vm-other-cpu = vmtest.mkTest {
+          name = "other-cpu";
+          withCeph = false;
+          needsVMs = "each host has another CPU, and one has another kernel";
+          hosts = [ "hostA" "noavx2" "narrow" "newer" ];
+          perHost = {
+            hostA.virtualisation.qemu.options = [ "-cpu max,+invtsc" ];
+            noavx2.virtualisation.qemu.options = [ "-cpu max,+invtsc,-avx2" ];
+            narrow.virtualisation.qemu.options = [ "-cpu max,+invtsc,host-phys-bits=off,phys-bits=40" ];
+            # Its KVM scales the clock of a guest only with invtsc.
+            newer = {
+              virtualisation.qemu.options = [ "-cpu max,+invtsc" ];
+              boot.kernelPackages = pkgs.linuxPackages_latest;
+            };
+          };
+          testScript = builtins.readFile ./nix/vmtest/other-cpu.py;
+        };
         # The durable writes and the drain at the pause (test/durablewrites).
         checks.vm-durable-writes = vmtest.mkTest {
           name = "durable-writes";

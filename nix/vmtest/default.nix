@@ -5,8 +5,8 @@
 # hosts ("hostA", "hostB", …) on one network. What a test is, and how it runs, is core's
 # (lib.vmtest, https://ectobase.dev/contribute/vm-tests/).
 #
-# mkTest { name; hosts ? [ "hostA" "hostB" ]; hostModule ? {}; withCeph ? true; testScript; }
-# is a test with these hosts; hostModule is more of their configuration. The script's prelude
+# mkTest { name; hosts ? [ "hostA" "hostB" ]; hostModule ? {}; perHost ? {}; withCeph ? true; needsVMs ? null; testScript; }
+# is a test with these hosts; hostModule is more of their configuration, and perHost.NAME of one. The script's prelude
 # (prelude.py; ceph.py with the Ceph node; ch.py) defines ceph_ready(), the cloud-hypervisor helpers
 # and more. ceph-test-bootstrap.sh is a copy of provider-ceph's hack/ceph-test/ceph-test-bootstrap.sh,
 # and the Ceph node and prelude.py with ceph.py match provider-ceph's nix/vmtest: a flake cannot take
@@ -51,11 +51,11 @@ let
   };
 in
 {
-  mkTest = { name, hosts ? [ "hostA" "hostB" ], hostModule ? { }, withCeph ? true, testScript }:
+  mkTest = { name, hosts ? [ "hostA" "hostB" ], hostModule ? { }, perHost ? { }, withCeph ? true, needsVMs ? null, testScript }:
     vmtest.mkTest {
-      inherit pkgs name;
+      inherit pkgs name needsVMs;
       machines = lib.optionalAttrs withCeph { ceph = cephNode; }
-        // lib.genAttrs hosts (_: { imports = [ hostNode hostModule ]; });
+        // lib.genAttrs hosts (host: { imports = [ hostNode hostModule (perHost.${host} or { }) ]; });
       testScript = builtins.readFile ./prelude.py + "\n" + lib.optionalString withCeph (builtins.readFile ./ceph.py + "\n")
         + builtins.readFile ./ch.py + "\n" + testScript;
     };

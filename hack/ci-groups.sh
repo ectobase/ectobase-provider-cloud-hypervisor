@@ -6,7 +6,7 @@
 # runs those with draft. A ready one and main run those with ready too. Once a week main runs all,
 # those with weekly too. After the minutes the job is stopped.
 #
-# The groups vm-* are weekly, as they are slow. On a laptop with 4 CPUs they take 3, 1, 35 and 4 minutes,
+# The groups vm-* are weekly, as they are slow. On a laptop with 4 CPUs they take 3, 1, 35, 4 and 1 minutes,
 # and at most 8 GB of memory. Their machines are VMs, and containers on a hosted runner.
 # shellcheck disable=SC2034 # hack/ci.sh reads it
 groups='
@@ -19,6 +19,7 @@ vm-e2e       weekly  60  two hosts and Ceph in VMs: live, cancelled and offline 
 vm-paused    weekly  60  two hosts in VMs: a guest that arrives runs only after Promote
 vm-durable   weekly  120 two hosts and Ceph in VMs: storage that does not answer, and writes that are done
 vm-krbd      weekly  60  two hosts and Ceph in VMs: Cloud Hypervisor alone moves a guest with a krbd disk
+vm-cpu       weekly  30  four hosts with different CPUs and kernels in VMs: their groups, and moves by force. Not on GitHub
 '
 
 # A test whose environment is missing fails here instead of being skipped.
@@ -44,3 +45,12 @@ run_vm_e2e() { make test-vm; }
 run_vm_paused() { make test-vm-paused-receive; }
 run_vm_durable() { make test-vm-durable-writes; }
 run_vm_krbd() { make spike-krbd; }
+# Containers have the CPU and the kernel of the runner. With VMs as hosts, those on them would be three
+# levels deep on a hosted runner, which is too slow.
+run_vm_cpu() {
+  if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+    warn "Not tested" "vm-cpu needs hosts with CPUs of their own: run make ci GROUP=vm-cpu on another machine before a release"
+    return
+  fi
+  make test-vm-other-cpu
+}

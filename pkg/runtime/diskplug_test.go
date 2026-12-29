@@ -5,8 +5,11 @@ package runtime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -71,7 +75,10 @@ func (h *host) between(t *testing.T, id string, b *betweenAPI) (remove func()) {
 
 func (b *betweenAPI) serve(daemon net.Conn, socket string) {
 	defer func() { _ = daemon.Close() }()
-	req, err := http.ReadRequest(bufio.NewReader(daemon))
+	// A tap comes as a descriptor beside the request.
+	from := &rightsConn{UnixConn: daemon.(*net.UnixConn)}
+	defer func() { _ = from.close() }()
+	req, err := http.ReadRequest(bufio.NewReader(from))
 	if err != nil {
 		return
 	}
@@ -86,7 +93,11 @@ func (b *betweenAPI) serve(daemon net.Conn, socket string) {
 	defer func() { _ = vmm.Close() }()
 	// The VMM sees it when the daemon is gone.
 	go func() { _, _ = daemon.Read(make([]byte, 1)); _ = vmm.Close() }()
-	if err := req.Write(vmm); err != nil {
+	var out bytes.Buffer
+	if err := req.Write(&out); err != nil {
+		return
+	}
+	if _, _, err := vmm.(*net.UnixConn).WriteMsgUnix(out.Bytes(), from.rights(), nil); err != nil {
 		return
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(vmm), req)
@@ -101,6 +112,43 @@ func (b *betweenAPI) serve(daemon net.Conn, socket string) {
 		b.change(endpoint, resp)
 	}
 	_ = resp.Write(daemon)
+}
+
+// rightsConn keeps the descriptors that come with what is read.
+type rightsConn struct {
+	*net.UnixConn
+	fds []int
+}
+
+func (c *rightsConn) Read(p []byte) (int, error) {
+	oob := make([]byte, 1024)
+	n, oobn, _, _, err := c.ReadMsgUnix(p, oob)
+	if err == nil && n == 0 && len(p) > 0 {
+		err = io.EOF
+	}
+	if msgs, perr := unix.ParseSocketControlMessage(oob[:oobn]); perr == nil {
+		for _, m := range msgs {
+			if fds, rerr := unix.ParseUnixRights(&m); rerr == nil {
+				c.fds = append(c.fds, fds...)
+			}
+		}
+	}
+	return n, err
+}
+
+func (c *rightsConn) rights() []byte {
+	if len(c.fds) == 0 {
+		return nil
+	}
+	return unix.UnixRights(c.fds...)
+}
+
+func (c *rightsConn) close() error {
+	var errs []error
+	for _, fd := range c.fds {
+		errs = append(errs, unix.Close(fd))
+	}
+	return errors.Join(errs...)
 }
 
 // firmwareVM is a running machine of the firmware alone, which never ejects a device.

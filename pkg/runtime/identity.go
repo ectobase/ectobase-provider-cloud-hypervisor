@@ -82,8 +82,9 @@ func (s *Server) Capabilities() map[string]string {
 	caps := map[string]string{
 		CapabilityDeviceKinds: corev1alpha1.DeviceKind_DEVICE_KIND_TAP.String() + "," + corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER.String(),
 		// An AttachVolume is ordered by its number (vmstate.Record.VolumeOrder),
-		// and a repeat asks the VMM what became of the call before.
-		capability.SafeRetry: capability.SafeRetryAttachVolume,
+		// a detached interface stays on record (DetachedInterfaces), and a repeat asks
+		// the VMM what became of the call before.
+		capability.SafeRetry: capability.SafeRetryAttachVolume + "," + capability.SafeRetryAttachInterface,
 	}
 	switch {
 	case s.cfg.Migration != nil && (s.freezerProblem() != "" || s.vmmVersion != PinnedVMM):

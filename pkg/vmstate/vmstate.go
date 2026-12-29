@@ -105,6 +105,10 @@ type Record struct {
 	// anything else is done for it: an AttachVolume with a lower one was sent
 	// before, and is refused.
 	VolumeOrder uint64 `json:"volumeOrder,omitempty"`
+	// DetachedInterfaces are the attachment_ids that a DetachInterface named, each
+	// written before anything else is done for it: an AttachInterface of one was sent
+	// before, and is refused. They go with the record.
+	DetachedInterfaces []string `json:"detachedInterfaces,omitempty"`
 	// Attaching are the devices being hot-plugged: the attachment_id by the
 	// VMM id. Each is written before the device is plugged and goes once the
 	// spec has the interface or volume: after a crash between the two, it says

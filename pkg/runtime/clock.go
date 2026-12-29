@@ -50,6 +50,7 @@ func (s *Server) forgetClock(id string) {
 	s.clockMu.Lock()
 	defer s.clockMu.Unlock()
 	delete(s.clocks, id)
+	delete(s.monitorEnds, id)
 }
 
 // clock is machine id's clock bound, improved by its events now.

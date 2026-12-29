@@ -79,6 +79,30 @@ itself, and encryption at rest.
     device. A file has to be visible to the daemon, or it is opened the wrong way. That is why the chart mounts every
     directory of `vm-writable-paths` into the pod.
 
+### Did the guest find a new device? { #driver-activation }
+
+A running VM can have a device that its guest has yet to find. For a disk on a block path or a network card
+on a tap, the pinned Cloud Hypervisor reports `virtio-device.activated` in `events.json` when the guest driver
+activates it. The daemon reports that observation to the host under the device's ERI attachment ID. After
+30 seconds from a successful live add without that event, it can report that it has seen no activation yet.
+An event can be lost. Even a disk in use can give this hint.
+
+The daemon records the position in the event file **before** asking for the add. The guest may be faster than
+the answer. It keeps that position and the time of the first confirmation in `state.json`, so a repeated call or
+a daemon restart does not start the wait again. When a name is reused it needs the old device's removal in the
+log before the new add. Otherwise a late event might name the wrong disk or card.
+
+A boot or a promotion establishes the starting position. A VM adopted from an older daemon has no such
+position and produces no observations until its next boot or promotion. A new boot must reach the monitor
+before the daemon watches a new add. The daemon keeps the last complete read in memory and saves a checkpoint
+with each plug or removal. After a restart it checks against the last saved position. It cannot detect the loss
+of events that never reached that checkpoint.
+
+The daemon leaves out boot devices, devices that came with a live move, vhost-user devices and observations
+during a handover. It can also leave out an observation when the history is uncertain, for example if the
+log is incomplete, has been replaced or exceeds 1 MiB. A fresh boot starts a fresh history. The daemon never
+uses these hints to decide which devices to add or remove, when to move a VM or when to stop it.
+
 ### Writes that are done { #durable-writes }
 
 For each VM the daemon reports `durable_writes`: whether a write that the guest was told is done is at the storage, even

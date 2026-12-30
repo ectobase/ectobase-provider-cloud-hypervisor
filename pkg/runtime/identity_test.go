@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ectobase/ectobase/eri/capability"
 	"github.com/ectobase/ectobase/eri/eristatus"
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
@@ -25,6 +26,12 @@ import (
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/migration"
 )
+
+func TestGuestHostnameCapability(t *testing.T) {
+	if got := new(Server).Capabilities()[capability.GuestHostname]; got != "true" {
+		t.Fatalf("guest hostname capability = %q, want true", got)
+	}
+}
 
 func TestGetInfo(t *testing.T) {
 	live, off := newHost(t, certtest.NewCA(t)), newHost(t, nil)
@@ -40,7 +47,8 @@ func TestGetInfo(t *testing.T) {
 		}
 		caps := info.GetCapabilities()
 		if info.GetProvider() != version.Provider || info.GetContractVersion() != "v1alpha1" ||
-			caps[CapabilityLiveMigration] != tt.live || caps[CapabilityDeviceKinds] != "DEVICE_KIND_TAP,DEVICE_KIND_VHOST_USER" {
+			caps[CapabilityLiveMigration] != tt.live || caps[CapabilityDeviceKinds] != "DEVICE_KIND_TAP,DEVICE_KIND_VHOST_USER" ||
+			caps[capability.GuestHostname] != "true" {
 			t.Fatalf("GetInfo = %v", info)
 		}
 		group, ok := caps[CapabilityMigrationGroup]

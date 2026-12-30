@@ -25,8 +25,8 @@ import (
 // CreateMachine acquires the machine and, for an ACTIVE one, brings its
 // VM up; a MIGRATION_TARGET waits for PrepareMigration. The identity is
 // ref, mode and resources: a repeated Create returns the current machine, and
-// resumes a Create that a crash interrupted. Its user data, power, interfaces
-// and volumes are not looked at: those of the first Create stay.
+// resumes a Create that a crash interrupted. Its hostname, user data, power,
+// interfaces and volumes are not looked at: those of the first Create stay.
 func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateMachineRequest) (*machinev1alpha1.CreateMachineResponse, error) {
 	ref := req.GetRef()
 	if err := checkRef(ref); err != nil {
@@ -55,8 +55,8 @@ func (s *Server) CreateMachine(ctx context.Context, req *machinev1alpha1.CreateM
 		if s.deletedElsewhere(ref) {
 			return nil, eristatus.Conflict("machine %s was deleted and can't be created again", ref.GetId())
 		}
-		// Only a new machine's user data and devices are checked; those of a
-		// repeated Create are ignored (validateIdentity).
+		// Only a new machine's hostname, user data and devices are checked;
+		// those of a repeated Create are ignored (validateIdentity).
 		if err := validateNew(spec); err != nil {
 			return nil, err
 		}

@@ -71,13 +71,15 @@ func (s *Server) registerIdentity(g *grpc.Server) {
 }
 
 // Capabilities are the endpoint's capabilities: the network device kinds
-// it plugs, the calls that are safe to repeat and, with live migration enabled, live migration, its durable
+// it plugs, its guest hostname support, the calls that are safe to repeat and, with live migration enabled,
+// live migration, its durable
 // cancellation of attempts, its paused receive, and the migration group.
 // A host that has no group (hostGroup), whose cgroup freezer does not work, or whose VMM
 // is not PinnedVMM, reports live migration "false" and no migration group.
 func (s *Server) Capabilities() map[string]string {
 	caps := map[string]string{
-		CapabilityDeviceKinds: corev1alpha1.DeviceKind_DEVICE_KIND_TAP.String() + "," + corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER.String(),
+		capability.GuestHostname: "true",
+		CapabilityDeviceKinds:    corev1alpha1.DeviceKind_DEVICE_KIND_TAP.String() + "," + corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER.String(),
 		// An AttachVolume is ordered by its number (vmstate.Record.VolumeOrder),
 		// a detached interface stays on record (DetachedInterfaces), and a repeat asks
 		// the VMM what became of the call before.

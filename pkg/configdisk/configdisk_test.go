@@ -48,7 +48,7 @@ func TestDetect(t *testing.T) {
 func TestNoCloud(t *testing.T) {
 	dir := t.TempDir()
 	ud := []byte("#cloud-config\nhostname: web\n")
-	meta := Meta{InstanceID: "m-1", Hostname: "m-1"}
+	meta := Meta{InstanceID: "m-1", Hostname: "web"}
 	a, b := filepath.Join(dir, "a.img"), filepath.Join(dir, "b.img")
 	if err := (Builder{}).Build(t.Context(), a, ud, meta); err != nil {
 		t.Fatal(err)
@@ -65,7 +65,7 @@ func TestNoCloud(t *testing.T) {
 	if got := mtools(t, "mtype", "-i", a, "::user-data"); got != string(ud) {
 		t.Fatalf("user-data = %q", got)
 	}
-	if got := mtools(t, "mtype", "-i", a, "::meta-data"); got != "instance-id: \"m-1\"\nlocal-hostname: \"m-1\"\n" {
+	if got := mtools(t, "mtype", "-i", a, "::meta-data"); got != "instance-id: \"m-1\"\nlocal-hostname: \"web\"\n" {
 		t.Fatalf("meta-data = %q", got)
 	}
 	if got := mtools(t, "mlabel", "-i", a, "-s", "::"); !strings.Contains(got, "Volume label is cidata") {

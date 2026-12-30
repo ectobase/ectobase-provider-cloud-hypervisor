@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -31,6 +32,8 @@ import (
 // the guest's I/O hangs: such machines migrate offline only. Ceph volumes
 // come as krbd block_paths, which live-migrate.
 const vhostUserBlkLiveMigration = false
+
+var validGuestHostname = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
 
 // The files of a machine's directory, the VMM's working directory. The VM
 // config names them relatively, so a migration target, whose directory
@@ -130,7 +133,7 @@ func validateInterface(i *machinev1alpha1.Interface) error {
 }
 
 // validateSpec checks a new machine's CreateMachine spec: its identity and
-// power (validateIdentity), its user data and its devices.
+// power (validateIdentity), its hostname, user data and devices.
 func validateSpec(spec *machinev1alpha1.MachineSpec) error {
 	if err := validateIdentity(spec); err != nil {
 		return err
@@ -140,7 +143,7 @@ func validateSpec(spec *machinev1alpha1.MachineSpec) error {
 
 // validateIdentity checks what a repeated CreateMachine is checked for:
 // the power, and the identity's resources. A repeated Create that differs only
-// in user data, power, interfaces or volumes succeeds (ERI spec §7.6), so its
+// in hostname, user data, power, interfaces or volumes succeeds (ERI spec §7.6), so its
 // devices are never looked at: a source whose machine migrated away sends its
 // volumes' native connections, which it no longer stages
 // (computelet.MigratedAway).
@@ -154,9 +157,12 @@ func validateIdentity(spec *machinev1alpha1.MachineSpec) error {
 	return nil
 }
 
-// validateNew checks what only a new machine is checked for: its user data,
-// volumes and interfaces.
+// validateNew checks what only a new machine is checked for: its hostname,
+// user data, volumes and interfaces.
 func validateNew(spec *machinev1alpha1.MachineSpec) error {
+	if name := spec.GetHostname(); name != "" && !validGuestHostname.MatchString(name) {
+		return status.Error(codes.InvalidArgument, "hostname must be one DNS-1123 label of at most 63 characters")
+	}
 	if n := len(spec.GetUserData()); n > configdisk.MaxUserData {
 		return status.Errorf(codes.InvalidArgument, "user_data is %d bytes, more than %d", n, configdisk.MaxUserData)
 	}

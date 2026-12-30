@@ -42,6 +42,7 @@ kubectl --context cell-a -n ectobase-system logs deployment/<release>-machinerun
 
 | You see | Why | What to do |
 |---|---|---|
+| A new disk or card is attached but the runtime has seen no [driver activation](../how-it-works/index.md#driver-activation) | The guest may have missed the device, or the event may have been lost | Look for its serial number or MAC address inside the guest. If absent, check the driver and ask the guest to scan again. Never unplug a disk on this hint alone. |
 | A disk is not taken away: "the guest has not ejected it yet" | the guest still uses it, or has no PCI hot-plug | Unmount it in the guest, or power the Machine off |
 | "no free PCI slot" | the VM has 29 volumes and interfaces already | Take one away |
 | A power off takes a minute | the guest does not act on the power button | [What the guest has to bring](../use.md#guest) |

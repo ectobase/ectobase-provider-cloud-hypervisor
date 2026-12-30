@@ -297,6 +297,7 @@ func (s *Server) observe(ctx context.Context, rec *vmstate.Record) *machinev1alp
 			m.State = machinev1alpha1.MachineState_MACHINE_STATE_PENDING
 		}
 	}
+	s.reportActivation(rec, m, info)
 	// The devices are the record's: a hot-removed one stays in it until
 	// the guest ejected it and the detach finished.
 	return m

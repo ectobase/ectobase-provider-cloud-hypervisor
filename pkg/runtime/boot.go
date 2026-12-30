@@ -37,8 +37,12 @@ import (
 // was given up is recorded first.
 func (s *Server) load(id string) (*vmstate.Record, error) {
 	rec, err := s.store.Load(id)
-	if err != nil || rec.Booting == nil {
+	if err != nil {
 		return rec, err
+	}
+	if rec.Booting == nil {
+		s.restoreDriverPosition(rec)
+		return rec, nil
 	}
 	if booted, _ := s.bootOutcome(rec); booted {
 		if err := s.noteBooted(rec); err != nil {
@@ -49,6 +53,10 @@ func (s *Server) load(id string) (*vmstate.Record, error) {
 }
 
 func (s *Server) noteBooted(rec *vmstate.Record) error {
+	rec.DriverBoots++
+	if rec.Booting != nil && rec.Booting.EventsFrom >= 0 {
+		s.beginDriverHistory(rec)
+	}
 	rec.Booted, rec.Booting = true, nil
 	return s.store.Save(rec)
 }
@@ -97,9 +105,21 @@ func (s *Server) boot(ctx context.Context, c *chapi.Client, rec *vmstate.Record)
 		}
 		return unavailable("machine %s is not booted yet: %v", rec.Ref.ID, err)
 	}
+	// The devices carried into this boot are its boot devices, even
+	// when the monitor has not written the new boot events yet.
+	rec.DriverWatches, rec.DriverHistory = nil, chapi.EventPosition{}
 	rec.BootWaits, rec.Booting = false, &vmstate.Booting{EventsFrom: -1}
 	if events, err := chapi.ReadAllEvents(filepath.Join(s.store.Dir(rec.Ref.ID), eventsFile)); err == nil {
 		rec.Booting.EventsFrom = len(events)
+		// The guest may also reboot on its own. Count every earlier boot
+		// already visible, and remember successful calls still in the queue.
+		seen := 0
+		for _, e := range events {
+			if chapi.IsBoot(e.Source, e.Event) {
+				seen++
+			}
+		}
+		rec.DriverBoots = max(rec.DriverBoots, seen)
 	}
 	if err := s.store.Save(rec); err != nil {
 		return unavailable("saving machine %s: %v", rec.Ref.ID, err)

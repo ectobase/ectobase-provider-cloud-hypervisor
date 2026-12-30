@@ -602,6 +602,7 @@ func (s *Server) promoteReceived(ctx context.Context, rec *vmstate.Record) (*mac
 	rec.Created, rec.Booted = true, true
 	rec.Mode = subject.Active
 	r.State = vmstate.Promoted
+	s.beginDriverHistory(rec)
 	if err := s.store.Save(rec); err != nil {
 		return nil, unavailable("saving machine %s: %v", id, err)
 	}

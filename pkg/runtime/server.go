@@ -159,11 +159,17 @@ type Server struct {
 	// a machine's lock, then attemptsMu.
 	attemptsMu sync.Mutex
 	attempts   map[string]string
+	// Tests set activationNow to advance the grace without sleeping.
+	activationNow func() time.Duration
+
 	// clocks are, by machine, an upper bound of the origin of its VMM's
 	// event-monitor clock (clock.go). Lock order: a machine's lock, then
 	// clockMu.
 	clockMu sync.Mutex
 	clocks  map[string]time.Time
+	// monitorEnds remembers the last complete read of each VMM's monitor.
+	// Also guarded by clockMu.
+	monitorEnds map[string]chapi.EventPosition
 	// noFreezer, when set, is why the cgroup freezer does not work for
 	// this host's units: live migration, enabled, is unavailable then,
 	// until a retried check succeeds (retryFreezer). Guarded by freezerMu.

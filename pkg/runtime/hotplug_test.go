@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,15 @@ import (
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/internal/chtest"
 	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/launcher"
 )
+
+// A later activation cannot excuse a warning for an ordinary live add.
+func driverReady(t *testing.T, name string, got machinev1alpha1.GuestActivation) bool {
+	t.Helper()
+	if got == silent {
+		t.Fatalf("no activation for %s", name)
+	}
+	return got == activated
+}
 
 func TestHotPlug(t *testing.T) {
 	h := newHost(t, nil)
@@ -54,6 +64,13 @@ func TestHotPlug(t *testing.T) {
 	// disk is vda, the config disk vdb.
 	guestHas(t, con, "ls /sys/block", "vdc")
 	guestHas(t, con, "ls /sys/class/net", "eth0")
+	if h.srv.vmmVersion == PinnedVMM {
+		h.wait(t, r.Id, "both guest drivers", func(m *machinev1alpha1.Machine) bool {
+			disk := driverReady(t, "data", m.GetVolumeActivation()["va-data"])
+			card := driverReady(t, "eth0", m.GetInterfaceActivation()["nic-eth0"])
+			return disk && card
+		})
+	}
 
 	other := proto.CloneOf(data)
 	other.Device = fileDisk(t, "data", 32<<20).GetDevice()
@@ -128,6 +145,10 @@ func TestHotPlug(t *testing.T) {
 		t.Fatalf("after Detach: volumes %v, interfaces %v", names(m.GetVolumes()), names(m.GetInterfaces()))
 	}
 
+	if m := resp.GetMachine(); len(m.GetVolumeActivation()) != 0 || len(m.GetInterfaceActivation()) != 0 {
+		t.Fatal("a detached device still has a driver observation")
+	}
+
 	// Cold: plugged while the VM is off, there after it boots.
 	if _, err := h.client.UpdatePower(ctx, &machinev1alpha1.UpdatePowerRequest{Ref: r, Power: machinev1alpha1.Power_POWER_OFF}); err != nil {
 		t.Fatal(err)
@@ -149,6 +170,109 @@ func TestHotPlug(t *testing.T) {
 	if _, err := h.client.AttachVolume(ctx, &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: fileDisk(t, "late", 1<<20), Order: order()}); eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
 		t.Fatalf("hot-plug of a superseded machine: %v, want STALE_EPOCH", err)
 	}
+}
+
+// Leave the new disk without a driver in this test guest, then ask Linux
+// to probe it. Nothing changes in the attachment or the VMM in between.
+func TestActivationInGuest(t *testing.T) {
+	h := newHost(t, nil)
+	if h.srv.vmmVersion != PinnedVMM {
+		t.Skip("only the pinned VMM reports driver activation")
+	}
+	r := ref(unique("m"), unique("machine"), 1)
+	h.create(t, r, active, spec("", guestVolume(t)))
+	h.wait(t, r.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+	con := h.serial(t, r.Id)
+	con.WaitFor(t, "ECTOBASE-PWRBTN", 60*time.Second)
+	guestHas(t, con, "echo 0 > /sys/bus/virtio/drivers_autoprobe && echo probe-$(cat /sys/bus/virtio/drivers_autoprobe)", "probe-0")
+
+	data := fileDisk(t, "data", 16<<20)
+	data.AttachmentId = "va-data"
+	start := time.Now()
+	if _, err := h.client.AttachVolume(t.Context(), &machinev1alpha1.AttachVolumeRequest{Ref: r, Volume: data, Order: order()}); err != nil {
+		t.Fatal(err)
+	}
+	h.wait(t, r.Id, "the disk waiting for a driver", func(m *machinev1alpha1.Machine) bool {
+		return slices.Contains(names(m.GetVolumes()), "data") && m.GetVolumeActivation()["va-data"] == silent
+	})
+	if time.Since(start) < 30*time.Second {
+		t.Fatal("the runtime reported the missing activation too early")
+	}
+	guestHas(t, con, "test ! -e /sys/block/vdc && echo absent-$((1))", "absent-1")
+	guestRun(t, con, "echo 1 > /sys/bus/virtio/drivers_autoprobe && "+
+		`for d in /sys/bus/virtio/devices/*; do test -e "$d/driver" || echo "${d##*/}" > /sys/bus/virtio/drivers_probe; done`)
+	guestHas(t, con, "ls /sys/block", "vdc")
+	h.wait(t, r.Id, "the guest driver", func(m *machinev1alpha1.Machine) bool {
+		return m.GetVolumeActivation()["va-data"] == activated
+	})
+}
+
+// Fill a Linux guest with 28 live adds. Let it handle each ACPI
+// notification before adding the next device. The target inherits
+// the whole set and has no live adds of its own to report.
+func TestActivationAcrossMove(t *testing.T) {
+	ca := certtest.NewCA(t)
+	src := newHost(t, ca)
+	if src.srv.vmmVersion != PinnedVMM {
+		t.Skip("only the pinned VMM reports driver activation")
+	}
+	s := spec("", guestVolume(t))
+	s.Resources.MemoryBytes = 512 << 20
+	mid := unique("machine")
+	p := &pair{src: src, dst: newHost(t, ca), sspec: s, attempt: unique("attempt"),
+		sref: ref(unique("m"), mid, 1), dref: ref(unique("m"), mid, 2)}
+	src.create(t, p.sref, active, s)
+	con := src.console(t, p.sref)
+	con.WaitFor(t, "ECTOBASE-PWRBTN", 60*time.Second)
+	nic := card("eth0")
+	if err := src.attachCard(t.Context(), p.sref, nic); err != nil {
+		t.Fatal(err)
+	}
+	src.wait(t, p.sref.Id, "the tap driver", func(m *machinev1alpha1.Machine) bool {
+		return driverReady(t, nic.GetName(), m.GetInterfaceActivation()[nic.GetAttachmentId()])
+	})
+	s.Interfaces = []*machinev1alpha1.Interface{nic}
+	for i := range 27 {
+		d := dataDisk(t, fmt.Sprintf("disk%d", i))
+		if err := src.attach(t.Context(), p.sref, d, order()); err != nil {
+			t.Fatal(err)
+		}
+		s.Volumes = append(s.Volumes, d)
+		src.wait(t, p.sref.Id, d.GetName(), func(m *machinev1alpha1.Machine) bool {
+			ready := driverReady(t, nic.GetName(), m.GetInterfaceActivation()[nic.GetAttachmentId()])
+			for _, disk := range s.GetVolumes()[1:] {
+				if !driverReady(t, disk.GetName(), m.GetVolumeActivation()[disk.GetAttachmentId()]) {
+					ready = false
+				}
+			}
+			return ready
+		})
+	}
+	dst := proto.CloneOf(s)
+	dst.Interfaces[0].Device = tapInterface("eth0").GetDevice()
+	p.dst.create(t, p.dref, target, dst)
+	p.dst.wait(t, p.dref.Id, "the migration target", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
+	quiet := func(h *host, r *machinev1alpha1.MachineRef) {
+		t.Helper()
+		got, err := h.client.GetMachine(t.Context(), &machinev1alpha1.GetMachineRequest{Id: r.Id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := got.GetMachine(); len(m.GetInterfaceActivation()) != 0 || len(m.GetVolumeActivation()) != 0 {
+			t.Errorf("%s carried driver observations across a move", r.Id)
+		}
+	}
+	p.migrate(t, p.prepare(t))
+	quiet(src, p.sref)
+	if st := p.outcome(t); st.GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
+		t.Fatalf("migration %v", st)
+	}
+	p.receivedAtTarget(t)
+	quiet(p.dst, p.dref)
+	moved := p.promote(t)
+	guestHas(t, moved, "cat /sys/block/vd*/serial", s.Volumes[27].GetSerial())
+	guestHas(t, moved, "ls /sys/class/net", "eth0")
+	quiet(p.dst, p.dref)
 }
 
 // assertUnplugged checks that machine id's VMM has no device devID, not

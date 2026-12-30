@@ -203,6 +203,13 @@ func direct(path string) bool {
 // writes cached in the source host's page cache would reach shared storage
 // after the target resumed, or never (Decision 28).
 func diskConfig(v *machinev1alpha1.Volume) chapi.DiskConfig {
+	p := v.GetDevice().GetBlockPath()
+	return diskConfigWithDirect(v, p != "" && direct(p))
+}
+
+// diskConfigWithDirect also lets an observer compare with the recorded
+// open mode without a stat of the backing device.
+func diskConfigWithDirect(v *machinev1alpha1.Volume, directIO bool) chapi.DiskConfig {
 	d := chapi.DiskConfig{ID: volumeID(v.GetName())}
 	if v.GetDevice().GetVhostUserBlkSocket() != "" {
 		// Read-only is the backend's to enforce (VIRTIO_BLK_F_RO), and the
@@ -211,9 +218,7 @@ func diskConfig(v *machinev1alpha1.Volume) chapi.DiskConfig {
 		return d
 	}
 	d.Path, d.ImageType, d.Readonly, d.Serial = volumeFile(v), "Raw", v.GetReadOnly(), v.GetSerial()
-	if p := v.GetDevice().GetBlockPath(); p != "" && direct(p) {
-		d.Direct = true
-	}
+	d.Direct = directIO
 	return d
 }
 

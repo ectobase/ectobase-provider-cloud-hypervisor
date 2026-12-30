@@ -32,6 +32,8 @@ import (
 
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
+
+	"github.com/ectobase/ectobase-provider-cloud-hypervisor/pkg/chapi"
 )
 
 // RecordVersion is the version of state.json this package writes.
@@ -118,6 +120,14 @@ type Record struct {
 	// spec has the interface or volume: after a crash between the two, it says
 	// whose device the VMM has.
 	Attaching map[string]string `json:"attaching,omitempty"`
+	// DriverWatches are observations of live adds, by VMM device id.
+	DriverWatches map[string]DriverWatch `json:"driverWatches,omitempty"`
+	// DriverHistory is a position in the monitor at boot or promotion,
+	// advanced on hot plugs. Zero on old records and when history is lost.
+	DriverHistory chapi.EventPosition `json:"driverHistory,omitzero"`
+	// DriverBoots is the number of booted events that must reach the
+	// monitor before a new add can be distinguished from an older boot.
+	DriverBoots int `json:"driverBoots,omitempty"`
 	// VMM is the VMM that opened Disks, as its ping names it.
 	VMM string `json:"vmm,omitempty"`
 	// Disks are how the VMM opened the volumes, by VMM id, each written before
@@ -137,6 +147,21 @@ type Record struct {
 	// Receive is the target's prepared migration.
 	Receive *Receive `json:"receive,omitempty"`
 }
+
+// DriverWatch keeps the event position from before a hot plug. A guest
+// can activate the device before the call that added it returns.
+type DriverWatch struct {
+	// An empty attachment marks a removal. A zero From then says the
+	// slot's events cannot be attributed again until a fresh boot.
+	AttachmentID string              `json:"attachmentID"`
+	From         chapi.EventPosition `json:"from"`
+	// Confirmed is the host monotonic time of the first successful add.
+	Confirmed time.Duration `json:"confirmedNanos,omitempty"`
+}
+
+// Removal reports whether this position guards against a previous
+// occupant's events, even when the removal position itself is unknown.
+func (w DriverWatch) Removal() bool { return w.AttachmentID == "" }
 
 // Migration is a source's migration attempt.
 type Migration struct {

@@ -82,6 +82,7 @@ func (s *Server) detach(ctx context.Context, rec *vmstate.Record, spec *machinev
 		if info.Has(devID) {
 			if !slices.Contains(rec.Detaching, devID) {
 				rec.Detaching = append(rec.Detaching, devID)
+				s.watchRemoval(rec, devID)
 				if err := s.save(rec, spec); err != nil {
 					return false, err
 				}
@@ -99,6 +100,7 @@ func (s *Server) detach(ctx context.Context, rec *vmstate.Record, spec *machinev
 			}
 		}
 	}
+	finishRemoval(rec, devID, live)
 	spec.Volumes = slices.DeleteFunc(spec.Volumes, func(v *machinev1alpha1.Volume) bool { return volumeID(v.GetName()) == devID })
 	spec.Interfaces = slices.DeleteFunc(spec.Interfaces, func(i *machinev1alpha1.Interface) bool { return interfaceID(i.GetName()) == devID })
 	rec.Detaching = slices.DeleteFunc(rec.Detaching, func(id string) bool { return id == devID })
@@ -199,6 +201,7 @@ func (s *Server) plugDisk(ctx context.Context, c *chapi.Client, rec *vmstate.Rec
 		return err
 	}
 	delete(rec.Attaching, id)
+	discardWatch(rec, id)
 	delete(rec.Disks, id)
 	if serr := s.store.Save(rec); serr != nil {
 		s.log.Warn("saving a machine", "id", rec.Ref.ID, "error", serr)
@@ -278,6 +281,7 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 			if err := staleRequests(vol); err != nil {
 				return nil, unavailable("machine %s: volume %s is not plugged yet: %v", rec.Ref.ID, vol.GetName(), err)
 			}
+			s.watchAdd(rec, info, id, vol.GetAttachmentId(), vol.GetDevice().GetBlockPath() != "")
 			if err := s.plugDisk(ctx, c, rec, vol); err != nil {
 				return nil, unavailable("adding volume %s: %v", vol.GetName(), err)
 			}
@@ -287,6 +291,7 @@ func (s *Server) AttachVolume(ctx context.Context, req *machinev1alpha1.AttachVo
 	}
 	if i < 0 {
 		spec.Volumes = append(spec.Volumes, proto.CloneOf(vol))
+		s.confirmAdd(rec, id)
 		delete(rec.Attaching, id)
 		if err := s.save(rec, spec); err != nil {
 			return nil, err
@@ -418,6 +423,7 @@ func (s *Server) plugNet(ctx context.Context, c *chapi.Client, rec *vmstate.Reco
 		return err
 	}
 	delete(rec.Attaching, id)
+	discardWatch(rec, id)
 	if serr := s.store.Save(rec); serr != nil {
 		s.log.Warn("saving a machine", "id", rec.Ref.ID, "error", serr)
 	}
@@ -499,6 +505,7 @@ func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.Attac
 			if err := relink(); err != nil {
 				return nil, err
 			}
+			s.watchAdd(rec, info, id, iface.GetAttachmentId(), iface.GetDevice().GetTap() != nil)
 			if err := s.plugNet(ctx, c, rec, iface); err != nil {
 				return nil, unavailable("adding interface %s: %v", iface.GetName(), err)
 			}
@@ -508,6 +515,7 @@ func (s *Server) AttachInterface(ctx context.Context, req *machinev1alpha1.Attac
 	}
 	if i < 0 {
 		spec.Interfaces = append(spec.Interfaces, proto.CloneOf(iface))
+		s.confirmAdd(rec, id)
 		delete(rec.Attaching, id)
 		if err := s.save(rec, spec); err != nil {
 			return nil, err
